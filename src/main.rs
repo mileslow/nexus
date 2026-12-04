@@ -46,7 +46,7 @@ use workspace::{
     CloseTab, NewClaude, NewCodex, NewTerminal, NewWindow, NextPane, NextTab, OpenFolder, PrevPane,
     PrevTab, Quit, SearchChats, SearchFiles, SelectTerminal1, SelectTerminal2, SelectTerminal3, SelectTerminal4,
     SelectTerminal5, SelectTerminal6, SelectTerminal7, SelectTerminal8, SelectTerminal9, SplitDown,
-    SplitRight, ToggleSidebar,
+    SplitRight, ToggleSidebar, ZoomIn, ZoomOut, ResetZoom,
 };
 
 actions!(
@@ -119,6 +119,11 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(keys("cmd-7", "alt-7"), SelectTerminal7, None),
         KeyBinding::new(keys("cmd-8", "alt-8"), SelectTerminal8, None),
         KeyBinding::new(keys("cmd-9", "alt-9"), SelectTerminal9, None),
+        // As in Windows Terminal, the plain Ctrl keys zoom there too.
+        KeyBinding::new(keys("cmd-=", "ctrl-="), ZoomIn, None),
+        KeyBinding::new(keys("cmd-+", "ctrl-+"), ZoomIn, None),
+        KeyBinding::new(keys("cmd--", "ctrl--"), ZoomOut, None),
+        KeyBinding::new(keys("cmd-0", "ctrl-0"), ResetZoom, None),
     ]);
     if cfg!(target_os = "macos") {
         cx.bind_keys([
@@ -181,6 +186,10 @@ fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Split Right", SplitRight),
                 MenuItem::action("Split Down", SplitDown),
+                MenuItem::separator(),
+                MenuItem::action("Zoom In", ZoomIn),
+                MenuItem::action("Zoom Out", ZoomOut),
+                MenuItem::action("Actual Size", ResetZoom),
                 MenuItem::separator(),
                 MenuItem::action("Next Tab", NextTab),
                 MenuItem::action("Previous Tab", PrevTab),

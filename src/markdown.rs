@@ -746,10 +746,13 @@ struct Painter<'a> {
     color: Hsla,
     /// Headings sized for a reply in a chat rather than for a page.
     compact: bool,
+    /// How much larger than normal the text is drawn; 1 is normal.
+    zoom: f32,
 }
 
 /// Draws one of a document's top-level blocks as a row of the page.
-/// `folder` is where the document lives, for the pictures it refers to.
+/// `folder` is where the document lives, for the pictures it refers to;
+/// `zoom` scales the text and the width of the page.
 ///
 /// The page is a list of these rows rather than one tall column: a list
 /// gives each row a known width to wrap its text at, and draws only the
@@ -759,6 +762,7 @@ pub fn render_block(
     index: usize,
     folder: &Path,
     selection: &Selection,
+    zoom: f32,
 ) -> AnyElement {
     let Some(block) = document.blocks.get(index) else {
         return div().into_any_element();
@@ -770,6 +774,7 @@ pub fn render_block(
         next_piece: 0,
         color: theme::text().into(),
         compact: false,
+        zoom,
     };
     div()
         .w_full()
@@ -777,13 +782,13 @@ pub fn render_block(
         .pt(px(if index == 0 { 18. } else { 0. }))
         .pb(px(if index + 1 == document.blocks.len() { 48. } else { 12. }))
         .font_family(theme::UI_FONT)
-        .text_size(px(TEXT_SIZE))
+        .text_size(px(TEXT_SIZE * zoom))
         .line_height(relative(1.55))
         .text_color(theme::text())
         .child(
             div()
                 .w_full()
-                .max_w(px(PAGE_WIDTH))
+                .max_w(px(PAGE_WIDTH * zoom))
                 .child(painter.block(block)),
         )
         .into_any_element()
@@ -810,6 +815,7 @@ pub fn render_blocks(
                 next_piece: 0,
                 color: theme::text().into(),
                 compact: true,
+                zoom: 1.,
             };
             painter.block(block)
         })
@@ -844,7 +850,7 @@ impl Painter<'_> {
                 div()
                     .w_full()
                     .mt(px(if *level <= 2 { 10. } else { 4. }))
-                    .text_size(px(size))
+                    .text_size(px(size * self.zoom))
                     .line_height(relative(1.3))
                     .when(ruled, |heading| {
                         heading
@@ -878,7 +884,7 @@ impl Painter<'_> {
                     .border_1()
                     .border_color(theme::border())
                     .font_family(theme::MONO_FONT)
-                    .text_size(px(CODE_SIZE))
+                    .text_size(px(CODE_SIZE * self.zoom))
                     .line_height(relative(1.5))
                     .whitespace_nowrap()
                     .child(self.selection.text(self.row, piece, text.clone(), styled))
@@ -970,7 +976,7 @@ impl Painter<'_> {
                     .border_1()
                     .border_color(theme::border())
                     .overflow_hidden()
-                    .text_size(px(13.));
+                    .text_size(px(13. * self.zoom));
                 let mut row = |cells: &[Inline], heading: bool, first: bool| {
                     let weight = if heading {
                         FontWeight::BOLD

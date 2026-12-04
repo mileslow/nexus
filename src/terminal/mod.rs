@@ -207,6 +207,8 @@ pub struct TerminalView {
     cell: Size<Pixels>,
     grid_origin: Point<Pixels>,
     bounds: Bounds<Pixels>,
+    /// How much larger than normal the text is drawn; 1 is normal.
+    zoom: f32,
 
     osc_title: Option<String>,
     /// The chat's title, while a resumed chat is running here.
@@ -392,6 +394,7 @@ impl TerminalView {
                 },
                 grid_origin: Point::default(),
                 bounds: Bounds::default(),
+                zoom: 1.,
                 osc_title: None,
                 label: options.label,
                 agent: options.agent,
@@ -432,6 +435,19 @@ impl TerminalView {
     }
 
     // ---- state shown in tabs and the sidebar -------------------------------
+
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Draws the text larger or smaller. The grid is measured again on the
+    /// next frame, which tells the program how many rows and columns it has.
+    pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        if self.zoom != zoom {
+            self.zoom = zoom;
+            cx.notify();
+        }
+    }
 
     pub fn title(&self) -> String {
         // A resumed chat keeps its own name; otherwise prefer whatever title

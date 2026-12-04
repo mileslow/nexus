@@ -138,7 +138,7 @@ impl Element for TerminalElement {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
         let base_font = font(theme::MONO_FONT);
-        let font_size = theme::MONO_TEXT_SIZE;
+        let font_size = theme::MONO_TEXT_SIZE * self.view.read(cx).zoom();
         let text_system = window.text_system().clone();
         let font_id = text_system.resolve_font(&base_font);
         let cell_width = text_system

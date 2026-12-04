@@ -30,10 +30,31 @@ pub enum SavedTab {
         /// chat in a terminal.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         view: Option<Agent>,
+        /// The width the tab was dragged to, in pixels, if it was.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<f32>,
+        /// The tab's zoom, when it is not the normal size.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zoom: Option<f32>,
     },
     File {
         path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zoom: Option<f32>,
     },
+}
+
+impl SavedTab {
+    /// The width the tab was dragged to and its zoom, where they were set.
+    pub fn look(&self) -> (Option<f32>, Option<f32>) {
+        match self {
+            SavedTab::Terminal { width, zoom, .. } | SavedTab::File { width, zoom, .. } => {
+                (*width, *zoom)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,11 +398,15 @@ mod tests {
                                     title: "Fix login".into(),
                                 }),
                                 view: None,
+                                width: Some(320.),
+                                zoom: Some(1.25),
                             },
                             SavedTab::Terminal {
                                 cwd: "/work/app/web".into(),
                                 chat: None,
                                 view: None,
+                                width: None,
+                                zoom: None,
                             },
                             SavedTab::Terminal {
                                 cwd: "/work/app".into(),
@@ -391,6 +416,8 @@ mod tests {
                                     title: "Speed up tests".into(),
                                 }),
                                 view: Some(Agent::Codex),
+                                width: None,
+                                zoom: None,
                             },
                         ],
                         active: 1,
@@ -398,6 +425,8 @@ mod tests {
                     SavedNode::Pane {
                         tabs: vec![SavedTab::File {
                             path: "/work/app/src/main.rs".into(),
+                            width: Some(180.),
+                            zoom: Some(0.9),
                         }],
                         active: 0,
                     },
@@ -480,11 +509,15 @@ mod tests {
             SavedTab::Terminal {
                 cwd: "/a".into(),
                 chat: None,
-                view: None
+                view: None,
+                width: None,
+                zoom: None,
             }
         );
-        // A plain terminal is written as before, without the new field.
+        // A plain terminal is written as before, without the new fields.
         let written = serde_json::to_string(&tab).unwrap();
-        assert!(!written.contains("view"), "{written}");
+        for field in ["view", "width", "zoom"] {
+            assert!(!written.contains(field), "{written}");
+        }
     }
 }

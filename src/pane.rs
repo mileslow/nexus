@@ -7,8 +7,9 @@ use std::rc::Rc;
 
 use gpui::{
     canvas, div, point, prelude::*, px, AnyElement, App, Bounds, ClickEvent, Context,
-    DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle, Focusable, MouseButton,
-    MouseDownEvent, Pixels, Point, Rgba, SharedString, Subscription, WeakEntity, Window,
+    DragMoveEvent, EmptyView, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
+    MouseButton, MouseDownEvent, Pixels, Point, Rgba, SharedString, Subscription, WeakEntity,
+    Window,
 };
 
 use crate::agent::{AgentEvent, AgentView};
@@ -50,6 +51,25 @@ impl PaneItem {
             PaneItem::Terminal(terminal) => terminal.read(cx).title().into(),
             PaneItem::File(file) => file.read(cx).title(),
             PaneItem::Agent(agent) => agent.read(cx).title().into(),
+        }
+    }
+
+    /// How much larger than normal the tab draws its text, or `None` for a
+    /// tab that cannot be zoomed (a chat shown as a page).
+    pub fn zoom(&self, cx: &App) -> Option<f32> {
+        match self {
+            PaneItem::Terminal(terminal) => Some(terminal.read(cx).zoom()),
+            PaneItem::File(file) => Some(file.read(cx).zoom()),
+            PaneItem::Agent(_) => None,
+        }
+    }
+
+    pub fn set_zoom(&self, zoom: f32, cx: &mut App) {
+        let zoom = clamp_zoom(zoom);
+        match self {
+            PaneItem::Terminal(terminal) => terminal.update(cx, |view, cx| view.set_zoom(zoom, cx)),
+            PaneItem::File(file) => file.update(cx, |view, cx| view.set_zoom(zoom, cx)),
+            PaneItem::Agent(_) => {}
         }
     }
 
@@ -118,6 +138,73 @@ pub enum TabPlacement {
     End,
     /// In a new pane split off on this side.
     Split(Direction),
+}
+
+/// Zoom levels a tab steps through, as a share of its normal size.
+const ZOOM_LEVELS: [f32; 13] = [
+    0.5, 0.67, 0.75, 0.8, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2., 2.5, 3.,
+];
+
+/// A change to the zoom of a tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoomChange {
+    In,
+    Out,
+    Reset,
+}
+
+/// The zoom that `change` leads to from `zoom`. One that falls between two
+/// levels steps to the next level in that direction.
+pub fn zoomed(zoom: f32, change: ZoomChange) -> f32 {
+    const NEAR: f32 = 0.001;
+    let (smallest, largest) = (ZOOM_LEVELS[0], ZOOM_LEVELS[ZOOM_LEVELS.len() - 1]);
+    match change {
+        ZoomChange::In => ZOOM_LEVELS
+            .into_iter()
+            .find(|level| *level > zoom + NEAR)
+            .unwrap_or(largest),
+        ZoomChange::Out => ZOOM_LEVELS
+            .into_iter()
+            .rev()
+            .find(|level| *level < zoom - NEAR)
+            .unwrap_or(smallest),
+        ZoomChange::Reset => 1.,
+    }
+}
+
+/// Keeps a zoom (one read back from disk, say) within the levels.
+pub fn clamp_zoom(zoom: f32) -> f32 {
+    if zoom.is_finite() {
+        zoom.clamp(ZOOM_LEVELS[0], ZOOM_LEVELS[ZOOM_LEVELS.len() - 1])
+    } else {
+        1.
+    }
+}
+
+/// Whether a zoom is the normal size, which tabs do not mention.
+pub fn is_normal_zoom(zoom: f32) -> bool {
+    (zoom - 1.).abs() < 0.001
+}
+
+/// Narrowest and widest a tab can be dragged to.
+const TAB_MIN_WIDTH: f32 = 72.;
+const TAB_MAX_WIDTH: f32 = 640.;
+
+pub fn clamp_tab_width(width: Pixels) -> Pixels {
+    if f32::from(width).is_finite() {
+        width.clamp(px(TAB_MIN_WIDTH), px(TAB_MAX_WIDTH))
+    } else {
+        px(TAB_MIN_WIDTH)
+    }
+}
+
+/// The payload carried while a tab's right edge is dragged to resize it.
+struct TabResize {
+    item: EntityId,
+    /// The tab's width and the pointer's x when the drag began, taken on its
+    /// first move. Working from these rather than from where the tab now
+    /// starts keeps the edge steady while tabs to its left shrink.
+    start: Cell<Option<(Pixels, Pixels)>>,
 }
 
 /// The payload carried while a tab is being dragged.
@@ -200,6 +287,8 @@ pub struct Pane {
     drop_zone: Option<DropZone>,
     /// Where the `+` was last drawn, so the new-tab menu can drop down from it.
     new_tab_button: Rc<Cell<Bounds<Pixels>>>,
+    /// Widths tabs were dragged to; a tab not here sizes itself to its title.
+    tab_widths: HashMap<EntityId, Pixels>,
 }
 
 impl EventEmitter<PaneEvent> for Pane {}
@@ -262,6 +351,34 @@ impl Pane {
             subscriptions: HashMap::new(),
             drop_zone: None,
             new_tab_button: Rc::default(),
+            tab_widths: HashMap::new(),
+        }
+    }
+
+    /// The width a tab was dragged to, if it was.
+    pub fn tab_width(&self, id: EntityId) -> Option<Pixels> {
+        self.tab_widths.get(&id).copied()
+    }
+
+    /// Gives a tab a width of its own, or with `None` lets it size itself
+    /// to its title again.
+    pub fn set_tab_width(&mut self, id: EntityId, width: Option<Pixels>, cx: &mut Context<Self>) {
+        match width {
+            Some(width) => self.tab_widths.insert(id, clamp_tab_width(width)),
+            None => self.tab_widths.remove(&id),
+        };
+        cx.notify();
+    }
+
+    /// Zooms the tab that is showing, if it can be.
+    pub fn zoom_active(&mut self, change: ZoomChange, cx: &mut Context<Self>) {
+        let Some(item) = self.active_item().cloned() else {
+            return;
+        };
+        if let Some(zoom) = item.zoom(cx) {
+            item.set_zoom(zoomed(zoom, change), cx);
+            // The tab shows the zoom.
+            cx.notify();
         }
     }
 
@@ -392,6 +509,7 @@ impl Pane {
         let had_focus = self.focus_handle.contains_focused(window, cx);
         let item = self.items.remove(index);
         self.subscriptions.remove(&id);
+        self.tab_widths.remove(&id);
         if self.items.is_empty() {
             self.active = 0;
             cx.emit(PaneEvent::Emptied);
@@ -498,6 +616,7 @@ impl Pane {
         let had_focus = self.focus_handle.contains_focused(window, cx);
         let item = self.items.remove(index);
         self.subscriptions.remove(&item.entity_id());
+        self.tab_widths.remove(&item.entity_id());
         drop(item);
 
         if self.items.is_empty() {
@@ -552,6 +671,8 @@ impl Pane {
         };
         let glyph = icon(glyph_name, px(13.), glyph_color);
         let item_id = item.entity_id();
+        let width = self.tab_width(item_id);
+        let zoom = item.zoom(cx).filter(|zoom| !is_normal_zoom(*zoom));
         let dragged = DraggedTab {
             pane: cx.entity_id(),
             item: item.entity_id(),
@@ -564,10 +685,12 @@ impl Pane {
             .id(("tab", index))
             .group("tab")
             .h_full()
-            // Tabs shrink to share the strip before it has to scroll.
-            .flex_shrink()
-            .min_w(px(96.))
-            .max_w(px(230.))
+            .map(|tab| match width {
+                // A tab dragged to a width keeps it; the strip scrolls.
+                Some(width) => tab.flex_none().w(width),
+                // Others shrink to share the strip before it has to scroll.
+                None => tab.flex_shrink().min_w(px(96.)).max_w(px(230.)),
+            })
             .flex()
             .items_center()
             .gap(px(6.))
@@ -598,7 +721,37 @@ impl Pane {
                 )
             })
             .child(glyph)
-            .child(div().min_w_0().truncate().child(title))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    // In a tab wider than its title, the close button stays
+                    // at the right.
+                    .when(width.is_some(), |label| label.flex_grow())
+                    .child(title),
+            )
+            .when_some(zoom, |tab, zoom| {
+                tab.child(
+                    div()
+                        .id(("tab-zoom", index))
+                        .flex_none()
+                        .px(px(3.))
+                        .rounded(px(3.))
+                        .text_size(px(10.5))
+                        .text_color(theme::text_faint())
+                        .hover(|style| style.bg(theme::bg_active()).text_color(theme::text_muted()))
+                        .child(format!("{:.0}%", zoom * 100.))
+                        // Clicking the zoom puts the tab back to normal size.
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            let item = this.items.iter().find(|item| item.entity_id() == item_id);
+                            if let Some(item) = item.cloned() {
+                                item.set_zoom(1., cx);
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
             .when_some(status, |tab, color| {
                 tab.child(div().flex_none().size(px(6.)).rounded_full().bg(color))
             })
@@ -623,6 +776,53 @@ impl Pane {
                         this.close_item(index, window, cx);
                     })),
             )
+            // Dragging the right edge sets the tab's width; a double-click
+            // there lets it size itself again.
+            .child(
+                div()
+                    .id(("tab-edge", index))
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .w(px(5.))
+                    .cursor_col_resize()
+                    .on_drag(
+                        TabResize {
+                            item: item_id,
+                            start: Cell::new(None),
+                        },
+                        |_, _, _, cx| cx.new(|_| EmptyView),
+                    )
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        if event.click_count() == 2 {
+                            cx.stop_propagation();
+                            this.set_tab_width(item_id, None, cx);
+                        }
+                    })),
+            )
+            .on_drag_move::<TabResize>(cx.listener(
+                move |this, event: &DragMoveEvent<TabResize>, _, cx| {
+                    let resize = event.drag(cx);
+                    if resize.item != item_id {
+                        return;
+                    }
+                    let x = event.event.position.x;
+                    let (start_width, start_x) = match resize.start.get() {
+                        Some(start) => start,
+                        None => {
+                            let start = (event.bounds.size.width, x);
+                            resize.start.set(Some(start));
+                            start
+                        }
+                    };
+                    let width = clamp_tab_width(start_width + (x - start_x));
+                    if this.tab_width(item_id) != Some(width) {
+                        this.tab_widths.insert(item_id, width);
+                        cx.notify();
+                    }
+                },
+            ))
             .on_click(cx.listener(move |this, _, window, cx| this.activate(index, window, cx)))
             .on_mouse_down(
                 MouseButton::Middle,
@@ -843,6 +1043,33 @@ mod tests {
         // Drop on the empty end of the strip.
         assert_eq!(reordered_index(0, 4, 4), 3);
         assert_eq!(reordered_index(3, 9, 4), 3);
+    }
+
+    #[test]
+    fn zoom_steps_through_levels() {
+        assert_eq!(zoomed(1., ZoomChange::In), 1.1);
+        assert_eq!(zoomed(1., ZoomChange::Out), 0.9);
+        assert_eq!(zoomed(0.67, ZoomChange::In), 0.75);
+        assert_eq!(zoomed(1.75, ZoomChange::Reset), 1.);
+        // It stops at either end.
+        assert_eq!(zoomed(3., ZoomChange::In), 3.);
+        assert_eq!(zoomed(0.5, ZoomChange::Out), 0.5);
+        // A zoom between levels steps to the next one in that direction.
+        assert_eq!(zoomed(1.3, ZoomChange::In), 1.5);
+        assert_eq!(zoomed(1.3, ZoomChange::Out), 1.25);
+    }
+
+    #[test]
+    fn saved_zooms_and_widths_are_kept_in_range() {
+        assert_eq!(clamp_zoom(9.), 3.);
+        assert_eq!(clamp_zoom(0.1), 0.5);
+        assert_eq!(clamp_zoom(f32::NAN), 1.);
+        assert_eq!(clamp_zoom(1.25), 1.25);
+        assert!(is_normal_zoom(1.));
+        assert!(!is_normal_zoom(1.1));
+        assert_eq!(clamp_tab_width(px(10.)), px(72.));
+        assert_eq!(clamp_tab_width(px(5000.)), px(640.));
+        assert_eq!(clamp_tab_width(px(300.)), px(300.));
     }
 
     #[test]

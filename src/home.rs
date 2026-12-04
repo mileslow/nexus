@@ -459,6 +459,8 @@ mod tests {
             cwd: "/x".into(),
             chat: None,
             view: None,
+            width: None,
+            zoom: None,
         }
     }
 
@@ -474,6 +476,8 @@ mod tests {
             terminal(),
             SavedTab::File {
                 path: "/x/a.rs".into(),
+                width: None,
+                zoom: None,
             },
         ];
         assert_eq!(

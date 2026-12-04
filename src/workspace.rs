@@ -24,7 +24,8 @@ use crate::home::display_path;
 use crate::layout::{boundary_share, Direction, Node};
 use crate::links::{self, LinkTarget};
 use crate::pane::{
-    icon_button, status_color, terminal_glyph, Pane, PaneEvent, PaneItem, TabPlacement,
+    icon_button, is_normal_zoom, status_color, terminal_glyph, Pane, PaneEvent, PaneItem,
+    TabPlacement, ZoomChange,
 };
 use crate::session_list::{SessionList, SessionListEvent};
 use crate::sessions::{self, Agent, Session};
@@ -62,6 +63,9 @@ actions!(
         SelectTerminal7,
         SelectTerminal8,
         SelectTerminal9,
+        ZoomIn,
+        ZoomOut,
+        ResetZoom,
     ]
 );
 
@@ -394,20 +398,30 @@ impl Workspace {
                 let tabs = pane
                     .items()
                     .iter()
-                    .map(|item| match item {
-                        PaneItem::Terminal(terminal) => SavedTab::Terminal {
-                            cwd: terminal.read(cx).cwd(),
-                            chat: chats.get(&terminal.entity_id()).cloned(),
-                            view: None,
-                        },
-                        PaneItem::Agent(view) => SavedTab::Terminal {
-                            cwd: view.read(cx).cwd(),
-                            chat: chats.get(&view.entity_id()).cloned(),
-                            view: Some(view.read(cx).agent),
-                        },
-                        PaneItem::File(file) => SavedTab::File {
-                            path: file.read(cx).path().to_path_buf(),
-                        },
+                    .map(|item| {
+                        let width = pane.tab_width(item.entity_id()).map(f32::from);
+                        let zoom = item.zoom(cx).filter(|zoom| !is_normal_zoom(*zoom));
+                        match item {
+                            PaneItem::Terminal(terminal) => SavedTab::Terminal {
+                                cwd: terminal.read(cx).cwd(),
+                                chat: chats.get(&terminal.entity_id()).cloned(),
+                                view: None,
+                                width,
+                                zoom,
+                            },
+                            PaneItem::Agent(view) => SavedTab::Terminal {
+                                cwd: view.read(cx).cwd(),
+                                chat: chats.get(&view.entity_id()).cloned(),
+                                view: Some(view.read(cx).agent),
+                                width,
+                                zoom,
+                            },
+                            PaneItem::File(file) => SavedTab::File {
+                                path: file.read(cx).path().to_path_buf(),
+                                width,
+                                zoom,
+                            },
+                        }
                     })
                     .collect();
                 SavedNode::Pane {
@@ -486,11 +500,13 @@ impl Workspace {
             SavedNode::Pane { tabs, active } => {
                 let pane = self.create_pane(window, cx);
                 for tab in tabs {
+                    let opened = pane.read(cx).items().len();
                     match tab {
                         SavedTab::Terminal {
                             cwd,
                             chat,
                             view: Some(agent),
+                            ..
                         } => {
                             let options = AgentOptions {
                                 agent: *agent,
@@ -513,7 +529,7 @@ impl Workspace {
                             };
                             self.spawn_terminal(&pane, Some(options), window, cx);
                         }
-                        SavedTab::File { path } => {
+                        SavedTab::File { path, .. } => {
                             // Coming back must not start other programs.
                             if path.is_file() && file_view::opening_for(path) == Opening::Here {
                                 let view = self.new_file_view(path.clone(), None, window, cx);
@@ -523,6 +539,22 @@ impl Workspace {
                             }
                         }
                     }
+                    // A tab that came back (a file may have gone) is the one
+                    // just added, which is showing.
+                    pane.update(cx, |pane, cx| {
+                        if pane.items().len() <= opened {
+                            return;
+                        }
+                        let (width, zoom) = tab.look();
+                        if let Some(item) = pane.active_item().cloned() {
+                            if let Some(zoom) = zoom {
+                                item.set_zoom(zoom, cx);
+                            }
+                            if let Some(width) = width {
+                                pane.set_tab_width(item.entity_id(), Some(px(width)), cx);
+                            }
+                        }
+                    });
                 }
                 let active = *active;
                 pane.update(cx, |pane, cx| {
@@ -1196,6 +1228,8 @@ impl Workspace {
             return;
         };
         let same_pane = source == *target;
+        // A width the tab was dragged to goes with it.
+        let width = source.read(cx).tab_width(item);
         match placement {
             TabPlacement::Split(direction) => {
                 // Splitting a pane's only tab off itself would change nothing.
@@ -1217,7 +1251,10 @@ impl Workspace {
                 } else {
                     target.clone()
                 };
-                destination.update(cx, |pane, cx| pane.add_item(moved, window, cx));
+                destination.update(cx, |pane, cx| {
+                    pane.add_item(moved, window, cx);
+                    pane.set_tab_width(item, width, cx);
+                });
                 self.set_active_pane(&destination, cx);
             }
             TabPlacement::Before(_) | TabPlacement::End => {
@@ -1232,7 +1269,10 @@ impl Workspace {
                     TabPlacement::Before(index) => index,
                     _ => usize::MAX,
                 };
-                target.update(cx, |pane, cx| pane.insert_item(index, moved, window, cx));
+                target.update(cx, |pane, cx| {
+                    pane.insert_item(index, moved, window, cx);
+                    pane.set_tab_width(item, width, cx);
+                });
                 self.set_active_pane(target, cx);
             }
         }
@@ -2266,6 +2306,12 @@ impl Workspace {
         self.spawn_agent(&pane, Agent::Codex, window, cx);
     }
 
+    /// Zooms the tab that is showing in the focused pane.
+    fn zoom(&mut self, change: ZoomChange, cx: &mut Context<Self>) {
+        self.active_pane
+            .update(cx, |pane, cx| pane.zoom_active(change, cx));
+    }
+
     /// `⌘F` searches whatever the active pane is showing.
     fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
         match self.active_pane.read(cx).active_item().cloned() {
@@ -2377,6 +2423,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::new_claude))
             .on_action(cx.listener(Self::new_codex))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(ZoomChange::In, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(ZoomChange::Out, cx)))
+            .on_action(cx.listener(|this, _: &ResetZoom, _, cx| this.zoom(ZoomChange::Reset, cx)))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::find))
             .on_action(cx.listener(|this, _: &FindNext, _, cx| this.find_again(true, cx)))

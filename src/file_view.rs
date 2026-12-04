@@ -202,6 +202,8 @@ pub struct FileView {
     /// Measured while drawing, to bring a match on a long line into view.
     gutter_width: Pixels,
     char_width: Pixels,
+    /// How much larger than normal the text is drawn; 1 is normal.
+    zoom: f32,
     /// Whether this is a Markdown file, which can be shown formatted.
     is_markdown: bool,
     /// Show the formatted page rather than the source.
@@ -865,6 +867,7 @@ impl FileView {
             find_current: None,
             gutter_width: px(0.),
             char_width: px(7.5),
+            zoom: 1.,
             _load: None,
             _highlight: None,
         };
@@ -881,6 +884,34 @@ impl FileView {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Draws the text larger or smaller, keeping the same part of the
+    /// file at the top of the view.
+    pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        if self.zoom == zoom {
+            return;
+        }
+        let top = self.top_row();
+        self.zoom = zoom;
+        // The source's rows are all one height, so the offset follows.
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let offset = handle.offset();
+        handle.set_offset(point(offset.x, -px(top as f32 * self.line_height())));
+        // The page's rows have to be measured again.
+        let top = self.page.logical_scroll_top();
+        self.page.reset(self.page.item_count());
+        self.page.scroll_to(top);
+        cx.notify();
+    }
+
+    /// The height of a row of the source, at the current zoom.
+    fn line_height(&self) -> f32 {
+        LINE_HEIGHT * self.zoom
     }
 
     pub fn title(&self) -> SharedString {
@@ -914,7 +945,7 @@ impl FileView {
     /// The list row currently at the top of the viewport.
     fn top_row(&self) -> usize {
         let offset = self.scroll.0.borrow().base_handle.offset().y;
-        (-f32::from(offset) / LINE_HEIGHT).max(0.).round() as usize
+        (-f32::from(offset) / self.line_height()).max(0.).round() as usize
     }
 
     /// Scrolls to and highlights a 1-based line number.
@@ -1031,7 +1062,7 @@ impl FileView {
 
         let row = self.row_for_line(line);
         let top = self.top_row();
-        let visible_rows = (f32::from(viewport.height) / LINE_HEIGHT).floor() as usize;
+        let visible_rows = (f32::from(viewport.height) / self.line_height()).floor() as usize;
         if row < top || row + 1 >= top + visible_rows.max(1) {
             self.scroll
                 .scroll_to_item_strict(row, ScrollStrategy::Center);
@@ -1386,7 +1417,7 @@ impl FileView {
             return div().into_any_element();
         };
         let folder = self.path.parent().unwrap_or(Path::new(""));
-        markdown::render_block(document, index, folder, &self.selection)
+        markdown::render_block(document, index, folder, &self.selection, self.zoom)
     }
 
     /// Shows the formatted page or the source. A selection made in one
@@ -1735,7 +1766,7 @@ impl FileView {
     /// How many rows of the source fit in the view.
     fn rows_in_view(&self) -> usize {
         let height = self.scroll.0.borrow().base_handle.bounds().size.height;
-        ((f32::from(height) / LINE_HEIGHT).floor() as usize).max(1)
+        ((f32::from(height) / self.line_height()).floor() as usize).max(1)
     }
 
     /// Scrolls no further than it takes to have the cursor on screen.
@@ -1749,12 +1780,12 @@ impl FileView {
             return;
         }
         let offset = handle.offset();
-        let top = px(row as f32 * LINE_HEIGHT);
+        let top = px(row as f32 * self.line_height());
         let mut y = -offset.y;
         if top < y {
             y = top;
-        } else if top + px(LINE_HEIGHT) > y + viewport.height {
-            y = top + px(LINE_HEIGHT) - viewport.height;
+        } else if top + px(self.line_height()) > y + viewport.height {
+            y = top + px(self.line_height()) - viewport.height;
         }
         // The font is monospaced, so columns are a matter of counting.
         let across = self.gutter_width + self.char_width * column as f32;
@@ -1778,9 +1809,9 @@ impl FileView {
         Some(Bounds::new(
             point(
                 list.left() + offset.x + self.gutter_width + self.char_width * column as f32,
-                list.top() + offset.y + px(row as f32 * LINE_HEIGHT),
+                list.top() + offset.y + px(row as f32 * self.line_height()),
             ),
-            size(px(1.5), px(LINE_HEIGHT)),
+            size(px(1.5), px(self.line_height())),
         ))
     }
 
@@ -2416,7 +2447,7 @@ impl FileView {
                 let stripe = |color: Rgba| {
                     div()
                         .w(px(3.))
-                        .h(px(LINE_HEIGHT))
+                        .h(px(self.line_height()))
                         .bg(color)
                         .into_any_element()
                 };
@@ -2437,7 +2468,7 @@ impl FileView {
                 };
 
                 div()
-                    .h(px(LINE_HEIGHT))
+                    .h(px(self.line_height()))
                     // Fill the pane so row tints reach its right edge.
                     .w_full()
                     .flex()
@@ -2669,7 +2700,7 @@ impl Render for FileView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let text_system = window.text_system();
         let font_id = text_system.resolve_font(&gpui::font(theme::MONO_FONT));
-        if let Ok(advance) = text_system.advance(font_id, theme::MONO_TEXT_SIZE, 'm') {
+        if let Ok(advance) = text_system.advance(font_id, theme::MONO_TEXT_SIZE * self.zoom, 'm') {
             self.char_width = advance.width;
         }
         // Syntax colors belong to the theme they were computed for.
@@ -2737,7 +2768,7 @@ impl Render for FileView {
                     None => (text.lines.len(), text.longest, text.lines.len()),
                 };
                 let digits = last_number.max(1).to_string().len().max(3);
-                let gutter_width = px(digits as f32 * 7.6 + 36.);
+                let gutter_width = px(digits as f32 * 7.6 * self.zoom + 36.);
                 self.gutter_width = gutter_width;
                 uniform_list(
                     "file-lines",
@@ -2892,7 +2923,7 @@ impl Render for FileView {
                     .flex_1()
                     .min_h_0()
                     .font_family(theme::MONO_FONT)
-                    .text_size(theme::MONO_TEXT_SIZE)
+                    .text_size(theme::MONO_TEXT_SIZE * self.zoom)
                     .text_color(theme::text())
                     .relative()
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))

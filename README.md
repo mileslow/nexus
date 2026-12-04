@@ -12,7 +12,11 @@ searchable list.
 
 - **Tiled terminals.** Split right or down, drag dividers to resize, and keep
   several tabs per pane. `⇧`-click a pane's `+` to pick what the new tab
-  runs: Claude Code, Codex or a plain terminal. Every terminal is listed in the sidebar with a dot
+  runs: Claude Code, Codex or a plain terminal. Drag a tab's right edge to
+  make it wider or narrower; a double-click there lets it fit its title
+  again. `⌘=` and `⌘-` zoom a terminal's or a file's text and `⌘0` puts it
+  back; a zoomed tab shows how much, and clicking that resets it. Widths and
+  zooms are kept with the layout. Every terminal is listed in the sidebar with a dot
   showing whether it is working, finished while you were elsewhere, or rang
   the bell. `⌘1`–`⌘9` jump straight to one. (Shortcuts are written here as
   on a Mac; [Keys](#keys) lists the Windows ones.)
@@ -220,6 +224,8 @@ for Windows. The Windows installer is described in
 | `⌘T` | `Ctrl+Shift+T` | New terminal tab |
 | `⌘⇧C` / `⌘⇧X` | `Alt+Shift+C` / `Alt+Shift+X` | New Claude / Codex chat, as a page |
 | `⇧`-click a pane's `+` | same | Choose what the new tab runs: Claude Code, Codex or a terminal |
+| `⌘=` / `⌘-` / `⌘0` | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom the tab's text in / out / back to normal (terminals and files) |
+| Drag a tab's right edge | same | Make the tab wider or narrower; double-click the edge to let it fit its title |
 | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split right / down |
 | `⌘W` | `Ctrl+Shift+W` | Close tab (closes the pane with its last tab) |
 | `⌘]` / `⌘[` | `Alt+→` / `Alt+←` | Next / previous pane |
