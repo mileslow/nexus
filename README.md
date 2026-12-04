@@ -11,8 +11,9 @@ searchable list.
 ## Features
 
 - **Tiled terminals.** Split right or down, drag dividers to resize, and keep
-  several tabs per pane. `⇧`-click a pane's `+` to pick what the new tab
-  runs: Claude Code, Codex or a plain terminal. Drag a tab's right edge to
+  several tabs per pane. A pane's `+` drops down a choice of what the new
+  tab runs: Claude Code or Codex, as a chat page, or a plain terminal;
+  `⇧`-click it for a terminal straight away. Drag a tab's right edge to
   make it wider or narrower; a double-click there lets it fit its title
   again. `⌘=` and `⌘-` zoom a terminal's or a file's text and `⌘0` puts it
   back; a zoomed tab shows how much, and clicking that resets it. Widths and
@@ -223,7 +224,7 @@ for Windows. The Windows installer is described in
 | `⌘O` | `Ctrl+Shift+O` | Open a folder as a workspace |
 | `⌘T` | `Ctrl+Shift+T` | New terminal tab |
 | `⌘⇧C` / `⌘⇧X` | `Alt+Shift+C` / `Alt+Shift+X` | New Claude / Codex chat, as a page |
-| `⇧`-click a pane's `+` | same | Choose what the new tab runs: Claude Code, Codex or a terminal |
+| Click a pane's `+` | same | Choose what the new tab runs: Claude Code or Codex (as a chat page) or a terminal; `⇧`-click for a terminal at once |
 | `⌘=` / `⌘-` / `⌘0` | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom the tab's text in / out / back to normal (terminals and files) |
 | Drag a tab's right edge | same | Make the tab wider or narrower; double-click the edge to let it fit its title |
 | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split right / down |

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, point, prelude::*, px, AnyElement, App, Bounds, ClickEvent, Context,
+    canvas, div, prelude::*, px, AnyElement, App, Bounds, ClickEvent, Context,
     DragMoveEvent, EmptyView, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
     MouseButton, MouseDownEvent, Pixels, Point, Rgba, SharedString, Subscription, WeakEntity,
     Window,
@@ -99,9 +99,9 @@ pub enum PaneEvent {
     Open(LinkTarget),
     Split(Direction),
     NewTerminal,
-    /// The `+` was Shift-clicked: offer a choice of what the new tab runs,
-    /// in a menu whose top-left corner is at `position`.
-    NewTabMenu { position: Point<Pixels> },
+    /// The `+` was clicked: offer a choice of what the new tab runs, in a
+    /// menu dropped down from the button, which is at `button`.
+    NewTabMenu { button: Bounds<Pixels> },
     /// A terminal in this pane was right-clicked.
     ContextMenu {
         position: Point<Pixels>,
@@ -913,15 +913,15 @@ impl Pane {
                                 .left_0()
                                 .size_full(),
                             )
-                            // Shift-click to choose an agent or a shell.
+                            // A click offers an agent or a shell; Shift-click
+                            // opens a shell straight away.
                             .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                                 if event.modifiers().shift {
-                                    let button = this.new_tab_button.get();
-                                    cx.emit(PaneEvent::NewTabMenu {
-                                        position: button.bottom_left() + point(px(0.), px(4.)),
-                                    });
-                                } else {
                                     cx.emit(PaneEvent::NewTerminal);
+                                } else {
+                                    cx.emit(PaneEvent::NewTabMenu {
+                                        button: this.new_tab_button.get(),
+                                    });
                                 }
                             })),
                     )

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    actions, anchored, deferred, div, prelude::*, px, relative, AnyElement, App, Axis,
-    ClipboardItem, Context,
+    actions, anchored, deferred, div, point, prelude::*, px, relative, AnyElement, App, Axis,
+    Bounds, ClipboardItem, Context,
     DragMoveEvent, EmptyView, Entity, EntityId, FocusHandle, Focusable, FontWeight, KeyDownEvent,
     MouseButton, MouseDownEvent, PathPromptOptions, Pixels, Point, SharedString, Task, WeakEntity,
     Window, WindowControlArea,
@@ -183,6 +183,9 @@ struct ItemMenu {
     /// The file or folder the menu is about: the path that was
     /// right-clicked, or the file a tab shows.
     path: Option<PathBuf>,
+    /// The button the menu dropped down from. Pressing it again closes the
+    /// menu rather than closing and reopening it.
+    anchor: Option<Bounds<Pixels>>,
 }
 
 impl Focusable for Workspace {
@@ -1187,14 +1190,29 @@ impl Workspace {
                 from,
                 placement,
             } => self.move_tab(*item, *from, pane, *placement, window, cx),
-            PaneEvent::NewTerminal => self.spawn_terminal(pane, None, window, cx),
+            PaneEvent::NewTerminal => {
+                self.dismiss_item_menu(cx);
+                self.spawn_terminal(pane, None, window, cx)
+            }
             PaneEvent::Review { path, line, chat } => {
                 self.review_file(path.clone(), *line, chat.clone(), pane, window, cx)
             }
-            PaneEvent::NewTabMenu { position } => {
+            PaneEvent::NewTabMenu { button } => {
+                // A second click on the `+` closes its menu.
+                let open = self.item_menu.as_ref().is_some_and(|menu| {
+                    menu.origin == MenuOrigin::NewTab && menu.pane == *pane
+                });
+                if open {
+                    self.dismiss_item_menu(cx);
+                    return;
+                }
                 // The menu belongs to the pane rather than one of its tabs.
                 let item = pane.entity_id();
-                self.open_item_menu(*position, pane.clone(), item, MenuOrigin::NewTab, None, cx)
+                let position = button.bottom_left() + point(px(0.), px(4.));
+                self.open_item_menu(position, pane.clone(), item, MenuOrigin::NewTab, None, cx);
+                if let Some(menu) = &mut self.item_menu {
+                    menu.anchor = Some(*button);
+                }
             }
         }
     }
@@ -1356,6 +1374,7 @@ impl Workspace {
             is_page,
             chat,
             path,
+            anchor: None,
         });
         cx.notify();
     }
@@ -1665,9 +1684,20 @@ impl Workspace {
                             .rounded(px(8.))
                             .shadow_lg()
                             .text_color(theme::text())
-                            .on_mouse_down_out(
-                                cx.listener(|this, _, _, cx| this.dismiss_item_menu(cx)),
-                            )
+                            .on_mouse_down_out(cx.listener(
+                                |this, event: &MouseDownEvent, _, cx| {
+                                    // The button the menu came from closes
+                                    // it with its own click.
+                                    let on_anchor = this
+                                        .item_menu
+                                        .as_ref()
+                                        .and_then(|menu| menu.anchor)
+                                        .is_some_and(|button| button.contains(&event.position));
+                                    if !on_anchor {
+                                        this.dismiss_item_menu(cx);
+                                    }
+                                },
+                            ))
                             .children(rows),
                     ),
             )
