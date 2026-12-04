@@ -89,8 +89,6 @@ pub enum PaneEvent {
         /// The file or folder named by the text under the pointer.
         path: Option<PathBuf>,
     },
-    /// An agent chat in this pane asked to be shown in a terminal instead.
-    OpenInTerminal { item: EntityId },
     /// An agent chat in this pane asked for a file it changed to be shown
     /// with its changes marked.
     Review {
@@ -373,9 +371,6 @@ impl Pane {
                     path: path.clone(),
                     line: *line,
                     chat: agent.downgrade(),
-                }),
-                AgentEvent::OpenInTerminal => cx.emit(PaneEvent::OpenInTerminal {
-                    item: agent.entity_id(),
                 }),
             });
             self.subscriptions.insert(agent.entity_id(), subscription);

@@ -72,8 +72,6 @@ pub enum AgentEvent {
     Open(LinkTarget),
     /// Show a file this chat changed, with the chat's changes marked in it.
     Review { path: PathBuf, line: Option<u32> },
-    /// Show this chat in a terminal instead.
-    OpenInTerminal,
 }
 
 enum Protocol {
@@ -144,9 +142,6 @@ pub struct AgentView {
     /// The chat running here, once the agent has said which it is.
     pub session_id: Option<String>,
     title: Option<String>,
-    model: Option<String>,
-    /// Context in use, and how much the model has, in tokens.
-    usage: Option<(u64, Option<u64>)>,
     /// The transcript's own focus, for copying what is selected in it.
     focus_handle: FocusHandle,
     composer: Entity<TextInput>,
@@ -221,8 +216,6 @@ impl AgentView {
             cwd: options.cwd,
             session_id: options.resume.clone(),
             title: options.title,
-            model: None,
-            usage: None,
             focus_handle: cx.focus_handle(),
             composer,
             list: ListState::new(1, ListAlignment::Bottom, px(800.)),
@@ -422,20 +415,13 @@ impl AgentView {
 
     fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
         match &update {
-            Update::Session { id, model } => {
+            Update::Session { id, .. } => {
                 self.session_id = Some(id.clone());
-                if model.is_some() {
-                    self.model = model.clone();
-                }
                 cx.emit(AgentEvent::TitleChanged);
             }
             Update::Title(title) => {
                 self.title = Some(title.clone());
                 cx.emit(AgentEvent::TitleChanged);
-            }
-            Update::Usage { tokens, window } => {
-                let window = window.or(self.usage.and_then(|(_, window)| window));
-                self.usage = Some((*tokens, window));
             }
             Update::RetryLater => {
                 self._retry = Some(cx.spawn(async move |this, cx| {
@@ -621,7 +607,14 @@ impl AgentView {
             .press(event.position, event.click_count, event.modifiers.shift);
         if self.selection.range().is_some() {
             window.focus(&self.focus_handle);
+        } else {
+            // With nothing selected to copy, a click leaves the cursor in the
+            // message box, so what is typed next goes to the agent.
+            window.focus(&self.composer.focus_handle(cx));
         }
+        // Keeps the transcript, and the pane round it, from taking focus
+        // themselves.
+        window.prevent_default();
         cx.notify();
     }
 
@@ -1719,54 +1712,9 @@ impl AgentView {
         )
     }
 
+    /// The box messages are typed in: Return sends, Esc stops the agent.
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let working = self.transcript.working;
-        let has_text = !self.composer.read(cx).text().trim().is_empty();
         let focused = self.composer.focus_handle(cx).is_focused(window);
-        let tint = match self.agent {
-            Agent::Claude => theme::claude(),
-            Agent::Codex => theme::codex(),
-        };
-        let mut details = Vec::new();
-        if let Some(model) = &self.model {
-            details.push(shown_model(model));
-        }
-        if let Some((tokens, Some(window))) = self.usage {
-            if window > 0 {
-                details.push(format!("{}% context", (tokens * 100 / window).min(100)));
-            }
-        }
-        let send = div()
-            .id("send")
-            .size(px(24.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(style::BUTTON_RADIUS))
-            .cursor_pointer();
-        let send = if working && !has_text {
-            send.bg(style::inset())
-                .border_1()
-                .border_color(style::edge())
-                .hover(|style| style.border_color(theme::border_strong()))
-                .child(icon("stop", px(10.), theme::text()))
-                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-        } else {
-            send.when(has_text, |send| send.bg(theme::accent()))
-                .when(!has_text, |send| {
-                    send.bg(style::inset())
-                        .border_1()
-                        .border_color(style::edge())
-                        .cursor_default()
-                })
-                .child(icon(
-                    "arrow-up",
-                    px(14.),
-                    if has_text { style::on_accent() } else { theme::text_faint() },
-                ))
-                .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-        };
         div()
             .w_full()
             .px(px(12.))
@@ -1787,59 +1735,11 @@ impl AgentView {
                     .child(
                         div()
                             .px(px(12.))
-                            .pt(px(10.))
-                            .pb(px(4.))
-                            .min_h(px(28.))
+                            .py(px(9.))
+                            .min_h(px(20.))
                             .text_size(px(style::TEXT_SIZE))
                             .text_color(theme::text())
                             .child(self.composer.clone()),
-                    )
-                    .child(
-                        div()
-                            .h(px(36.))
-                            .px(px(8.))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(px(style::SMALL_TEXT))
-                            .child(
-                                div()
-                                    .h(px(22.))
-                                    .px(px(4.))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .text_color(theme::text_muted())
-                                    .child(icon("sparkle", px(11.), tint))
-                                    .child(self.agent.label()),
-                            )
-                            .when(!details.is_empty(), |row| {
-                                row.child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(theme::text_faint())
-                                        .child(SharedString::from(details.join(" · "))),
-                                )
-                            })
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .id("open-in-terminal")
-                                    .h(px(22.))
-                                    .px(px(7.))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .rounded(px(style::BUTTON_RADIUS))
-                                    .text_color(theme::text_faint())
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(theme::bg_hover()).text_color(theme::text_muted()))
-                                    .child(icon("terminal", px(12.), theme::text_faint()))
-                                    .child("Terminal")
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentEvent::OpenInTerminal))),
-                            )
-                            .child(send),
                     ),
             )
             .into_any_element()
@@ -1861,6 +1761,17 @@ impl Render for AgentView {
             .text_size(px(style::TEXT_SIZE))
             .line_height(relative(1.55))
             .text_color(theme::text())
+            // A click anywhere else in the page, round the message box or on
+            // the files it changed, puts the cursor in the message box too.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if !window.default_prevented() {
+                        window.focus(&this.composer.focus_handle(cx));
+                        window.prevent_default();
+                    }
+                }),
+            )
             .on_drop(cx.listener(|this, dragged: &DraggedPath, window, cx| {
                 let path = dragged.path.clone();
                 this.mention(&path, window, cx)
@@ -2296,12 +2207,6 @@ fn split_path(shown: &str) -> (String, String) {
     }
 }
 
-/// A model's id as it is worth showing: `claude-opus-5-5` becomes `opus-5-5`.
-fn shown_model(model: &str) -> String {
-    let model = model.strip_prefix("claude-").unwrap_or(model);
-    model.split('[').next().unwrap_or(model).to_string()
-}
-
 fn duration(seconds: f64) -> String {
     let seconds = seconds.round() as u64;
     match seconds {
@@ -2365,12 +2270,10 @@ mod tests {
     }
 
     #[test]
-    fn durations_and_models_read_naturally() {
+    fn durations_read_naturally() {
         assert_eq!(duration(4.2), "4s");
         assert_eq!(duration(125.), "2m 5s");
         assert_eq!(duration(3700.), "1h 1m");
-        assert_eq!(shown_model("claude-opus-5-5[1m]"), "opus-5-5");
-        assert_eq!(shown_model("gpt-6.2-astra"), "gpt-6.2-astra");
     }
 
     #[test]

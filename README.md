@@ -24,9 +24,10 @@ searchable list.
   commands with their output, to-do lists, and permission questions you
   answer with a click. The files changed so far sit above the box you type
   in. Pages take their colors from the theme, on flat brushed-metal plates.
-  `Return` sends, `⇧Return` starts a new line and `Esc` stops the agent;
-  **Terminal** in the box, or right-clicking the tab, swaps the page for
-  the CLI in a terminal on the same chat, and **Open as Chat** swaps back.
+  `Return` sends, `⇧Return` starts a new line and `Esc` stops the agent.
+  Clicking anywhere in the page, or coming back to its window, puts the
+  cursor in the box. Right-clicking the tab swaps the page for the CLI in a
+  terminal on the same chat, and **Open as Chat** swaps back.
 - **Look over a chat's changes.** Click a file the chat changed, or
   **Review** beside the changed files, and it opens beside the chat with
   the chat's work marked in it, as Cursor shows an agent's: compared with

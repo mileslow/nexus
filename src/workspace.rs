@@ -222,6 +222,7 @@ impl Workspace {
                 // Catch up on whatever changed while the app was in the background.
                 this.file_tree.update(cx, |tree, cx| tree.refresh(cx));
                 this.sessions.update(cx, |sessions, cx| sessions.rescan(cx));
+                this.focus_chat(window, cx);
             }
         })
         .detach();
@@ -1155,7 +1156,6 @@ impl Workspace {
                 placement,
             } => self.move_tab(*item, *from, pane, *placement, window, cx),
             PaneEvent::NewTerminal => self.spawn_terminal(pane, None, window, cx),
-            PaneEvent::OpenInTerminal { item } => self.switch_view(pane, *item, window, cx),
             PaneEvent::Review { path, line, chat } => {
                 self.review_file(path.clone(), *line, chat.clone(), pane, window, cx)
             }
@@ -1657,6 +1657,21 @@ impl Workspace {
 
     fn focus_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_pane.read(cx).focus_active(window, cx);
+    }
+
+    /// Coming back to a window whose active tab is a chat puts the cursor in
+    /// its message box, so typing goes straight to the agent. Focus somewhere
+    /// else, such as the sidebar or another pane, is left where it was.
+    fn focus_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.active_pane.read(cx);
+        let Some(PaneItem::Agent(agent)) = pane.active_item() else {
+            return;
+        };
+        let elsewhere = window.focused(cx).is_some()
+            && !pane.focus_handle(cx).contains_focused(window, cx);
+        if !elsewhere {
+            window.focus(&agent.focus_handle(cx));
+        }
     }
 
     fn cycle_pane(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
