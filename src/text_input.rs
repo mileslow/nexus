@@ -28,6 +28,8 @@ actions!(
         Home,
         End,
         DeleteToStart,
+        DeleteWordBack,
+        DeleteWordForward,
         Paste,
         Cut,
         Copy,
@@ -67,7 +69,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(keys("cmd-left", "ctrl-left"), Home, ctx),
         KeyBinding::new(keys("cmd-right", "ctrl-right"), End, ctx),
         KeyBinding::new("ctrl-e", End, ctx),
-        KeyBinding::new(keys("cmd-backspace", "ctrl-backspace"), DeleteToStart, ctx),
+        KeyBinding::new("ctrl-backspace", DeleteWordBack, ctx),
+        KeyBinding::new("ctrl-delete", DeleteWordForward, ctx),
         KeyBinding::new("ctrl-u", DeleteToStart, ctx),
         KeyBinding::new("enter", Submit, ctx),
         KeyBinding::new("escape", Cancel, ctx),
@@ -75,8 +78,14 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", MoveUp, ctx),
     ]);
     if cfg!(target_os = "macos") {
-        // The Mac's Emacs-style line start; on Windows Ctrl+A selects all.
-        cx.bind_keys([KeyBinding::new("ctrl-a", Home, ctx)]);
+        cx.bind_keys([
+            // The Mac's Emacs-style line start; on Windows Ctrl+A selects all.
+            KeyBinding::new("ctrl-a", Home, ctx),
+            // The Mac's own word and line deleting, beside Ctrl's.
+            KeyBinding::new("alt-backspace", DeleteWordBack, ctx),
+            KeyBinding::new("alt-delete", DeleteWordForward, ctx),
+            KeyBinding::new("cmd-backspace", DeleteToStart, ctx),
+        ]);
     }
     // Only a field that wraps has lines to break, indent and select across.
     let ctx = Some("TextInput && multiline");
@@ -118,6 +127,90 @@ fn line_end(content: &str, offset: usize) -> usize {
     content[offset..]
         .find('\n')
         .map_or(content.len(), |at| offset + at)
+}
+
+/// What a character is to deleting a word at a time: letters, digits and
+/// underscores make up words, and a run of other marks counts as one too.
+#[derive(Clone, Copy, PartialEq)]
+enum CharKind {
+    Space,
+    Word,
+    Mark,
+}
+
+fn char_kind(c: char) -> CharKind {
+    if c.is_whitespace() {
+        CharKind::Space
+    } else if c.is_alphanumeric() || c == '_' {
+        CharKind::Word
+    } else {
+        CharKind::Mark
+    }
+}
+
+/// Where the word before `offset` begins: back over the spaces before it,
+/// then over the run of word characters or of marks before them. A line
+/// break is taken on its own, and the spaces before one go without it.
+fn word_start(content: &str, offset: usize) -> usize {
+    let mut chars = content[..offset].char_indices().rev().peekable();
+    if let Some(&(at, '\n')) = chars.peek() {
+        return at;
+    }
+    let mut start = offset;
+    while let Some(&(at, c)) = chars.peek() {
+        if c == '\n' || char_kind(c) != CharKind::Space {
+            break;
+        }
+        start = at;
+        chars.next();
+    }
+    let Some(&(_, first)) = chars.peek() else {
+        return start;
+    };
+    if first == '\n' {
+        return start;
+    }
+    let kind = char_kind(first);
+    for (at, c) in chars {
+        if char_kind(c) != kind {
+            break;
+        }
+        start = at;
+    }
+    start
+}
+
+/// Where the word after `offset` ends: the same as `word_start`, forward.
+fn word_end(content: &str, offset: usize) -> usize {
+    let mut chars = content[offset..]
+        .char_indices()
+        .map(|(at, c)| (offset + at, c))
+        .peekable();
+    if let Some(&(at, '\n')) = chars.peek() {
+        return at + 1;
+    }
+    let mut end = offset;
+    while let Some(&(at, c)) = chars.peek() {
+        if c == '\n' || char_kind(c) != CharKind::Space {
+            break;
+        }
+        end = at + c.len_utf8();
+        chars.next();
+    }
+    let Some(&(_, first)) = chars.peek() else {
+        return end;
+    };
+    if first == '\n' {
+        return end;
+    }
+    let kind = char_kind(first);
+    for (at, c) in chars {
+        if char_kind(c) != kind {
+            break;
+        }
+        end = at + c.len_utf8();
+    }
+    end
 }
 
 /// One row of text on screen: a whole line, or a piece of a wrapped one.
@@ -390,6 +483,27 @@ impl TextInput {
         }
         self.selected_range = start..cursor;
         self.selection_reversed = false;
+        self.replace_text_in_range(None, "", window, cx)
+    }
+
+    /// Ctrl+Delete, and Option+Delete on a Mac: the word before the cursor,
+    /// or what is selected.
+    fn delete_word_back(&mut self, _: &DeleteWordBack, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let cursor = self.cursor_offset();
+            self.selected_range = word_start(&self.content, cursor)..cursor;
+            self.selection_reversed = false;
+        }
+        self.replace_text_in_range(None, "", window, cx)
+    }
+
+    /// Ctrl or Option with the forward Delete key: the word after the cursor.
+    fn delete_word_forward(&mut self, _: &DeleteWordForward, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let cursor = self.cursor_offset();
+            self.selected_range = cursor..word_end(&self.content, cursor);
+            self.selection_reversed = false;
+        }
         self.replace_text_in_range(None, "", window, cx)
     }
 
@@ -1049,6 +1163,8 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
             .on_action(cx.listener(Self::delete_to_start))
+            .on_action(cx.listener(Self::delete_word_back))
+            .on_action(cx.listener(Self::delete_word_forward))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
@@ -1100,6 +1216,39 @@ mod tests {
         assert_eq!(line_break_at(content, content.len()), "\n\t");
         // Only the indentation before the cursor is there to carry on.
         assert_eq!(line_break_at(content, 8), "\n  ");
+    }
+
+    #[test]
+    fn a_word_is_deleted_with_the_spaces_before_it() {
+        let back = |content: &str| {
+            let start = word_start(content, content.len());
+            format!("{}|", &content[..start])
+        };
+        assert_eq!(back("fix the parser"), "fix the |");
+        assert_eq!(back("fix the parser  "), "fix the |");
+        assert_eq!(back("open view.rs"), "open view.|");
+        assert_eq!(back("call foo();"), "call foo|");
+        assert_eq!(back("snake_case_name"), "|");
+        assert_eq!(back("héllo wörld"), "héllo |");
+        assert_eq!(back(""), "|");
+        // A line break goes on its own, and spaces before one without it.
+        assert_eq!(back("first\n"), "first|");
+        assert_eq!(back("first\n   "), "first\n|");
+    }
+
+    #[test]
+    fn a_word_after_the_cursor_is_deleted_the_same_way() {
+        let forward = |content: &str| {
+            let end = word_end(content, 0);
+            format!("|{}", &content[end..])
+        };
+        assert_eq!(forward("fix the parser"), "| the parser");
+        assert_eq!(forward("  the parser"), "| parser");
+        assert_eq!(forward("();"), "|");
+        assert_eq!(forward("\nnext"), "|next");
+        assert_eq!(forward("   \nnext"), "|\nnext");
+        assert_eq!(forward("wörld!"), "|!");
+        assert_eq!(forward(""), "|");
     }
 
     #[test]

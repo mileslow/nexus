@@ -238,6 +238,8 @@ for Windows. The Windows installer is described in
 | `⇧PageUp` / `⇧PageDown` | same | Scroll back through terminal history |
 | `⇧Enter` | same | Insert a newline in an agent prompt |
 | `Esc` | same | In a chat page: stop the agent |
+| `⌃⌫` or `⌥⌫` / `⌃⌦` or `⌥⌦` | `Ctrl+Backspace` / `Ctrl+Delete` | In a text box (a chat's message box, a search field): delete the word before / after the cursor |
+| `⌘⌫` or `⌃U` | `Ctrl+U` | In a text box: delete to the start of the line |
 | Right-click a terminal | same | Copy the selected text, split up / right / down / left, or close it; on a file path, show it in Finder (Explorer on Windows) or copy the path |
 | Right-click a tab | same | Bookmark or pin the agent chat it runs, open it in a terminal or as a page, close it, or bookmark and close; for a file's tab, show the file in Finder or copy its path |
 | Right-click a file | same | In the sidebar, in search results or above an open file: show it in Finder (Explorer on Windows) or copy its path |
