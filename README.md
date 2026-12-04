@@ -11,7 +11,8 @@ searchable list.
 ## Features
 
 - **Tiled terminals.** Split right or down, drag dividers to resize, and keep
-  several tabs per pane. Every terminal is listed in the sidebar with a dot
+  several tabs per pane. `⇧`-click a pane's `+` to pick what the new tab
+  runs: Claude Code, Codex or a plain terminal. Every terminal is listed in the sidebar with a dot
   showing whether it is working, finished while you were elsewhere, or rang
   the bell. `⌘1`–`⌘9` jump straight to one. (Shortcuts are written here as
   on a Mac; [Keys](#keys) lists the Windows ones.)
@@ -194,6 +195,7 @@ for Windows. The Windows installer is described in
 | `⌘O` | `Ctrl+Shift+O` | Open a folder as a workspace |
 | `⌘T` | `Ctrl+Shift+T` | New terminal tab |
 | `⌘⇧C` / `⌘⇧X` | `Alt+Shift+C` / `Alt+Shift+X` | New Claude / Codex chat |
+| `⇧`-click a pane's `+` | same | Choose what the new tab runs: Claude Code, Codex or a terminal |
 | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split right / down |
 | `⌘W` | `Ctrl+Shift+W` | Close tab (closes the pane with its last tab) |
 | `⌘]` / `⌘[` | `Alt+→` / `Alt+←` | Next / previous pane |

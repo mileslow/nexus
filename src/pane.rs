@@ -1,12 +1,14 @@
 //! A pane: a strip of tabs over one visible terminal or file.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, App, Bounds, Context, DragMoveEvent, Entity, EntityId,
-    EventEmitter, FocusHandle, Focusable, MouseButton, MouseDownEvent, Pixels, Point, Rgba, SharedString,
-    Subscription, Window,
+    canvas, div, point, prelude::*, px, AnyElement, App, Bounds, ClickEvent, Context,
+    DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle, Focusable, MouseButton,
+    MouseDownEvent, Pixels, Point, Rgba, SharedString, Subscription, Window,
 };
 
 use crate::assets::icon;
@@ -64,6 +66,9 @@ pub enum PaneEvent {
     Open(LinkTarget),
     Split(Direction),
     NewTerminal,
+    /// The `+` was Shift-clicked: offer a choice of what the new tab runs,
+    /// in a menu whose top-left corner is at `position`.
+    NewTabMenu { position: Point<Pixels> },
     /// A terminal in this pane was right-clicked.
     ContextMenu {
         position: Point<Pixels>,
@@ -173,6 +178,8 @@ pub struct Pane {
     subscriptions: HashMap<EntityId, Subscription>,
     /// Where a tab being dragged over this pane's body would land.
     drop_zone: Option<DropZone>,
+    /// Where the `+` was last drawn, so the new-tab menu can drop down from it.
+    new_tab_button: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl EventEmitter<PaneEvent> for Pane {}
@@ -234,6 +241,7 @@ impl Pane {
             focus_handle,
             subscriptions: HashMap::new(),
             drop_zone: None,
+            new_tab_button: Rc::default(),
         }
     }
 
@@ -607,6 +615,7 @@ impl Pane {
         let tabs: Vec<AnyElement> = (0..self.items.len())
             .map(|index| self.render_tab(index, pane_focused, cx).into_any_element())
             .collect();
+        let new_tab_button = self.new_tab_button.clone();
         div()
             .h(theme::TAB_HEIGHT)
             .flex_none()
@@ -652,7 +661,28 @@ impl Pane {
                     .px(px(4.))
                     .child(
                         icon_button("new-terminal", "plus")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::NewTerminal))),
+                            .relative()
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| new_tab_button.set(bounds),
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full(),
+                            )
+                            // Shift-click to choose an agent or a shell.
+                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                if event.modifiers().shift {
+                                    let button = this.new_tab_button.get();
+                                    cx.emit(PaneEvent::NewTabMenu {
+                                        position: button.bottom_left() + point(px(0.), px(4.)),
+                                    });
+                                } else {
+                                    cx.emit(PaneEvent::NewTerminal);
+                                }
+                            })),
                     )
                     .child(icon_button("split-right", "split-right").on_click(
                         cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Split(Direction::Right))),

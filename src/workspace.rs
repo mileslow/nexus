@@ -90,6 +90,8 @@ enum MenuChoice {
     /// Pin the tab's chat to the top of the chat list, or unpin it.
     Pin(bool),
     BookmarkAndClose,
+    /// Open a new tab in the menu's pane running this agent, or a shell.
+    NewTab(Option<Agent>),
 }
 
 /// What was right-clicked to open the menu, which decides what it offers.
@@ -104,6 +106,8 @@ enum MenuOrigin {
     /// A file or folder, in the sidebar or above an open file: show it in
     /// the file manager, copy its path.
     Path,
+    /// A pane's `+`, Shift-clicked: what to run in a new tab.
+    NewTab,
 }
 
 /// Where a file that is not open yet gets its tab.
@@ -143,7 +147,8 @@ pub struct Workspace {
     files_share: f32,
     next_split_id: usize,
     window_active: bool,
-    /// The right-click menu for a terminal, while it is open.
+    /// The right-click menu for a terminal (or the menu of a pane's
+    /// Shift-clicked `+`), while it is open.
     item_menu: Option<ItemMenu>,
     theme_picker: Entity<ThemePicker>,
     update_badge: Entity<UpdateBadge>,
@@ -622,12 +627,17 @@ impl Workspace {
         }
     }
 
-    fn spawn_agent(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) {
+    fn spawn_agent(
+        &mut self,
+        pane: &Entity<Pane>,
+        agent: Agent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let command = match agent {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
         };
-        let pane = self.active_pane.clone();
         let options = SpawnOptions {
             cwd: self.root.clone(),
             command: Some(command.to_string()),
@@ -636,7 +646,7 @@ impl Workspace {
             session_id: None,
             workspace_root: self.root.clone(),
         };
-        self.spawn_terminal(&pane, Some(options), window, cx);
+        self.spawn_terminal(pane, Some(options), window, cx);
     }
 
     /// Shows a chat in the active pane, resuming it in a new terminal unless
@@ -897,6 +907,11 @@ impl Workspace {
                 placement,
             } => self.move_tab(*item, *from, pane, *placement, window, cx),
             PaneEvent::NewTerminal => self.spawn_terminal(pane, None, window, cx),
+            PaneEvent::NewTabMenu { position } => {
+                // The menu belongs to the pane rather than one of its tabs.
+                let item = pane.entity_id();
+                self.open_item_menu(*position, pane.clone(), item, MenuOrigin::NewTab, None, cx)
+            }
         }
     }
 
@@ -1113,6 +1128,14 @@ impl Workspace {
                 self.split_pane(&menu.pane, direction, window, cx);
                 false
             }
+            MenuChoice::NewTab(Some(agent)) => {
+                self.spawn_agent(&menu.pane, agent, window, cx);
+                false
+            }
+            MenuChoice::NewTab(None) => {
+                self.spawn_terminal(&menu.pane, None, window, cx);
+                false
+            }
             MenuChoice::Close => true,
             // Without a chat to bookmark, leave the tab open.
             MenuChoice::BookmarkAndClose => menu.chat.is_some(),
@@ -1135,6 +1158,11 @@ impl Workspace {
                    glyph: &'static str,
                    label: &'static str,
                    choice: Option<MenuChoice>| {
+            // An agent's row has the agent's color, as its tabs do.
+            let tint = match choice {
+                Some(MenuChoice::NewTab(Some(agent))) => terminal_glyph(Some(agent)).1,
+                _ => theme::text_muted(),
+            };
             let row = div()
                 .id(id)
                 .h(px(26.))
@@ -1147,7 +1175,7 @@ impl Workspace {
                 Some(choice) => row
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::bg_active()))
-                    .child(icon(glyph, px(13.), theme::text_muted()))
+                    .child(icon(glyph, px(13.), tint))
                     .child(label)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.choose_from_item_menu(choice, window, cx)
@@ -1216,6 +1244,26 @@ impl Workspace {
         }
         match menu.origin {
             MenuOrigin::Path => {}
+            MenuOrigin::NewTab => rows.extend([
+                row(
+                    "menu-new-claude",
+                    "sparkle",
+                    "Claude Code",
+                    Some(MenuChoice::NewTab(Some(Agent::Claude))),
+                ),
+                row(
+                    "menu-new-codex",
+                    "sparkle",
+                    "Codex",
+                    Some(MenuChoice::NewTab(Some(Agent::Codex))),
+                ),
+                row(
+                    "menu-new-terminal",
+                    "terminal",
+                    "Terminal",
+                    Some(MenuChoice::NewTab(None)),
+                ),
+            ]),
             MenuOrigin::TerminalText => {
                 let copy = menu.selection.is_some().then_some(MenuChoice::Copy);
                 rows.push(row("menu-copy", "copy", "Copy", copy));
@@ -1763,14 +1811,16 @@ impl Workspace {
                 self.render_launch_button("launch-claude", "sparkle", theme::claude(), "Claude")
                     .on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
-                        this.spawn_agent(Agent::Claude, window, cx);
+                        let pane = this.active_pane.clone();
+                        this.spawn_agent(&pane, Agent::Claude, window, cx);
                     })),
             )
             .child(
                 self.render_launch_button("launch-codex", "sparkle", theme::codex(), "Codex")
                     .on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
-                        this.spawn_agent(Agent::Codex, window, cx);
+                        let pane = this.active_pane.clone();
+                        this.spawn_agent(&pane, Agent::Codex, window, cx);
                     })),
             )
             .child(
@@ -1887,11 +1937,13 @@ impl Workspace {
     }
 
     fn new_claude(&mut self, _: &NewClaude, window: &mut Window, cx: &mut Context<Self>) {
-        self.spawn_agent(Agent::Claude, window, cx);
+        let pane = self.active_pane.clone();
+        self.spawn_agent(&pane, Agent::Claude, window, cx);
     }
 
     fn new_codex(&mut self, _: &NewCodex, window: &mut Window, cx: &mut Context<Self>) {
-        self.spawn_agent(Agent::Codex, window, cx);
+        let pane = self.active_pane.clone();
+        self.spawn_agent(&pane, Agent::Codex, window, cx);
     }
 
     /// `⌘F` searches whatever the active pane is showing.
