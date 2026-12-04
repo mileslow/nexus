@@ -3,6 +3,7 @@
 // A Windows app, not a console program that would open a terminal window.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod agent;
 mod app_state;
 mod assets;
 mod chat_search;
@@ -89,6 +90,7 @@ fn bind_keys(cx: &mut App) {
     find::bind_keys(cx);
     terminal::bind_keys(cx);
     file_view::bind_keys(cx);
+    agent::view::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new(keys("cmd-shift-n", "ctrl-shift-n"), NewWindow, None),
         KeyBinding::new(keys("cmd-t", "ctrl-shift-t"), NewTerminal, None),

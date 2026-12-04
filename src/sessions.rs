@@ -33,6 +33,14 @@ impl Agent {
             Agent::Codex => "Codex",
         }
     }
+
+    /// The command that starts the agent.
+    pub fn command(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -50,11 +58,6 @@ pub struct Session {
 }
 
 impl Session {
-    /// The shell command that reopens this conversation.
-    pub fn resume_command(&self) -> String {
-        resume_command(self.agent, &self.id)
-    }
-
     pub fn project_name(&self) -> &str {
         self.cwd
             .trim_end_matches(['/', '\\'])
@@ -739,7 +742,10 @@ mod tests {
             path: PathBuf::new(),
             haystack: String::new(),
         };
-        assert_eq!(session.resume_command(), "claude --resume abc-123");
+        assert_eq!(
+            resume_command(session.agent, &session.id),
+            "claude --resume abc-123"
+        );
         assert_eq!(session.project_name(), "proj");
     }
 

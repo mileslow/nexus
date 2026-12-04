@@ -13,11 +13,12 @@ use gpui::{
     Window, WindowControlArea,
 };
 
+use crate::agent::{AgentOptions, AgentView};
 use crate::app_state::{SavedAxis, SavedChat, SavedLayout, SavedNode, SavedTab, Store};
 use crate::assets::icon;
 use crate::chrome::{self, AppMenu};
 use crate::file_tree::{FileTree, FileTreeEvent};
-use crate::file_view::{self, FileView, FileViewEvent, Opening};
+use crate::file_view::{self, FileView, FileViewEvent, Opening, ReviewStart};
 use crate::find::{Find, FindNext, FindPrevious};
 use crate::home::display_path;
 use crate::layout::{boundary_share, Direction, Node};
@@ -92,6 +93,9 @@ enum MenuChoice {
     BookmarkAndClose,
     /// Open a new tab in the menu's pane running this agent, or a shell.
     NewTab(Option<Agent>),
+    /// Show an agent's chat as a page instead of in a terminal, or the
+    /// other way round.
+    SwitchView,
 }
 
 /// What was right-clicked to open the menu, which decides what it offers.
@@ -165,8 +169,11 @@ struct ItemMenu {
     /// What was selected when the menu opened. Held here because output
     /// arriving while the menu is up can clear the selection.
     selection: Option<String>,
-    /// Whether the tab is a terminal running an agent.
+    /// Whether the tab is a terminal running an agent, or an agent's chat
+    /// shown as a page.
     runs_agent: bool,
+    /// Whether the tab is an agent's chat shown as a page.
+    is_page: bool,
     /// The id of the chat that agent has open, once it can be told.
     chat: Option<String>,
     /// The file or folder the menu is about: the path that was
@@ -303,6 +310,24 @@ impl Workspace {
 
     /// The chat running in each agent terminal, so it can be resumed later.
     fn running_chats(&self, cx: &App) -> HashMap<EntityId, SavedChat> {
+        let mut chats = HashMap::new();
+        // A chat shown as a page knows which chat it is.
+        for pane in self.panes() {
+            for item in pane.read(cx).items() {
+                let Some(view) = item.as_agent() else { continue };
+                let page = view.read(cx);
+                if let Some(id) = &page.session_id {
+                    chats.insert(
+                        view.entity_id(),
+                        SavedChat {
+                            agent: page.agent,
+                            id: id.clone(),
+                            title: page.title(),
+                        },
+                    );
+                }
+            }
+        }
         let sessions = self.sessions.read(cx);
         let agents: Vec<_> = self
             .terminals(cx)
@@ -312,7 +337,6 @@ impl Workspace {
                 Some((entity.entity_id(), terminal.agent?, entity))
             })
             .collect();
-        let mut chats = HashMap::new();
         if agents.is_empty() {
             return chats;
         }
@@ -320,6 +344,7 @@ impl Workspace {
         // cannot be guessed as another terminal's chat.
         let live = sessions::live_claude_sessions();
         let mut claimed: HashSet<String> = live.values().cloned().collect();
+        claimed.extend(chats.values().map(|chat| chat.id.clone()));
         let mut unknown = Vec::new();
 
         for (id, agent, entity) in &agents {
@@ -372,6 +397,12 @@ impl Workspace {
                         PaneItem::Terminal(terminal) => SavedTab::Terminal {
                             cwd: terminal.read(cx).cwd(),
                             chat: chats.get(&terminal.entity_id()).cloned(),
+                            view: None,
+                        },
+                        PaneItem::Agent(view) => SavedTab::Terminal {
+                            cwd: view.read(cx).cwd(),
+                            chat: chats.get(&view.entity_id()).cloned(),
+                            view: Some(view.read(cx).agent),
                         },
                         PaneItem::File(file) => SavedTab::File {
                             path: file.read(cx).path().to_path_buf(),
@@ -455,7 +486,20 @@ impl Workspace {
                 let pane = self.create_pane(window, cx);
                 for tab in tabs {
                     match tab {
-                        SavedTab::Terminal { cwd, chat } => {
+                        SavedTab::Terminal {
+                            cwd,
+                            chat,
+                            view: Some(agent),
+                        } => {
+                            let options = AgentOptions {
+                                agent: *agent,
+                                cwd: cwd.clone(),
+                                resume: chat.as_ref().map(|chat| chat.id.clone()),
+                                title: chat.as_ref().map(|chat| chat.title.clone()),
+                            };
+                            self.add_agent_view(&pane, options, window, cx);
+                        }
+                        SavedTab::Terminal { cwd, chat, .. } => {
                             let options = SpawnOptions {
                                 cwd: cwd.clone(),
                                 command: chat
@@ -580,6 +624,10 @@ impl Workspace {
                             file.update(cx, |file, cx| file.check_for_changes(cx));
                         }
                     }
+                    PaneItem::Agent(view) => {
+                        let in_view = self.window_active && pane_is_active && index == active;
+                        pane_changed |= view.update(cx, |view, _| view.update_status(in_view));
+                    }
                 }
             }
             if pane_changed {
@@ -600,6 +648,7 @@ impl Workspace {
     fn default_cwd(&self, pane: &Entity<Pane>, cx: &App) -> PathBuf {
         match pane.read(cx).active_item() {
             Some(PaneItem::Terminal(terminal)) => terminal.read(cx).cwd(),
+            Some(PaneItem::Agent(view)) => view.read(cx).cwd(),
             _ => self.root.clone(),
         }
     }
@@ -627,6 +676,7 @@ impl Workspace {
         }
     }
 
+    /// Starts a new chat with `agent`, shown as a page.
     fn spawn_agent(
         &mut self,
         pane: &Entity<Pane>,
@@ -634,23 +684,104 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let command = match agent {
-            Agent::Claude => "claude",
-            Agent::Codex => "codex",
-        };
-        let options = SpawnOptions {
+        let options = AgentOptions {
+            agent,
             cwd: self.root.clone(),
-            command: Some(command.to_string()),
-            label: None,
-            agent: Some(agent),
-            session_id: None,
-            workspace_root: self.root.clone(),
+            resume: None,
+            title: None,
         };
-        self.spawn_terminal(pane, Some(options), window, cx);
+        self.add_agent_view(pane, options, window, cx);
     }
 
-    /// Shows a chat in the active pane, resuming it in a new terminal unless
-    /// it is already running somewhere, in which case that tab is focused.
+    /// Adds a tab showing an agent's chat as a page, and focuses it.
+    fn add_agent_view(
+        &mut self,
+        pane: &Entity<Pane>,
+        options: AgentOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.new(|cx| AgentView::new(options, window, cx));
+        pane.update(cx, |pane, cx| pane.add_item(PaneItem::Agent(view), window, cx));
+    }
+
+    /// Shows an agent's chat in a terminal instead of as a page, or as a
+    /// page instead of in a terminal, in the same place among the tabs.
+    fn switch_view(
+        &mut self,
+        pane: &Entity<Pane>,
+        item: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = pane.read(cx).index_of(item) else {
+            return;
+        };
+        let current = pane.read(cx).items()[index].clone();
+        match current {
+            PaneItem::Agent(view) => {
+                let (agent, cwd, chat, title) = {
+                    let view = view.read(cx);
+                    (view.agent, view.cwd(), view.session_id.clone(), view.chat_title().map(str::to_owned))
+                };
+                let options = SpawnOptions {
+                    cwd,
+                    command: Some(match &chat {
+                        Some(chat) => sessions::resume_command(agent, chat),
+                        None => agent.command().to_string(),
+                    }),
+                    label: title,
+                    agent: Some(agent),
+                    session_id: chat,
+                    workspace_root: self.root.clone(),
+                };
+                match TerminalView::spawn(options, window, cx) {
+                    Ok(terminal) => self.replace_tab(pane, item, PaneItem::Terminal(terminal), window, cx),
+                    Err(error) => eprintln!("nexus: failed to start terminal: {error:#}"),
+                }
+            }
+            PaneItem::Terminal(terminal) => {
+                let Some(agent) = terminal.read(cx).agent else {
+                    return;
+                };
+                let chat = self.running_chats(cx).remove(&item);
+                let options = AgentOptions {
+                    agent,
+                    cwd: terminal.read(cx).cwd(),
+                    resume: chat.as_ref().map(|chat| chat.id.clone()),
+                    title: chat.map(|chat| chat.title),
+                };
+                let view = cx.new(|cx| AgentView::new(options, window, cx));
+                self.replace_tab(pane, item, PaneItem::Agent(view), window, cx);
+            }
+            PaneItem::File(_) => {}
+        }
+    }
+
+    /// Puts `replacement` where tab `item` is, and closes that tab.
+    fn replace_tab(
+        &mut self,
+        pane: &Entity<Pane>,
+        item: EntityId,
+        replacement: PaneItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        pane.update(cx, |pane, cx| {
+            let Some(index) = pane.index_of(item) else {
+                return;
+            };
+            // Added beside the old tab before that is closed: closing it
+            // first could empty the pane, which would close the pane too.
+            pane.insert_item(index + 1, replacement, window, cx);
+            pane.close_item(index, window, cx);
+        });
+        self.sync_open_sessions(cx);
+        cx.notify();
+    }
+
+    /// Shows a chat in the active pane, resuming it as a page unless it is
+    /// already open somewhere, in which case that tab is focused.
     fn open_session(&mut self, session: &Session, window: &mut Window, cx: &mut Context<Self>) {
         for pane in self.panes() {
             let existing = pane.read(cx).index_of_session(&session.id, cx);
@@ -665,15 +796,13 @@ impl Workspace {
             PathBuf::from(&session.cwd)
         };
         let pane = self.active_pane.clone();
-        let options = SpawnOptions {
+        let options = AgentOptions {
+            agent: session.agent,
             cwd,
-            command: Some(session.resume_command()),
-            label: Some(session.title.clone()),
-            agent: Some(session.agent),
-            session_id: Some(session.id.clone()),
-            workspace_root: self.root.clone(),
+            resume: Some(session.id.clone()),
+            title: Some(session.title.clone()),
         };
-        self.spawn_terminal(&pane, Some(options), window, cx);
+        self.add_agent_view(&pane, options, window, cx);
     }
 
     /// Every terminal in sidebar order, with the pane and tab that hold it.
@@ -689,9 +818,23 @@ impl Workspace {
         out
     }
 
+    /// Every terminal and agent chat in sidebar order, with the pane and
+    /// tab that hold it.
+    fn sidebar_items(&self, cx: &App) -> Vec<(Entity<Pane>, usize, PaneItem)> {
+        let mut out = Vec::new();
+        for pane in self.panes() {
+            for (index, item) in pane.read(cx).items().iter().enumerate() {
+                if !matches!(item, PaneItem::File(_)) {
+                    out.push((pane.clone(), index, item.clone()));
+                }
+            }
+        }
+        out
+    }
+
     /// Jumps to the nth terminal listed in the sidebar (zero-based).
     fn select_terminal(&mut self, position: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((pane, index, _)) = self.terminals(cx).into_iter().nth(position) {
+        if let Some((pane, index, _)) = self.sidebar_items(cx).into_iter().nth(position) {
             pane.update(cx, |pane, cx| pane.activate(index, window, cx));
         }
     }
@@ -700,11 +843,12 @@ impl Workspace {
         let mut ids = HashSet::new();
         for pane in self.panes() {
             for item in pane.read(cx).items() {
-                if let PaneItem::Terminal(terminal) = item {
-                    if let Some(id) = &terminal.read(cx).session_id {
-                        ids.insert(id.clone());
-                    }
-                }
+                let id = match item {
+                    PaneItem::Terminal(terminal) => terminal.read(cx).session_id.clone(),
+                    PaneItem::Agent(view) => view.read(cx).session_id.clone(),
+                    PaneItem::File(_) => None,
+                };
+                ids.extend(id);
             }
         }
         self.sessions
@@ -773,6 +917,9 @@ impl Workspace {
                 FileViewEvent::OpenPath(path) => {
                     this.open_file(path.clone(), None, FilePlacement::ActivePane, window, cx)
                 }
+                FileViewEvent::ReviewStep { path, last } => {
+                    this.review_step(view.clone(), path.clone(), *last, window, cx)
+                }
             },
         )
         .detach();
@@ -787,35 +934,136 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_file(path, line, placement, window, cx);
+    }
+
+    /// Opens a file as [`Self::open_file`] does, and gives back its viewer
+    /// when it is shown here: whether it was already open, and so whether
+    /// it has a tab of its own now.
+    fn show_file(
+        &mut self,
+        path: PathBuf,
+        line: Option<u32>,
+        placement: FilePlacement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Entity<FileView>, bool)> {
         let path = links::normalize(&path);
         // What the viewer cannot show goes to the program the system has
         // for it; a program is only pointed at, never run.
         match file_view::opening_for(&path) {
             Opening::Here => {}
-            Opening::System => return cx.open_with_system(&path),
-            Opening::Reveal => return cx.reveal_path(&path),
-        }
-        for pane in self.panes() {
-            let existing = pane.read(cx).index_of_file(&path, cx);
-            if let Some(index) = existing {
-                pane.update(cx, |pane, cx| {
-                    pane.activate(index, window, cx);
-                    if let Some(PaneItem::File(file)) = pane.active_item() {
-                        file.update(cx, |file, cx| file.go_to_line(line, cx));
-                    }
-                });
-                self.file_pane = Some(pane.downgrade());
-                self.file_tree.update(cx, |tree, cx| tree.reveal(&path, cx));
-                return;
+            Opening::System => {
+                cx.open_with_system(&path);
+                return None;
             }
+            Opening::Reveal => {
+                cx.reveal_path(&path);
+                return None;
+            }
+        }
+        if let Some(file) = self.go_to_open_file(&path, window, cx) {
+            file.update(cx, |file, cx| file.go_to_line(line, cx));
+            return Some((file, true));
         }
 
         let target = self.file_target(placement, window, cx);
         let view = self.new_file_view(path.clone(), line, window, cx);
         target.update(cx, |pane, cx| {
-            pane.add_item(PaneItem::File(view), window, cx)
+            pane.add_item(PaneItem::File(view.clone()), window, cx)
         });
         self.file_pane = Some(target.downgrade());
+        self.file_tree.update(cx, |tree, cx| tree.reveal(&path, cx));
+        cx.notify();
+        Some((view, false))
+    }
+
+    /// Brings forward the tab already showing `path`, if there is one.
+    fn go_to_open_file(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<FileView>> {
+        for pane in self.panes() {
+            let Some(index) = pane.read(cx).index_of_file(path, cx) else {
+                continue;
+            };
+            let file = pane.update(cx, |pane, cx| {
+                pane.activate(index, window, cx);
+                match pane.active_item() {
+                    Some(PaneItem::File(file)) => Some(file.clone()),
+                    _ => None,
+                }
+            });
+            self.file_pane = Some(pane.downgrade());
+            self.file_tree.update(cx, |tree, cx| tree.reveal(path, cx));
+            return file;
+        }
+        None
+    }
+
+    /// Shows a file a chat changed with the chat's changes marked in it,
+    /// at `line` or else at the first change.
+    fn review_file(
+        &mut self,
+        path: PathBuf,
+        line: Option<u32>,
+        chat: WeakEntity<AgentView>,
+        source: &Entity<Pane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let placement = FilePlacement::Beside(source);
+        let Some((view, was_open)) = self.show_file(path, line, placement, window, cx) else {
+            return;
+        };
+        let start = line.is_none().then_some(ReviewStart::First);
+        view.update(cx, |view, cx| view.review(chat, start, !was_open, cx));
+    }
+
+    /// Goes on from one file of a chat being looked over to another: to
+    /// its tab if it has one, or else in place of a tab opened only to
+    /// look over the chat's changes, as Cursor's review moves from file to
+    /// file in one place.
+    fn review_step(
+        &mut self,
+        from: Entity<FileView>,
+        path: PathBuf,
+        last: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = from.read(cx).review_chat() else {
+            return;
+        };
+        let path = links::normalize(&path);
+        let start = Some(if last { ReviewStart::Last } else { ReviewStart::First });
+        if file_view::opening_for(&path) != Opening::Here {
+            return self.open_file(path, None, FilePlacement::ActivePane, window, cx);
+        }
+        if let Some(file) = self.go_to_open_file(&path, window, cx) {
+            file.update(cx, |file, cx| file.review(chat, start, false, cx));
+            return;
+        }
+        let Some(pane) = self
+            .panes()
+            .into_iter()
+            .find(|pane| pane.read(cx).index_of(from.entity_id()).is_some())
+        else {
+            return;
+        };
+        let view = self.new_file_view(path.clone(), None, window, cx);
+        view.update(cx, |view, cx| view.review(chat, start, true, cx));
+        if from.read(cx).reviews_in_own_tab() {
+            self.replace_tab(&pane, from.entity_id(), PaneItem::File(view), window, cx);
+        } else {
+            pane.update(cx, |pane, cx| {
+                let index = pane.index_of(from.entity_id()).map_or(0, |index| index + 1);
+                pane.insert_item(index, PaneItem::File(view), window, cx);
+            });
+        }
+        self.file_pane = Some(pane.downgrade());
         self.file_tree.update(cx, |tree, cx| tree.reveal(&path, cx));
         cx.notify();
     }
@@ -907,6 +1155,10 @@ impl Workspace {
                 placement,
             } => self.move_tab(*item, *from, pane, *placement, window, cx),
             PaneEvent::NewTerminal => self.spawn_terminal(pane, None, window, cx),
+            PaneEvent::OpenInTerminal { item } => self.switch_view(pane, *item, window, cx),
+            PaneEvent::Review { path, line, chat } => {
+                self.review_file(path.clone(), *line, chat.clone(), pane, window, cx)
+            }
             PaneEvent::NewTabMenu { position } => {
                 // The menu belongs to the pane rather than one of its tabs.
                 let item = pane.entity_id();
@@ -1037,13 +1289,23 @@ impl Workspace {
             (Some(terminal), MenuOrigin::TerminalText) => terminal.read(cx).selected_text(),
             _ => None,
         };
-        let runs_agent = terminal
-            .as_ref()
-            .is_some_and(|terminal| terminal.read(cx).agent.is_some());
-        let chat = (runs_agent && origin == MenuOrigin::TabHeader)
-            .then(|| self.running_chats(cx).remove(&item))
-            .flatten()
-            .map(|chat| chat.id);
+        let page = {
+            let pane = pane.read(cx);
+            pane.index_of(item)
+                .and_then(|index| pane.items()[index].as_agent().cloned())
+        };
+        let is_page = page.is_some();
+        let runs_agent = is_page
+            || terminal
+                .as_ref()
+                .is_some_and(|terminal| terminal.read(cx).agent.is_some());
+        let chat = match &page {
+            Some(page) => page.read(cx).session_id.clone(),
+            None => (runs_agent && origin == MenuOrigin::TabHeader)
+                .then(|| self.running_chats(cx).remove(&item))
+                .flatten()
+                .map(|chat| chat.id),
+        };
         self.item_menu = Some(ItemMenu {
             position,
             pane,
@@ -1051,6 +1313,7 @@ impl Workspace {
             origin,
             selection,
             runs_agent,
+            is_page,
             chat,
             path,
         });
@@ -1134,6 +1397,10 @@ impl Workspace {
             }
             MenuChoice::NewTab(None) => {
                 self.spawn_terminal(&menu.pane, None, window, cx);
+                false
+            }
+            MenuChoice::SwitchView => {
+                self.switch_view(&menu.pane, menu.item, window, cx);
                 false
             }
             MenuChoice::Close => true,
@@ -1311,6 +1578,22 @@ impl Workspace {
                         row("menu-pin", "pin", "Pin", chat.map(|_| MenuChoice::Pin(true)))
                     });
                     rows.push(separator());
+                    rows.push(if menu.is_page {
+                        row(
+                            "menu-switch-view",
+                            "terminal",
+                            "Open in Terminal",
+                            Some(MenuChoice::SwitchView),
+                        )
+                    } else {
+                        row(
+                            "menu-switch-view",
+                            "chat",
+                            "Open as Chat",
+                            Some(MenuChoice::SwitchView),
+                        )
+                    });
+                    rows.push(separator());
                 }
                 rows.push(close());
                 if menu.runs_agent && !bookmarked {
@@ -1469,16 +1752,38 @@ impl Workspace {
             let pane_ref = pane.read(cx);
             let pane_is_active = pane == self.active_pane;
             for (index, item) in pane_ref.items().iter().enumerate() {
-                let Some(terminal) = item.as_terminal() else {
-                    continue;
+                // Chat pages are numbered apart from terminals, so their
+                // rows get ids of their own.
+                let (row_kind, row_id, agent, title, process, status) = match item {
+                    PaneItem::Terminal(terminal) => {
+                        let terminal = terminal.read(cx);
+                        (
+                            "terminal",
+                            terminal.id,
+                            terminal.agent,
+                            terminal.title(),
+                            terminal.process_label(),
+                            terminal.status(),
+                        )
+                    }
+                    PaneItem::Agent(view) => {
+                        let view = view.read(cx);
+                        (
+                            "agent",
+                            view.id,
+                            Some(view.agent),
+                            view.title(),
+                            view.agent.command().to_string(),
+                            view.status(),
+                        )
+                    }
+                    PaneItem::File(_) => continue,
                 };
-                let terminal = terminal.read(cx);
-                let row_id = terminal.id;
                 let selected = pane_is_active && index == pane_ref.active_index();
-                let (glyph, glyph_color) = terminal_glyph(terminal.agent);
-                let title: SharedString = terminal.title().into();
-                let process: SharedString = terminal.process_label().into();
-                let status = status_color(terminal.status());
+                let (glyph, glyph_color) = terminal_glyph(agent);
+                let title: SharedString = title.into();
+                let process: SharedString = process.into();
+                let status = status_color(status);
                 let activate_pane = pane.clone();
                 let close_pane = pane.clone();
                 let menu_pane = pane.clone();
@@ -1486,7 +1791,7 @@ impl Workspace {
 
                 rows.push(
                     div()
-                        .id(("terminal-row", row_id))
+                        .id((SharedString::from(format!("{row_kind}-row")), row_id))
                         .group("terminal-row")
                         .h(px(26.))
                         .flex_none()
@@ -1524,7 +1829,7 @@ impl Workspace {
                         )
                         .child(
                             div()
-                                .id(("terminal-close", row_id))
+                                .id((SharedString::from(format!("{row_kind}-close")), row_id))
                                 .absolute()
                                 .right(px(6.))
                                 .size(px(18.))
@@ -1953,6 +2258,7 @@ impl Workspace {
                 terminal.update(cx, |terminal, cx| terminal.open_find(window, cx))
             }
             Some(PaneItem::File(file)) => file.update(cx, |file, cx| file.open_find(window, cx)),
+            Some(PaneItem::Agent(_)) => {}
             // Nothing open to search in: search the folder's files instead.
             None => self.search_files(&SearchFiles, window, cx),
         }
@@ -1966,7 +2272,7 @@ impl Workspace {
                 terminal.update(cx, |terminal, cx| terminal.find_step(!onward, cx))
             }
             Some(PaneItem::File(file)) => file.update(cx, |file, cx| file.find_step(onward, cx)),
-            None => {}
+            Some(PaneItem::Agent(_)) | None => {}
         }
     }
 

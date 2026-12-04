@@ -1,0 +1,2381 @@
+//! A Claude Code or Codex chat drawn as a page rather than a terminal: the
+//! conversation as a scrolling list, with replies set as Markdown, thinking
+//! folded away, each tool call on a row of its own, changes to files as
+//! cards of added and removed lines, and a box at the bottom to type in.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use futures::channel::mpsc::UnboundedReceiver;
+use futures::StreamExt as _;
+use gpui::{
+    actions, div, prelude::*, pulsating_between, px, relative, Animation, AnimationExt as _,
+    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
+    Focusable, FontWeight, KeyBinding, ListAlignment, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, SharedString, StyledText, Task, Window,
+};
+
+use super::claude::{self, Claude};
+use super::codex::{self, Codex};
+use super::process::{self, Output, Process};
+use super::style::{self, CONTENT_WIDTH};
+use super::transcript::{
+    Answer, Ask, Entry, FileEdits, LineKind, Thinking, TodoState, Tool, ToolKind, ToolStatus,
+    Transcript, TurnEnd, Update,
+};
+use crate::assets::icon;
+use crate::file_tree::DraggedPath;
+use crate::links::LinkTarget;
+use crate::markdown::{self, Document};
+use crate::platform::keys;
+use crate::selection::{self, Place, Selection};
+use crate::sessions::Agent;
+use crate::terminal::{dropped_path_text, Status};
+use crate::text_input::{TextInput, TextInputEvent};
+use crate::theme;
+
+actions!(agent_view, [CopySelection]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        keys("cmd-c", "ctrl-c"),
+        CopySelection,
+        Some("AgentTranscript"),
+    )]);
+}
+
+static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+
+/// Rows of the selection given to each entry: an entry's Markdown blocks
+/// are rows `entry * ROWS_PER_ENTRY + block`.
+const ROWS_PER_ENTRY: usize = 10_000;
+/// Lines of a change shown before the rest is folded away.
+const DIFF_PREVIEW_LINES: usize = 10;
+/// Lines of a command's output shown while it runs.
+const LIVE_OUTPUT_LINES: usize = 5;
+/// How long to wait before asking again for what the agent refused for now.
+const RETRY_AFTER: Duration = Duration::from_millis(500);
+
+pub struct AgentOptions {
+    pub agent: Agent,
+    pub cwd: PathBuf,
+    /// The chat to resume, rather than starting a new one.
+    pub resume: Option<String>,
+    pub title: Option<String>,
+}
+
+pub enum AgentEvent {
+    TitleChanged,
+    Open(LinkTarget),
+    /// Show a file this chat changed, with the chat's changes marked in it.
+    Review { path: PathBuf, line: Option<u32> },
+    /// Show this chat in a terminal instead.
+    OpenInTerminal,
+}
+
+enum Protocol {
+    Claude(Claude),
+    Codex(Codex),
+}
+
+impl Protocol {
+    fn start(&mut self) -> Vec<String> {
+        match self {
+            Protocol::Claude(claude) => claude.start(),
+            Protocol::Codex(codex) => codex.start(),
+        }
+    }
+
+    fn send(&mut self, text: &str) -> Vec<String> {
+        match self {
+            Protocol::Claude(claude) => claude.send(text),
+            Protocol::Codex(codex) => codex.send(text),
+        }
+    }
+
+    fn interrupt(&mut self) -> Vec<String> {
+        match self {
+            Protocol::Claude(claude) => claude.interrupt(),
+            Protocol::Codex(codex) => codex.interrupt(),
+        }
+    }
+
+    fn read_line(&mut self, line: &str) -> (Vec<Update>, Vec<String>) {
+        match self {
+            Protocol::Claude(claude) => claude.read_line(line),
+            Protocol::Codex(codex) => codex.read_line(line),
+        }
+    }
+
+    fn retry(&mut self) -> Vec<String> {
+        match self {
+            Protocol::Claude(_) => Vec::new(),
+            Protocol::Codex(codex) => codex.retry(),
+        }
+    }
+
+    fn answer(&mut self, request: &str, answer: Answer, picks: &[(String, String)]) -> Vec<String> {
+        match self {
+            Protocol::Claude(claude) => claude.answer(request, answer, picks),
+            Protocol::Codex(codex) => codex.answer(request, answer),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum State {
+    /// Finding the agent and starting it.
+    Starting,
+    Running,
+    /// It exited, or never started; the text says why, if it failed.
+    Exited(Option<String>),
+}
+
+/// What a finished start produced.
+type Started = Result<(Process, UnboundedReceiver<Output>, Option<(Vec<Update>, Option<String>)>), String>;
+
+pub struct AgentView {
+    pub id: usize,
+    pub agent: Agent,
+    cwd: PathBuf,
+    /// The chat running here, once the agent has said which it is.
+    pub session_id: Option<String>,
+    title: Option<String>,
+    model: Option<String>,
+    /// Context in use, and how much the model has, in tokens.
+    usage: Option<(u64, Option<u64>)>,
+    /// The transcript's own focus, for copying what is selected in it.
+    focus_handle: FocusHandle,
+    composer: Entity<TextInput>,
+    list: ListState,
+    transcript: Transcript,
+    protocol: Protocol,
+    process: Option<Process>,
+    state: State,
+    /// Messages typed before the agent was running.
+    unsent: Vec<String>,
+    /// Messages sent to an agent that has said nothing yet, to send again
+    /// if it turns out it could not start.
+    unheard: Vec<String>,
+    /// Whether the running agent has said anything yet.
+    heard: bool,
+    /// Whether to ask Claude Code for its thinking, which an older version
+    /// cannot be asked for.
+    thinking_summaries: bool,
+    status: Status,
+    /// Folded parts the person opened (thinking, output, long changes),
+    /// by entry.
+    opened: HashSet<usize>,
+    /// Parts open by default that the person folded.
+    closed: HashSet<usize>,
+    files_open: bool,
+    /// Replies read as Markdown, by entry, with the text they were read from.
+    documents: HashMap<usize, (usize, bool, Rc<Document>)>,
+    selection: Selection,
+    /// Options picked so far for each question still to be answered.
+    picks: HashMap<String, Vec<(String, String)>>,
+    _reader: Option<Task<()>>,
+    _start: Option<Task<()>>,
+    _retry: Option<Task<()>>,
+}
+
+impl EventEmitter<AgentEvent> for AgentView {}
+
+impl Focusable for AgentView {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.composer.focus_handle(cx)
+    }
+}
+
+impl AgentView {
+    pub fn new(options: AgentOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let placeholder = match options.agent {
+            Agent::Claude => "Ask Claude to build, fix or explain anything",
+            Agent::Codex => "Ask Codex to build, fix or explain anything",
+        };
+        let composer = cx.new(|cx| TextInput::multiline(placeholder, cx));
+        cx.subscribe_in(&composer, window, |this, _, event: &TextInputEvent, window, cx| {
+            match event {
+                TextInputEvent::Submit => this.submit(window, cx),
+                TextInputEvent::Cancel => this.stop(cx),
+                _ => {}
+            }
+        })
+        .detach();
+        cx.on_app_quit(|this: &mut Self, _| {
+            // Asked to stop now, while it can still finish its chat log.
+            this.process.take();
+            async {}
+        })
+        .detach();
+        let protocol = match options.agent {
+            Agent::Claude => Protocol::Claude(Claude::new(options.cwd.clone())),
+            Agent::Codex => Protocol::Codex(Codex::new(options.cwd.clone(), options.resume.clone())),
+        };
+        let mut this = AgentView {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            agent: options.agent,
+            cwd: options.cwd,
+            session_id: options.resume.clone(),
+            title: options.title,
+            model: None,
+            usage: None,
+            focus_handle: cx.focus_handle(),
+            composer,
+            list: ListState::new(1, ListAlignment::Bottom, px(800.)),
+            transcript: Transcript::default(),
+            protocol,
+            process: None,
+            state: State::Starting,
+            unsent: Vec::new(),
+            unheard: Vec::new(),
+            heard: false,
+            thinking_summaries: true,
+            status: Status::Idle,
+            opened: HashSet::new(),
+            closed: HashSet::new(),
+            files_open: false,
+            documents: HashMap::new(),
+            selection: Selection::default(),
+            picks: HashMap::new(),
+            _reader: None,
+            _start: None,
+            _retry: None,
+        };
+        this.start(options.resume, cx);
+        this
+    }
+
+    // ---- what the tab and sidebar show ---------------------------------------
+
+    pub fn title(&self) -> String {
+        if let Some(title) = self.title.as_deref().filter(|title| !title.trim().is_empty()) {
+            return title.to_string();
+        }
+        let first = self.transcript.entries.iter().find_map(|entry| match entry {
+            Entry::User(text) => text.lines().map(str::trim).find(|line| !line.is_empty()),
+            _ => None,
+        });
+        match first {
+            Some(line) => truncate(line, 48),
+            None => self.agent.label().to_string(),
+        }
+    }
+
+    /// The chat's title, if it has one apart from its first message.
+    pub fn chat_title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    pub fn cwd(&self) -> PathBuf {
+        self.cwd.clone()
+    }
+
+    pub fn status(&self) -> Status {
+        self.status
+    }
+
+    /// Recomputes the activity indicator. `in_view` is true while the person
+    /// is looking at this chat. Returns true when the status changed.
+    pub fn update_status(&mut self, in_view: bool) -> bool {
+        let working = self.transcript.working;
+        let status = if self.transcript.waiting_on_answer() {
+            if in_view {
+                Status::Working
+            } else {
+                Status::Attention
+            }
+        } else if working {
+            Status::Working
+        } else if self.status == Status::Working && !in_view {
+            Status::Done
+        } else if in_view {
+            Status::Idle
+        } else {
+            self.status
+        };
+        let changed = status != self.status;
+        self.status = status;
+        changed
+    }
+
+    // ---- running the agent -----------------------------------------------------
+
+    fn start(&mut self, resume: Option<String>, cx: &mut Context<Self>) {
+        self.state = State::Starting;
+        let agent = self.agent;
+        let cwd = self.cwd.clone();
+        // History is shown only on the first start; a restart carries on.
+        let wants_history = self.transcript.entries.is_empty();
+        let summaries = self.thinking_summaries;
+        let started = cx.background_executor().spawn(async move {
+            prepare(agent, &cwd, resume.as_deref(), wants_history, summaries)
+        });
+        self._start = Some(cx.spawn(async move |this, cx| {
+            let started = started.await;
+            let _ = this.update(cx, |this, cx| this.started(started, cx));
+        }));
+        cx.notify();
+    }
+
+    fn started(&mut self, started: Started, cx: &mut Context<Self>) {
+        let (process, mut receiver, history) = match started {
+            Ok(started) => started,
+            Err(message) => {
+                self.state = State::Exited(Some(message));
+                self.sync_list(None);
+                cx.notify();
+                return;
+            }
+        };
+        if let Some((updates, title)) = history {
+            if self.title.is_none() {
+                self.title = title;
+            }
+            for update in updates {
+                self.apply(update, cx);
+            }
+            // The history is the past: nothing in it is still going.
+            self.transcript.working = false;
+            if !self.transcript.entries.is_empty() {
+                self.list.reset(self.transcript.entries.len() + 1);
+                self.transcript.take_dirty();
+            }
+        }
+        for line in self.protocol.start() {
+            process.send(line);
+        }
+        self.heard = false;
+        for text in std::mem::take(&mut self.unsent) {
+            for line in self.protocol.send(&text) {
+                process.send(line);
+            }
+            self.unheard.push(text);
+        }
+        self.process = Some(process);
+        self.state = State::Running;
+        self._reader = Some(cx.spawn(async move |this, cx| {
+            while let Some(first) = receiver.next().await {
+                let mut batch = vec![first];
+                // Take everything already waiting, so a burst draws once.
+                while let Ok(more) = receiver.try_recv() {
+                    batch.push(more);
+                }
+                if this.update(cx, |this, cx| this.read(batch, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+        self.sync_list(None);
+        cx.emit(AgentEvent::TitleChanged);
+        cx.notify();
+    }
+
+    fn read(&mut self, batch: Vec<Output>, cx: &mut Context<Self>) {
+        for output in batch {
+            match output {
+                Output::Line(line) => {
+                    self.heard = true;
+                    self.unheard.clear();
+                    let (updates, replies) = self.protocol.read_line(&line);
+                    if let Some(process) = &self.process {
+                        for reply in replies {
+                            process.send(reply);
+                        }
+                    }
+                    for update in updates {
+                        self.apply(update, cx);
+                    }
+                }
+                Output::Exited { success, errors } => {
+                    self.process = None;
+                    if self.agent == Agent::Claude
+                        && self.thinking_summaries
+                        && !self.heard
+                        && errors.contains(claude::THINKING_FLAG)
+                    {
+                        // An older Claude Code: start it again without
+                        // asking for its thinking.
+                        self.thinking_summaries = false;
+                        self.unsent.splice(0..0, std::mem::take(&mut self.unheard));
+                        self.restart(cx);
+                        continue;
+                    }
+                    let message = (!success).then(|| exit_message(self.agent, &errors));
+                    if self.transcript.working {
+                        self.transcript.apply(Update::TurnEnded(TurnEnd {
+                            stopped: true,
+                            ..TurnEnd::default()
+                        }));
+                    }
+                    self.state = State::Exited(message);
+                }
+            }
+        }
+        let dirty = self.transcript.take_dirty();
+        self.sync_list(dirty);
+        cx.notify();
+    }
+
+    fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
+        match &update {
+            Update::Session { id, model } => {
+                self.session_id = Some(id.clone());
+                if model.is_some() {
+                    self.model = model.clone();
+                }
+                cx.emit(AgentEvent::TitleChanged);
+            }
+            Update::Title(title) => {
+                self.title = Some(title.clone());
+                cx.emit(AgentEvent::TitleChanged);
+            }
+            Update::Usage { tokens, window } => {
+                let window = window.or(self.usage.and_then(|(_, window)| window));
+                self.usage = Some((*tokens, window));
+            }
+            Update::RetryLater => {
+                self._retry = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(RETRY_AFTER).await;
+                    let _ = this.update(cx, |this, _| {
+                        let lines = this.protocol.retry();
+                        if let Some(process) = &this.process {
+                            for line in lines {
+                                process.send(line);
+                            }
+                        }
+                    });
+                }));
+            }
+            _ => {}
+        }
+        self.transcript.apply(update);
+    }
+
+    /// Tells the list which rows changed: those from `from` on, and always
+    /// the last, which shows what the agent is doing.
+    fn sync_list(&mut self, from: Option<usize>) {
+        let count = self.transcript.entries.len() + 1;
+        let old = self.list.item_count();
+        let from = from.unwrap_or(count - 1).min(old.saturating_sub(1)).min(count - 1);
+        self.list.splice(from..old, count - from);
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).text().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.composer.update(cx, |composer, cx| composer.clear(cx));
+        let first = !self
+            .transcript
+            .entries
+            .iter()
+            .any(|entry| matches!(entry, Entry::User(_)));
+        self.transcript.add_user(&text);
+        self.transcript.apply(Update::TurnStarted);
+        match (&self.process, &self.state) {
+            (Some(process), _) => {
+                for line in self.protocol.send(&text) {
+                    process.send(line);
+                }
+                if !self.heard {
+                    self.unheard.push(text);
+                }
+            }
+            (None, State::Exited(_)) => {
+                self.unsent.push(text);
+                self.restart(cx);
+            }
+            (None, _) => self.unsent.push(text),
+        }
+        // What was just said is shown, wherever the list was scrolled to.
+        self.transcript.take_dirty();
+        self.list.reset(self.transcript.entries.len() + 1);
+        self.selection.clear();
+        if first {
+            cx.emit(AgentEvent::TitleChanged);
+        }
+        window.focus(&self.composer.focus_handle(cx));
+        cx.notify();
+    }
+
+    /// Starts the agent again, carrying on with the same chat.
+    fn restart(&mut self, cx: &mut Context<Self>) {
+        let resume = self.session_id.clone();
+        self.protocol = match self.agent {
+            Agent::Claude => Protocol::Claude(Claude::new(self.cwd.clone())),
+            Agent::Codex => Protocol::Codex(Codex::new(self.cwd.clone(), resume.clone())),
+        };
+        self.start(resume, cx);
+    }
+
+    /// Stops what the agent is doing, keeping the chat open.
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if !self.transcript.working {
+            return;
+        }
+        if let Some(process) = &self.process {
+            for line in self.protocol.interrupt() {
+                process.send(line);
+            }
+        }
+        cx.notify();
+    }
+
+    fn answer(&mut self, request: String, answer: Answer, label: String, cx: &mut Context<Self>) {
+        let picks = self.picks.remove(&request).unwrap_or_default();
+        let lines = self.protocol.answer(&request, answer, &picks);
+        if let Some(process) = &self.process {
+            for line in lines {
+                process.send(line);
+            }
+        }
+        self.transcript.apply(Update::Answered { request, label });
+        let dirty = self.transcript.take_dirty();
+        self.sync_list(dirty);
+        cx.notify();
+    }
+
+    fn pick(&mut self, request: String, question: String, option: String, multiple: bool, cx: &mut Context<Self>) {
+        let picks = self.picks.entry(request).or_default();
+        let existing = picks
+            .iter()
+            .position(|(asked, _)| *asked == question);
+        match (existing, multiple) {
+            (Some(index), true) => {
+                let chosen: Vec<&str> = picks[index].1.split(", ").collect();
+                let mut chosen: Vec<String> = chosen.into_iter().map(str::to_owned).collect();
+                match chosen.iter().position(|label| *label == option) {
+                    Some(at) => {
+                        chosen.remove(at);
+                    }
+                    None => chosen.push(option),
+                }
+                if chosen.is_empty() {
+                    picks.remove(index);
+                } else {
+                    picks[index].1 = chosen.join(", ");
+                }
+            }
+            (Some(index), false) => picks[index].1 = option,
+            (None, _) => picks.push((question, option)),
+        }
+        self.list.splice(0..self.list.item_count(), self.transcript.entries.len() + 1);
+        cx.notify();
+    }
+
+    fn toggle(&mut self, entry: usize, open_by_default: bool, cx: &mut Context<Self>) {
+        let set = if open_by_default {
+            &mut self.closed
+        } else {
+            &mut self.opened
+        };
+        if !set.remove(&entry) {
+            set.insert(entry);
+        }
+        if entry < self.transcript.entries.len() {
+            self.list.splice(entry..entry + 1, 1);
+        }
+        cx.notify();
+    }
+
+    fn is_open(&self, entry: usize, open_by_default: bool) -> bool {
+        if open_by_default {
+            !self.closed.contains(&entry)
+        } else {
+            self.opened.contains(&entry)
+        }
+    }
+
+    fn open_path(&mut self, path: PathBuf, line: Option<u32>, cx: &mut Context<Self>) {
+        // A file the chat changed is shown with its changes marked.
+        if self.transcript.changed(&path) {
+            cx.emit(AgentEvent::Review { path, line });
+            return;
+        }
+        let is_dir = path.is_dir();
+        cx.emit(AgentEvent::Open(LinkTarget::File {
+            path,
+            line,
+            column: None,
+            is_dir,
+        }));
+    }
+
+    fn follow_link(&mut self, address: &str, cx: &mut Context<Self>) {
+        match markdown::target(address, &self.cwd) {
+            markdown::Target::Url(url) => cx.open_url(&url),
+            markdown::Target::File(path) => self.open_path(path, None, cx),
+            _ => {}
+        }
+    }
+
+    // ---- selecting and copying ---------------------------------------------
+
+    fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection
+            .press(event.position, event.click_count, event.modifiers.shift);
+        if self.selection.range().is_some() {
+            window.focus(&self.focus_handle);
+        }
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selection.is_dragging() {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.selection.release(event.position);
+            cx.notify();
+            return;
+        }
+        if self.selection.drag(event.position) {
+            if self.selection.range().is_some() && !self.focus_handle.is_focused(window) {
+                window.focus(&self.focus_handle);
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selection.is_dragging() {
+            return;
+        }
+        if let Some(address) = self.selection.release(event.position) {
+            self.follow_link(&address, cx);
+        }
+        cx.notify();
+    }
+
+    /// The text selected in the conversation, as it would be typed.
+    fn selected_text(&self) -> Option<String> {
+        let selected = self.selection.range()?;
+        let first = selected.start.row / ROWS_PER_ENTRY;
+        let last = (selected.end.row / ROWS_PER_ENTRY).min(self.transcript.entries.len().saturating_sub(1));
+        let mut parts = Vec::new();
+        for index in first..=last {
+            let base = index * ROWS_PER_ENTRY;
+            let within = |place: Place, fallback: Place| {
+                if place.row / ROWS_PER_ENTRY == index {
+                    Place {
+                        row: place.row - base,
+                        ..place
+                    }
+                } else {
+                    fallback
+                }
+            };
+            let local = within(selected.start, Place::default())..within(selected.end, Place::END);
+            let text = match &self.transcript.entries[index] {
+                Entry::User(text) => selection::part(&selected, base, 0, text)
+                    .map(|part| text[part.range].to_string()),
+                Entry::Text(_) => self
+                    .documents
+                    .get(&index)
+                    .map(|(_, _, document)| document.text_between(&local)),
+                _ => None,
+            };
+            if let Some(text) = text.filter(|text| !text.is_empty()) {
+                parts.push(text);
+            }
+        }
+        Some(parts.join("\n\n")).filter(|text| !text.is_empty())
+    }
+
+    fn copy(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    // ---- dropping files ------------------------------------------------------
+
+    fn mention(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let text = dropped_path_text(path, &self.cwd, true);
+        self.composer.update(cx, |composer, cx| composer.insert(&text, cx));
+        window.focus(&self.composer.focus_handle(cx));
+    }
+
+    // ---- drawing ---------------------------------------------------------------
+
+    /// The Markdown of entry `index`, read again only when its text changed.
+    fn document(&mut self, index: usize, text: &str, streaming: bool) -> Rc<Document> {
+        if let Some((length, was_streaming, document)) = self.documents.get(&index) {
+            if *length == text.len() && *was_streaming == streaming {
+                return document.clone();
+            }
+        }
+        // Code is colored once a reply is whole; until then it keeps changing.
+        let document = if streaming {
+            markdown::parse(text, &|_, _| Vec::new())
+        } else {
+            markdown::parse(text, &crate::file_view::highlight_code)
+        };
+        let document = Rc::new(document);
+        self.documents
+            .insert(index, (text.len(), streaming, document.clone()));
+        document
+    }
+
+    fn render_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(entry) = self.transcript.entries.get(index).cloned() else {
+            return self.render_footer_row(cx);
+        };
+        let body = match entry {
+            Entry::User(text) => self.render_user(index, &text),
+            Entry::Text(text) => {
+                let document = self.document(index, &text.text, text.streaming);
+                div()
+                    .w_full()
+                    .pt(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.))
+                    .children(markdown::render_blocks(
+                        &document,
+                        &self.cwd,
+                        &self.selection,
+                        index * ROWS_PER_ENTRY,
+                    ))
+                    .into_any_element()
+            }
+            Entry::Thinking(thinking) => self.render_thinking(index, &thinking, cx),
+            Entry::Tool(tool) => self.render_tool(index, &tool, cx),
+            Entry::Ask(ask) => self.render_ask(index, &ask, cx),
+            Entry::Notice { error, text } => render_notice(error, &text),
+            Entry::TurnEnd(end) => render_turn_end(&end),
+        };
+        centered(body)
+    }
+
+    fn render_user(&self, index: usize, text: &str) -> AnyElement {
+        let text: SharedString = text.to_string().into();
+        let styled = StyledText::new(text.clone());
+        div()
+            .w_full()
+            .pt(px(if index == 0 { 18. } else { 22. }))
+            .pb(px(2.))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(style::RADIUS))
+                    .bg(style::surface())
+                    .border_1()
+                    .border_color(style::edge())
+                    .text_color(theme::text())
+                    .child(style::brushed_all(style::RADIUS - 1.))
+                    .child(self.selection.text(index * ROWS_PER_ENTRY, 0, text, styled)),
+            )
+            .into_any_element()
+    }
+
+    fn render_thinking(&self, index: usize, thinking: &Thinking, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.is_open(index, false);
+        let has_text = !thinking.text.trim().is_empty();
+        let label: SharedString = if thinking.streaming {
+            "Thinking".into()
+        } else {
+            match thinking.seconds {
+                Some(seconds) if seconds > 0 => format!("Thought for {seconds}s").into(),
+                Some(_) => "Thought briefly".into(),
+                None => "Thought".into(),
+            }
+        };
+        let label = div().child(label);
+        let label = if thinking.streaming {
+            shimmer(label, ("thinking", index)).into_any_element()
+        } else {
+            label.into_any_element()
+        };
+        div()
+            .w_full()
+            .pt(px(6.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id(("thinking", index))
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(style::SMALL_TEXT + 0.5))
+                    .text_color(theme::text_faint())
+                    .when(has_text, |row| {
+                        row.cursor_pointer()
+                            .hover(|style| style.text_color(theme::text_muted()))
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, false, cx)))
+                    })
+                    .child(icon("lightbulb", px(13.), theme::text_faint()))
+                    .child(label)
+                    .when(has_text, |row| {
+                        row.child(icon(
+                            if open { "chevron-down" } else { "chevron-right" },
+                            px(11.),
+                            theme::text_faint(),
+                        ))
+                    }),
+            )
+            .when(open && has_text, |column| {
+                column.child(
+                    div()
+                        .ml(px(6.))
+                        .mt(px(2.))
+                        .mb(px(4.))
+                        .pl(px(12.))
+                        .border_l_2()
+                        .border_color(theme::border())
+                        .text_size(px(style::SMALL_TEXT + 0.5))
+                        .line_height(relative(1.55))
+                        .text_color(theme::text_muted())
+                        .child(SharedString::from(thinking.text.trim().to_string())),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_tool(&mut self, index: usize, tool: &Tool, cx: &mut Context<Self>) -> AnyElement {
+        match tool.kind {
+            kind if kind.edits() && tool.diff.as_ref().is_some_and(|diff| !diff.lines.is_empty()) => {
+                self.render_change(index, tool, cx)
+            }
+            ToolKind::Command => self.render_command(index, tool, cx),
+            ToolKind::Todo => render_todos(tool),
+            ToolKind::Plan if !tool.output.trim().is_empty() => self.render_plan(index, tool),
+            _ => self.render_tool_row(index, tool, cx),
+        }
+    }
+
+    /// A tool call on one quiet line: what it did, and to what.
+    fn render_tool_row(&self, index: usize, tool: &Tool, cx: &mut Context<Self>) -> AnyElement {
+        let running = tool.status == ToolStatus::Running;
+        let has_output = !tool.output.trim().is_empty() && !running;
+        let open = has_output && self.is_open(index, false);
+        let verb = match tool.kind {
+            ToolKind::Other => tool.name.clone(),
+            kind => kind.verb(running).to_string(),
+        };
+        let verb = div()
+            .flex_none()
+            .text_color(theme::text_muted())
+            .child(SharedString::from(verb));
+        let verb = if running {
+            shimmer(verb, ("tool-verb", index)).into_any_element()
+        } else {
+            verb.into_any_element()
+        };
+        let path = tool.path.clone();
+        let openable = path.filter(|path| path.exists());
+        let subject = div()
+            .id(("tool-subject", index))
+            .min_w_0()
+            .truncate()
+            .text_color(theme::text())
+            .when(tool.kind == ToolKind::Search, |subject| {
+                subject.font_family(theme::MONO_FONT).text_size(px(style::CODE_TEXT))
+            })
+            .child(SharedString::from(one_line(&tool.subject)))
+            .when_some(openable, |subject, path| {
+                subject
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(theme::accent()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_path(path.clone(), None, cx)
+                    }))
+            });
+        let mut detail = tool.detail.clone();
+        if tool.steps > 0 {
+            let steps = format!("{} step{}", tool.steps, if tool.steps == 1 { "" } else { "s" });
+            detail = if detail.is_empty() {
+                steps
+            } else {
+                format!("{detail} · {steps}")
+            };
+        }
+        let row = div()
+            .id(("tool", index))
+            .w_full()
+            .h(px(25.))
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .text_size(px(style::SMALL_TEXT + 0.5))
+            .child(icon(tool_icon(tool.kind), px(13.), tool_tint(tool)))
+            .child(verb)
+            .child(subject)
+            .when(!detail.is_empty(), |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .max_w(px(260.))
+                        .truncate()
+                        .text_color(theme::text_faint())
+                        .child(SharedString::from(detail)),
+                )
+            })
+            .when(tool.status == ToolStatus::Failed, |row| {
+                row.child(icon("circle-alert", px(12.), theme::red()))
+            })
+            .when(has_output, |row| {
+                row.cursor_pointer()
+                    .child(icon(
+                        if open { "chevron-down" } else { "chevron-right" },
+                        px(11.),
+                        theme::text_faint(),
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, false, cx)))
+            });
+        div()
+            .w_full()
+            .pt(px(2.))
+            .flex()
+            .flex_col()
+            .child(row)
+            .when(open, |column| column.child(output_box(&tool.output, None, ("tool-output", index))))
+            .into_any_element()
+    }
+
+    /// A change to a file: its name, the lines added and removed, and the
+    /// lines themselves.
+    fn render_change(&self, index: usize, tool: &Tool, cx: &mut Context<Self>) -> AnyElement {
+        let Some(diff) = &tool.diff else {
+            return div().into_any_element();
+        };
+        let running = tool.status == ToolStatus::Running;
+        let open = self.is_open(index, false);
+        let long = diff.lines.len() > DIFF_PREVIEW_LINES;
+        let shown = if open || !long {
+            diff.lines.len()
+        } else {
+            DIFF_PREVIEW_LINES
+        };
+        let (name, folder) = split_path(&tool.subject);
+        let path = tool.path.clone();
+        let number_width = diff
+            .lines
+            .iter()
+            .filter_map(|line| line.number)
+            .max()
+            .unwrap_or(1)
+            .to_string()
+            .len()
+            .max(2) as f32
+            * 7.2
+            + 10.;
+        let lines: Vec<AnyElement> = diff.lines[..shown]
+            .iter()
+            .map(|line| {
+                let (background, mark, color) = match line.kind {
+                    LineKind::Added => (Some(style::added_bg()), "+", theme::green()),
+                    LineKind::Removed => (Some(style::removed_bg()), "−", theme::red()),
+                    LineKind::Context => (None, " ", theme::text_faint()),
+                    LineKind::Gap => (None, "", theme::text_faint()),
+                };
+                if line.kind == LineKind::Gap {
+                    return div()
+                        .h(px(16.))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .pl(px(number_width + 22.))
+                        .text_color(theme::text_faint())
+                        .child("⋯")
+                        .into_any_element();
+                }
+                let number: SharedString = line
+                    .number
+                    .map(|number| number.to_string())
+                    .unwrap_or_default()
+                    .into();
+                div()
+                    .w_full()
+                    .min_h(px(18.))
+                    .flex()
+                    .when_some(background, |row, background| row.bg(background))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(number_width))
+                            .pr(px(6.))
+                            .flex()
+                            .justify_end()
+                            .text_color(theme::text_faint())
+                            .child(number),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(14.))
+                            .text_color(color)
+                            .child(mark),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .pr(px(10.))
+                            .text_color(theme::text())
+                            .child(SharedString::from(line.text.replace('\t', "    "))),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        let verb = div()
+            .flex_none()
+            .text_color(theme::text_muted())
+            .child(tool.kind.verb(running));
+        let verb = if running {
+            shimmer(verb, ("change-verb", index)).into_any_element()
+        } else {
+            verb.into_any_element()
+        };
+        let header = div()
+            .id(("change-header", index))
+            .relative()
+            .h(px(30.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .bg(style::surface())
+            .child(style::brushed_top(style::RADIUS - 1.))
+            .border_b_1()
+            .border_color(style::edge())
+            .text_size(px(style::SMALL_TEXT + 0.5))
+            .child(icon(tool_icon(tool.kind), px(13.), tool_tint(tool)))
+            .child(verb)
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child(SharedString::from(name)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme::text_faint())
+                    .child(SharedString::from(folder)),
+            )
+            .when(!tool.detail.is_empty(), |header| {
+                header.child(
+                    div()
+                        .flex_none()
+                        .text_color(theme::text_faint())
+                        .child(SharedString::from(tool.detail.clone())),
+                )
+            })
+            .child(div().flex_1())
+            .child(counts(diff.added, diff.removed))
+            .when(tool.status == ToolStatus::Failed, |header| {
+                header.child(icon("circle-alert", px(12.), theme::red()))
+            })
+            .when_some(path.filter(|path| path.is_file()), |header, path| {
+                header.child(
+                    div()
+                        .id(("change-open", index))
+                        .size(px(22.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::bg_hover()))
+                        .child(icon("external", px(12.), theme::text_muted()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_path(path.clone(), None, cx)
+                        })),
+                )
+            });
+        let more = diff.lines.len().saturating_sub(shown);
+        card(("change", index))
+            .child(header)
+            .child(
+                div()
+                    .id(("change-lines", index))
+                    .w_full()
+                    .py(px(4.))
+                    .overflow_x_scroll()
+                    .font_family(theme::MONO_FONT)
+                    .text_size(px(style::CODE_TEXT))
+                    .line_height(px(18.))
+                    .children(lines),
+            )
+            .when(long || diff.truncated, |card| {
+                let label: SharedString = if open {
+                    if diff.truncated {
+                        "Show less · the rest of this change is not shown".into()
+                    } else {
+                        "Show less".into()
+                    }
+                } else {
+                    format!("Show {more} more line{}", if more == 1 { "" } else { "s" }).into()
+                };
+                card.child(
+                    div()
+                        .id(("change-more", index))
+                        .h(px(26.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.))
+                        .border_t_1()
+                        .border_color(style::edge())
+                        .text_size(px(style::SMALL_TEXT))
+                        .text_color(theme::text_muted())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::bg_hover()).text_color(theme::text()))
+                        .child(icon(
+                            if open { "chevron-up" } else { "chevron-down" },
+                            px(11.),
+                            theme::text_faint(),
+                        ))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, false, cx))),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// A command: what was run, whether it worked, and what it printed.
+    fn render_command(&self, index: usize, tool: &Tool, cx: &mut Context<Self>) -> AnyElement {
+        let running = tool.status == ToolStatus::Running;
+        let has_output = !tool.output.trim().is_empty();
+        // Output that ended in failure is worth seeing without asking.
+        let open_by_default = tool.status == ToolStatus::Failed;
+        let open = has_output && (running || self.is_open(index, open_by_default));
+        let state = match tool.status {
+            ToolStatus::Running => shimmer(
+                div().text_color(theme::text_faint()).child("Running"),
+                ("command-state", index),
+            )
+            .into_any_element(),
+            ToolStatus::Done => icon("check", px(12.), theme::green()).into_any_element(),
+            ToolStatus::Failed => div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_color(theme::red())
+                .child(icon("circle-alert", px(12.), theme::red()))
+                .when(!tool.detail.is_empty() && tool.detail.starts_with("exit"), |state| {
+                    state.child(SharedString::from(tool.detail.clone()))
+                })
+                .into_any_element(),
+            ToolStatus::Stopped => div()
+                .text_color(theme::text_faint())
+                .child("Stopped")
+                .into_any_element(),
+        };
+        let description = (!tool.detail.is_empty() && !tool.detail.starts_with("exit"))
+            .then(|| tool.detail.clone());
+        let header = div()
+            .id(("command-header", index))
+            .relative()
+            .min_h(px(30.))
+            .px(px(10.))
+            .py(px(6.))
+            .flex()
+            .items_start()
+            .gap(px(8.))
+            .bg(style::surface())
+            .child(if open {
+                style::brushed_top(style::RADIUS - 1.).into_any_element()
+            } else {
+                style::brushed_all(style::RADIUS - 1.).into_any_element()
+            })
+            .when(open, |header| header.border_b_1().border_color(style::edge()))
+            .when(has_output && !running, |header| {
+                header
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, open_by_default, cx)))
+            })
+            .child(div().pt(px(2.)).child(icon("terminal", px(13.), theme::text_faint())))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .when_some(description, |column, description| {
+                        column.child(
+                            div()
+                                .text_size(px(style::SMALL_TEXT))
+                                .text_color(theme::text_muted())
+                                .child(SharedString::from(description)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(style::CODE_TEXT))
+                            .line_height(px(18.))
+                            .text_color(theme::text())
+                            .child(SharedString::from(clip_lines(&tool.subject, 6))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .pt(px(2.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(style::SMALL_TEXT))
+                    .child(state)
+                    .when(has_output && !running, |row| {
+                        row.child(icon(
+                            if open { "chevron-down" } else { "chevron-right" },
+                            px(11.),
+                            theme::text_faint(),
+                        ))
+                    }),
+            );
+        let output = if running {
+            last_lines(&tool.output, LIVE_OUTPUT_LINES)
+        } else {
+            tool.output.clone()
+        };
+        card(("command", index))
+            .child(header)
+            .when(open, |card| {
+                card.child(output_box(&output, Some(px(240.)), ("command-output", index)))
+            })
+            .into_any_element()
+    }
+
+    fn render_plan(&mut self, index: usize, tool: &Tool) -> AnyElement {
+        let document = self.document(index, &tool.output, false);
+        card(("plan", index))
+            .child(
+                div()
+                    .relative()
+                    .h(px(30.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .bg(style::surface())
+                    .child(style::brushed_top(style::RADIUS - 1.))
+                    .border_b_1()
+                    .border_color(style::edge())
+                    .text_size(px(style::SMALL_TEXT + 0.5))
+                    .text_color(theme::text_muted())
+                    .child(icon("checklist", px(13.), theme::accent()))
+                    .child("Plan"),
+            )
+            .child(
+                div()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .children(markdown::render_blocks(
+                        &document,
+                        &self.cwd,
+                        &self.selection,
+                        index * ROWS_PER_ENTRY,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_ask(&self, index: usize, ask: &Ask, cx: &mut Context<Self>) -> AnyElement {
+        let waiting = ask.answered.is_none();
+        let picks = self.picks.get(&ask.request).cloned().unwrap_or_default();
+        let picked = |question: &str, option: &str| {
+            picks.iter().any(|(asked, chosen)| {
+                asked == question && chosen.split(", ").any(|label| label == option)
+            })
+        };
+        let questions: Vec<AnyElement> = ask
+            .questions
+            .iter()
+            .enumerate()
+            .map(|(number, question)| {
+                let options: Vec<AnyElement> = question
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(choice, option)| {
+                        let selected = picked(&question.text, option);
+                        let request = ask.request.clone();
+                        let asked = question.text.clone();
+                        let label = option.clone();
+                        let multiple = question.multiple;
+                        button(
+                            ("ask-option", index * 1000 + number * 50 + choice),
+                            option.clone(),
+                            selected,
+                        )
+                        .when(waiting, |button| {
+                            button.on_click(cx.listener(move |this, _, _, cx| {
+                                this.pick(request.clone(), asked.clone(), label.clone(), multiple, cx)
+                            }))
+                        })
+                        .into_any_element()
+                    })
+                    .collect();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .when(!question.header.is_empty(), |column| {
+                        column.child(
+                            div()
+                                .text_size(px(style::SMALL_TEXT - 1.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_faint())
+                                .child(SharedString::from(question.header.to_uppercase())),
+                        )
+                    })
+                    .child(div().text_color(theme::text()).child(SharedString::from(question.text.clone())))
+                    .child(div().flex().flex_wrap().gap(px(6.)).children(options))
+                    .into_any_element()
+            })
+            .collect();
+        let all_picked = !ask.questions.is_empty()
+            && ask
+                .questions
+                .iter()
+                .all(|question| picks.iter().any(|(asked, _)| *asked == question.text));
+        let mut buttons: Vec<AnyElement> = Vec::new();
+        if waiting && !ask.questions.is_empty() {
+            let request = ask.request.clone();
+            buttons.push(
+                primary_button(("ask-send", index), "Send answers", all_picked)
+                    .when(all_picked, |button| {
+                        button.on_click(cx.listener(move |this, _, _, cx| {
+                            this.answer(request.clone(), Answer::Allow, "Answered".into(), cx)
+                        }))
+                    })
+                    .into_any_element(),
+            );
+        }
+        if waiting {
+            for (number, choice) in ask.choices.iter().enumerate() {
+                let request = ask.request.clone();
+                let answer = choice.answer;
+                let label = match answer {
+                    Answer::Allow => "Allowed",
+                    Answer::AlwaysAllow => "Always allowed",
+                    Answer::Deny => "Denied",
+                }
+                .to_string();
+                let id = ("ask-choice", index * 10 + number);
+                let element = if number == 0 && ask.questions.is_empty() {
+                    primary_button(id, choice.label.clone(), true)
+                } else {
+                    button(id, choice.label.clone(), false)
+                };
+                buttons.push(
+                    element
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.answer(request.clone(), answer, label.clone(), cx)
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+        let tint = if waiting {
+            theme::accent()
+        } else {
+            style::edge()
+        };
+        div()
+            .w_full()
+            .pt(px(8.))
+            .child(
+                div()
+                    .id(("ask", index))
+                    .relative()
+                    .w_full()
+                    .rounded(px(style::RADIUS))
+                    .border_1()
+                    .border_color(tint)
+                    .bg(style::surface())
+                    .overflow_hidden()
+                    .child(style::brushed_all(style::RADIUS - 1.))
+                    .child(
+                        div()
+                            .p(px(12.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(9.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .child(icon(
+                                        if ask.questions.is_empty() { "shield" } else { "chat" },
+                                        px(14.),
+                                        if waiting { theme::accent() } else { theme::text_faint() },
+                                    ))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text())
+                                            .child(SharedString::from(ask.title.clone())),
+                                    ),
+                            )
+                            .when(!ask.detail.is_empty(), |column| {
+                                column.child(
+                                    div()
+                                        .px(px(10.))
+                                        .py(px(7.))
+                                        .rounded(px(style::BUTTON_RADIUS))
+                                        .bg(style::inset())
+                                        .border_1()
+                                        .border_color(style::edge())
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(style::CODE_TEXT))
+                                        .text_color(theme::text())
+                                        .child(SharedString::from(clip_lines(&ask.detail, 12))),
+                                )
+                            })
+                            .children(questions)
+                            .when(!buttons.is_empty(), |column| {
+                                column.child(div().flex().flex_wrap().gap(px(7.)).children(buttons))
+                            })
+                            .when_some(ask.answered.clone(), |column, answered| {
+                                column.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .text_size(px(style::SMALL_TEXT))
+                                        .text_color(theme::text_faint())
+                                        .child(icon("check", px(12.), theme::text_faint()))
+                                        .child(SharedString::from(answered)),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The last row: what the agent is doing, or why it stopped.
+    fn render_footer_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let inner = match &self.state {
+            State::Starting if self.transcript.entries.is_empty() => {
+                return self.render_welcome(true);
+            }
+            _ if self.transcript.entries.is_empty() && !matches!(self.state, State::Exited(Some(_))) => {
+                return self.render_welcome(false);
+            }
+            State::Starting => working_line("starting", &format!("Starting {}", self.agent.label())),
+            State::Exited(message) => {
+                let text: SharedString = match message {
+                    Some(message) => message.clone().into(),
+                    None => format!("{} has stopped.", self.agent.label()).into(),
+                };
+                div()
+                    .w_full()
+                    .pt(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .text_size(px(style::SMALL_TEXT + 0.5))
+                    .text_color(if message.is_some() {
+                        theme::red()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .child(div().flex_1().min_w_0().child(text))
+                    .child(
+                        button(("restart", self.id), "Restart".to_string(), false)
+                            .on_click(cx.listener(|this, _, _, cx| this.restart(cx))),
+                    )
+                    .into_any_element()
+            }
+            State::Running if self.transcript.waiting_on_answer() => {
+                div().h(px(8.)).into_any_element()
+            }
+            State::Running if self.transcript.working => {
+                // Shown only while nothing above is visibly under way.
+                let moving = match self.transcript.entries.last() {
+                    Some(Entry::Tool(tool)) => tool.status == ToolStatus::Running,
+                    Some(Entry::Thinking(thinking)) => thinking.streaming,
+                    Some(Entry::Text(text)) => text.streaming,
+                    _ => false,
+                };
+                if moving {
+                    div().h(px(8.)).into_any_element()
+                } else {
+                    working_line("working", "Thinking")
+                }
+            }
+            State::Running => div().h(px(8.)).into_any_element(),
+        };
+        centered(div().w_full().pb(px(18.)).child(inner).into_any_element())
+    }
+
+    /// What a new chat shows before anything is said.
+    fn render_welcome(&self, starting: bool) -> AnyElement {
+        let tint = match self.agent {
+            Agent::Claude => theme::claude(),
+            Agent::Codex => theme::codex(),
+        };
+        let name = match self.agent {
+            Agent::Claude => "Claude Code",
+            Agent::Codex => "Codex",
+        };
+        let folder = crate::home::display_path(&self.cwd);
+        div()
+            .w_full()
+            .h(px(320.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .child(
+                div()
+                    .relative()
+                    .size(px(44.))
+                    .rounded(px(style::COMPOSER_RADIUS))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(style::surface())
+                    .border_1()
+                    .border_color(style::edge())
+                    .child(style::brushed_all(style::COMPOSER_RADIUS - 1.))
+                    .child(icon("sparkle", px(20.), tint)),
+            )
+            .child(
+                div()
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .child(name),
+            )
+            .child(
+                div()
+                    .text_size(px(style::SMALL_TEXT))
+                    .text_color(theme::text_faint())
+                    .child(SharedString::from(folder)),
+            )
+            .when(starting, |column| {
+                column.child(working_line("welcome", &format!("Starting {}", self.agent.label())))
+            })
+            .into_any_element()
+    }
+
+    /// The files this chat changed, in the order it first changed them.
+    pub fn changed_paths(&self) -> Vec<PathBuf> {
+        self.transcript
+            .changed_files()
+            .into_iter()
+            .map(|(path, ..)| crate::links::normalize(&path))
+            .collect()
+    }
+
+    /// What this chat did to the file at `path`.
+    pub fn edits_to(&self, path: &Path) -> FileEdits {
+        self.transcript.edits_to(path)
+    }
+
+    /// How many changes to files this chat has made, to notice another.
+    pub fn edit_count(&self) -> usize {
+        self.transcript.edit_count()
+    }
+
+    fn render_changed_files(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let files = self.transcript.changed_files();
+        if files.is_empty() {
+            return None;
+        }
+        let added: usize = files.iter().map(|file| file.2).sum();
+        let removed: usize = files.iter().map(|file| file.3).sum();
+        let open = self.files_open;
+        // Review starts at the first file there is to look at.
+        let first = files
+            .iter()
+            .map(|file| file.0.clone())
+            .find(|path| self.transcript.changed(path));
+        let rows: Vec<AnyElement> = if open {
+            files
+                .iter()
+                .enumerate()
+                .map(|(number, (path, shown, added, removed))| {
+                    let path = path.clone();
+                    let (name, folder) = split_path(shown);
+                    div()
+                        .id(("changed-file", number))
+                        .h(px(26.))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::bg_hover()))
+                        .child(icon("file", px(12.), theme::text_faint()))
+                        .child(div().flex_none().text_color(theme::text()).child(SharedString::from(name)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(theme::text_faint())
+                                .child(SharedString::from(folder)),
+                        )
+                        .child(counts(*added, *removed))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_path(path.clone(), None, cx)
+                        }))
+                        .into_any_element()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let label: SharedString = format!(
+            "{} file{} changed",
+            files.len(),
+            if files.len() == 1 { "" } else { "s" }
+        )
+        .into();
+        Some(
+            div()
+                .mx(px(12.))
+                .px(px(4.))
+                .pt(px(3.))
+                .pb(px(if open { 6. } else { 3. }))
+                .relative()
+                .rounded_t(px(style::COMPOSER_RADIUS))
+                .border_1()
+                .border_b_0()
+                .border_color(style::edge())
+                .bg(style::surface())
+                .child(style::brushed_top(style::COMPOSER_RADIUS - 1.))
+                .text_size(px(style::SMALL_TEXT))
+                .child(
+                    div()
+                        .id("changed-files")
+                        .h(px(26.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::bg_hover()))
+                        .child(icon(
+                            if open { "chevron-down" } else { "chevron-right" },
+                            px(11.),
+                            theme::text_faint(),
+                        ))
+                        .child(div().text_color(theme::text_muted()).child(label))
+                        .child(counts(added, removed))
+                        .child(div().flex_1())
+                        .when_some(first, |row, first| {
+                            row.child(
+                                div()
+                                    .id("review-changes")
+                                    .h(px(20.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .rounded(px(style::BUTTON_RADIUS))
+                                    .border_1()
+                                    .border_color(style::edge())
+                                    .bg(style::inset())
+                                    .text_color(theme::text())
+                                    .hover(|style| style.border_color(theme::border_strong()))
+                                    .child(icon("eye", px(11.), theme::text_muted()))
+                                    .child("Review")
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.emit(AgentEvent::Review {
+                                            path: first.clone(),
+                                            line: None,
+                                        });
+                                    })),
+                            )
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.files_open = !this.files_open;
+                            cx.notify();
+                        })),
+                )
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
+    fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let working = self.transcript.working;
+        let has_text = !self.composer.read(cx).text().trim().is_empty();
+        let focused = self.composer.focus_handle(cx).is_focused(window);
+        let tint = match self.agent {
+            Agent::Claude => theme::claude(),
+            Agent::Codex => theme::codex(),
+        };
+        let mut details = Vec::new();
+        if let Some(model) = &self.model {
+            details.push(shown_model(model));
+        }
+        if let Some((tokens, Some(window))) = self.usage {
+            if window > 0 {
+                details.push(format!("{}% context", (tokens * 100 / window).min(100)));
+            }
+        }
+        let send = div()
+            .id("send")
+            .size(px(24.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(style::BUTTON_RADIUS))
+            .cursor_pointer();
+        let send = if working && !has_text {
+            send.bg(style::inset())
+                .border_1()
+                .border_color(style::edge())
+                .hover(|style| style.border_color(theme::border_strong()))
+                .child(icon("stop", px(10.), theme::text()))
+                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+        } else {
+            send.when(has_text, |send| send.bg(theme::accent()))
+                .when(!has_text, |send| {
+                    send.bg(style::inset())
+                        .border_1()
+                        .border_color(style::edge())
+                        .cursor_default()
+                })
+                .child(icon(
+                    "arrow-up",
+                    px(14.),
+                    if has_text { style::on_accent() } else { theme::text_faint() },
+                ))
+                .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+        };
+        div()
+            .w_full()
+            .px(px(12.))
+            .pb(px(12.))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .rounded(px(style::COMPOSER_RADIUS))
+                    .bg(style::surface())
+                    .border_1()
+                    .border_color(if focused {
+                        style::mix(style::edge(), theme::accent(), 0.5)
+                    } else {
+                        style::edge()
+                    })
+                    .child(style::brushed_all(style::COMPOSER_RADIUS - 1.))
+                    .child(
+                        div()
+                            .px(px(12.))
+                            .pt(px(10.))
+                            .pb(px(4.))
+                            .min_h(px(28.))
+                            .text_size(px(style::TEXT_SIZE))
+                            .text_color(theme::text())
+                            .child(self.composer.clone()),
+                    )
+                    .child(
+                        div()
+                            .h(px(36.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(style::SMALL_TEXT))
+                            .child(
+                                div()
+                                    .h(px(22.))
+                                    .px(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .text_color(theme::text_muted())
+                                    .child(icon("sparkle", px(11.), tint))
+                                    .child(self.agent.label()),
+                            )
+                            .when(!details.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(theme::text_faint())
+                                        .child(SharedString::from(details.join(" · "))),
+                                )
+                            })
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id("open-in-terminal")
+                                    .h(px(22.))
+                                    .px(px(7.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .rounded(px(style::BUTTON_RADIUS))
+                                    .text_color(theme::text_faint())
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme::bg_hover()).text_color(theme::text_muted()))
+                                    .child(icon("terminal", px(12.), theme::text_faint()))
+                                    .child("Terminal")
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentEvent::OpenInTerminal))),
+                            )
+                            .child(send),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for AgentView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The text is about to say where it is drawn this time.
+        self.selection.begin_frame();
+        let changed_files = self.render_changed_files(cx);
+        let composer = self.render_composer(window, cx);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::bg_app())
+            .font_family(theme::UI_FONT)
+            .text_size(px(style::TEXT_SIZE))
+            .line_height(relative(1.55))
+            .text_color(theme::text())
+            .on_drop(cx.listener(|this, dragged: &DraggedPath, window, cx| {
+                let path = dragged.path.clone();
+                this.mention(&path, window, cx)
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                for path in paths.paths().to_vec() {
+                    this.mention(&path, window, cx);
+                }
+            }))
+            .drag_over::<DraggedPath>(|style, _, _, _| style.bg(theme::bg_hover()))
+            .child(
+                div()
+                    .id("agent-transcript")
+                    .key_context("AgentTranscript")
+                    .track_focus(&self.focus_handle)
+                    .on_action(cx.listener(Self::copy))
+                    .flex_1()
+                    .min_h_0()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                    .on_mouse_move(cx.listener(Self::on_mouse_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                    .child(
+                        gpui::list(
+                            self.list.clone(),
+                            cx.processor(|this, index: usize, _window, cx| this.render_row(index, cx)),
+                        )
+                        .size_full(),
+                    ),
+            )
+            .child(
+                // A column, so the box below is laid out knowing its width:
+                // the text in it wraps, and the box grows to fit.
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(CONTENT_WIDTH + 24.))
+                            .flex()
+                            .flex_col()
+                            .children(changed_files)
+                            .child(composer),
+                    ),
+            )
+    }
+}
+
+/// Finds the agent, reads the chat's history if it has one to show, and
+/// starts the agent. Blocking.
+fn prepare(
+    agent: Agent,
+    cwd: &Path,
+    resume: Option<&str>,
+    wants_history: bool,
+    summaries: bool,
+) -> Started {
+    let program = agent.command();
+    let label = match agent {
+        Agent::Claude => "Claude Code",
+        Agent::Codex => "Codex",
+    };
+    let launch = process::locate(program).ok_or_else(|| {
+        format!("{label} isn't installed, or isn't on your PATH. Install the `{program}` command and restart.")
+    })?;
+    let history = match (agent, resume, wants_history) {
+        (Agent::Claude, Some(chat), true) => {
+            claude::log_path(chat).map(|path| claude::history(&path, cwd))
+        }
+        _ => None,
+    };
+    let args = match agent {
+        Agent::Claude => claude::arguments(resume, summaries),
+        Agent::Codex => codex::arguments(),
+    };
+    let cwd = if cwd.is_dir() {
+        cwd.to_path_buf()
+    } else {
+        crate::links::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+    };
+    let (process, receiver) = Process::spawn(&launch, &args, &cwd)
+        .map_err(|error| format!("Couldn't start {label}: {error}"))?;
+    Ok((process, receiver, history))
+}
+
+/// Says why an agent stopped, from the end of what it wrote on its way out.
+fn exit_message(agent: Agent, errors: &str) -> String {
+    let last = errors
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let lower = last.to_lowercase();
+    if lower.contains("not logged in") || lower.contains("401") || lower.contains("login") {
+        let command = match agent {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex login",
+        };
+        return format!(
+            "{} isn't signed in. Run `{command}` in a terminal to sign in, then restart.",
+            agent.label()
+        );
+    }
+    if last.is_empty() {
+        format!("{} stopped unexpectedly.", agent.label())
+    } else {
+        format!("{} stopped: {}", agent.label(), truncate(last, 300))
+    }
+}
+
+// ---- small pieces of drawing ---------------------------------------------------
+
+/// A row of the conversation, kept to a readable width in the middle.
+fn centered(body: AnyElement) -> AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .px(px(20.))
+        .child(div().w_full().max_w(px(CONTENT_WIDTH)).child(body))
+        .into_any_element()
+}
+
+/// A raised card that holds a tool's work.
+fn card(id: (&'static str, usize)) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .relative()
+        .w_full()
+        .mt(px(6.))
+        .mb(px(2.))
+        .flex()
+        .flex_col()
+        .rounded(px(style::RADIUS))
+        .border_1()
+        .border_color(style::edge())
+        .bg(style::inset())
+        .overflow_hidden()
+}
+
+/// Text that gently pulses while what it names is under way.
+fn shimmer(element: gpui::Div, id: (&'static str, usize)) -> impl IntoElement {
+    element.with_animation(
+        id,
+        Animation::new(Duration::from_millis(1500))
+            .repeat()
+            .with_easing(pulsating_between(0.35, 1.)),
+        |element, delta| element.opacity(delta),
+    )
+}
+
+fn working_line(id: &'static str, label: &str) -> AnyElement {
+    div()
+        .pt(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .text_size(px(style::SMALL_TEXT + 0.5))
+        .text_color(theme::text_muted())
+        .child(shimmer(
+            div()
+                .size(px(7.))
+                .rounded_full()
+                .bg(theme::accent()),
+            (id, 0),
+        ))
+        .child(shimmer(div().child(SharedString::from(format!("{label}…"))), (id, 1)))
+        .into_any_element()
+}
+
+/// Lines added and removed, as Cursor shows them: `+12 −3`.
+fn counts(added: usize, removed: usize) -> impl IntoElement {
+    div()
+        .flex_none()
+        .flex()
+        .gap(px(5.))
+        .font_family(theme::MONO_FONT)
+        .text_size(px(style::CODE_TEXT - 0.5))
+        .when(added > 0, |row| {
+            row.child(div().text_color(theme::green()).child(SharedString::from(format!("+{added}"))))
+        })
+        .when(removed > 0, |row| {
+            row.child(div().text_color(theme::red()).child(SharedString::from(format!("−{removed}"))))
+        })
+}
+
+fn output_box(output: &str, max_height: Option<gpui::Pixels>, id: (&'static str, usize)) -> AnyElement {
+    div()
+        .id(id)
+        .w_full()
+        .when_some(max_height, |output, height| output.max_h(height))
+        .overflow_y_scroll()
+        .px(px(12.))
+        .py(px(8.))
+        .bg(theme::bg_input())
+        .font_family(theme::MONO_FONT)
+        .text_size(px(style::CODE_TEXT - 0.5))
+        .line_height(px(17.))
+        .text_color(theme::text_muted())
+        .child(SharedString::from(clip_lines(output.trim_end(), 400)))
+        .into_any_element()
+}
+
+fn button(id: impl Into<gpui::ElementId>, label: String, selected: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(26.))
+        .px(px(11.))
+        .flex()
+        .items_center()
+        .rounded(px(style::BUTTON_RADIUS))
+        .border_1()
+        .border_color(if selected {
+            theme::accent()
+        } else {
+            style::edge()
+        })
+        .bg(if selected {
+            style::alpha(theme::accent(), 0.1)
+        } else {
+            style::surface()
+        })
+        .text_size(px(style::SMALL_TEXT + 0.5))
+        .text_color(if selected {
+            theme::accent()
+        } else {
+            theme::text()
+        })
+        .cursor_pointer()
+        .hover(|style| style.border_color(theme::accent()))
+        .child(SharedString::from(label))
+}
+
+fn primary_button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, enabled: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(26.))
+        .px(px(12.))
+        .flex()
+        .items_center()
+        .rounded(px(style::BUTTON_RADIUS))
+        .border_1()
+        .when(enabled, |button| {
+            button
+                .bg(theme::accent())
+                .border_color(style::mix(theme::accent(), gpui::black().into(), 0.15))
+                .text_color(style::on_accent())
+                .cursor_pointer()
+                .hover(|hovered| hovered.bg(style::mix(theme::accent(), gpui::white().into(), 0.1)))
+        })
+        .when(!enabled, |button| {
+            button
+                .bg(style::inset())
+                .border_color(style::edge())
+                .text_color(theme::text_faint())
+        })
+        .text_size(px(style::SMALL_TEXT + 0.5))
+        .font_weight(FontWeight::MEDIUM)
+        .child(label.into())
+}
+
+fn render_todos(tool: &Tool) -> AnyElement {
+    let done = tool
+        .todos
+        .iter()
+        .filter(|todo| todo.state == TodoState::Done)
+        .count();
+    let rows: Vec<AnyElement> = tool
+        .todos
+        .iter()
+        .map(|todo| {
+            let (glyph, color, text_color) = match todo.state {
+                TodoState::Done => ("circle-check", theme::green(), theme::text_faint()),
+                TodoState::Active => ("circle-dot", theme::accent(), theme::text()),
+                TodoState::Pending => ("circle", theme::text_faint(), theme::text_muted()),
+            };
+            div()
+                .min_h(px(22.))
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .child(div().pt(px(3.)).child(icon(glyph, px(13.), color)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(text_color)
+                        .when(todo.state == TodoState::Done, |text| text.line_through())
+                        .when(todo.state == TodoState::Active, |text| text.font_weight(FontWeight::MEDIUM))
+                        .child(SharedString::from(todo.text.clone())),
+                )
+                .into_any_element()
+        })
+        .collect();
+    card(("todos", tool.id.len()))
+        .child(
+            div()
+                .relative()
+                .h(px(30.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .bg(style::surface())
+                .child(style::brushed_top(style::RADIUS - 1.))
+                .border_b_1()
+                .border_color(style::edge())
+                .text_size(px(style::SMALL_TEXT + 0.5))
+                .child(icon("checklist", px(13.), theme::text_muted()))
+                .child(div().text_color(theme::text_muted()).child("To-dos"))
+                .child(
+                    div()
+                        .text_color(theme::text_faint())
+                        .child(SharedString::from(format!("{done} of {} done", tool.todos.len()))),
+                ),
+        )
+        .child(
+            div()
+                .px(px(12.))
+                .py(px(7.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .text_size(px(style::SMALL_TEXT + 0.5))
+                .children(rows),
+        )
+        .into_any_element()
+}
+
+fn render_notice(error: bool, text: &str) -> AnyElement {
+    if error {
+        return div()
+            .w_full()
+            .pt(px(8.))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .rounded(px(style::RADIUS))
+                    .bg(style::alpha(theme::red(), 0.08))
+                    .border_1()
+                    .border_color(style::alpha(theme::red(), 0.35))
+                    .text_size(px(style::SMALL_TEXT + 0.5))
+                    .text_color(theme::text())
+                    .child(div().pt(px(3.)).child(icon("circle-alert", px(13.), theme::red())))
+                    .child(div().flex_1().min_w_0().child(SharedString::from(text.to_string()))),
+            )
+            .into_any_element();
+    }
+    div()
+        .w_full()
+        .pt(px(10.))
+        .pb(px(4.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .text_size(px(style::SMALL_TEXT))
+        .text_color(theme::text_faint())
+        .child(div().flex_1().h(px(1.)).bg(theme::border()))
+        .child(SharedString::from(text.to_string()))
+        .child(div().flex_1().h(px(1.)).bg(theme::border()))
+        .into_any_element()
+}
+
+fn render_turn_end(end: &TurnEnd) -> AnyElement {
+    if let Some(error) = &end.error {
+        return render_notice(true, error);
+    }
+    let mut parts = Vec::new();
+    if end.stopped {
+        parts.push("Stopped".to_string());
+    }
+    if let Some(seconds) = end.seconds {
+        parts.push(format!("Worked for {}", duration(seconds)));
+    }
+    if let Some(cost) = end.cost.filter(|cost| *cost > 0.) {
+        parts.push(format!("${cost:.2}"));
+    }
+    div()
+        .w_full()
+        .pt(px(8.))
+        .pb(px(2.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(px(style::SMALL_TEXT - 0.5))
+        .text_color(theme::text_faint())
+        .child(SharedString::from(parts.join(" · ")))
+        .into_any_element()
+}
+
+fn tool_icon(kind: ToolKind) -> &'static str {
+    match kind {
+        ToolKind::Read => "eye",
+        ToolKind::Edit => "pencil",
+        ToolKind::Create => "file-plus",
+        ToolKind::Delete => "trash",
+        ToolKind::Command => "terminal",
+        ToolKind::Search => "search",
+        ToolKind::List => "folder",
+        ToolKind::Fetch | ToolKind::WebSearch => "globe",
+        ToolKind::Task => "sparkle",
+        ToolKind::Todo | ToolKind::Plan => "checklist",
+        ToolKind::Question => "chat",
+        ToolKind::Mcp => "plug",
+        ToolKind::Other => "tool",
+    }
+}
+
+fn tool_tint(tool: &Tool) -> gpui::Rgba {
+    match tool.status {
+        ToolStatus::Failed => theme::red(),
+        _ => match tool.kind {
+            ToolKind::Edit | ToolKind::Create => theme::accent(),
+            ToolKind::Delete => theme::red(),
+            _ => theme::text_faint(),
+        },
+    }
+}
+
+/// A path's file name, and the folder it is in.
+fn split_path(shown: &str) -> (String, String) {
+    match shown.rsplit_once(['/', '\\']) {
+        Some((folder, name)) => (name.to_string(), folder.to_string()),
+        None => (shown.to_string(), String::new()),
+    }
+}
+
+/// A model's id as it is worth showing: `claude-opus-5-5` becomes `opus-5-5`.
+fn shown_model(model: &str) -> String {
+    let model = model.strip_prefix("claude-").unwrap_or(model);
+    model.split('[').next().unwrap_or(model).to_string()
+}
+
+fn duration(seconds: f64) -> String {
+    let seconds = seconds.round() as u64;
+    match seconds {
+        0..=59 => format!("{seconds}s"),
+        60..=3599 => format!("{}m {}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {}m", seconds / 3600, seconds % 3600 / 60),
+    }
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.to_string(),
+    }
+}
+
+fn one_line(text: &str) -> String {
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or_default().to_string();
+    if lines.next().is_some() {
+        format!("{first} …")
+    } else {
+        first
+    }
+}
+
+/// At most `max` lines of `text`, saying how many more there were.
+fn clip_lines(text: &str, max: usize) -> String {
+    let count = text.lines().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let mut kept: Vec<&str> = text.lines().take(max).collect();
+    let more = format!("… {} more lines", count - max);
+    kept.push(&more);
+    kept.join("\n")
+}
+
+fn last_lines(text: &str, count: usize) -> String {
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    lines[lines.len().saturating_sub(count)..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_text_is_clipped_with_a_count() {
+        assert_eq!(clip_lines("a\nb\nc", 2), "a\nb\n… 1 more lines");
+        assert_eq!(clip_lines("a\nb", 2), "a\nb");
+        assert_eq!(last_lines("1\n2\n3\n", 2), "2\n3");
+        assert_eq!(one_line("cargo build\n--release"), "cargo build …");
+        assert_eq!(truncate("abcdef", 3), "abc…");
+    }
+
+    #[test]
+    fn paths_split_into_name_and_folder() {
+        assert_eq!(split_path("src/agent/view.rs"), ("view.rs".into(), "src/agent".into()));
+        assert_eq!(split_path("README.md"), ("README.md".into(), String::new()));
+    }
+
+    #[test]
+    fn durations_and_models_read_naturally() {
+        assert_eq!(duration(4.2), "4s");
+        assert_eq!(duration(125.), "2m 5s");
+        assert_eq!(duration(3700.), "1h 1m");
+        assert_eq!(shown_model("claude-opus-5-5[1m]"), "opus-5-5");
+        assert_eq!(shown_model("gpt-6.2-astra"), "gpt-6.2-astra");
+    }
+
+    #[test]
+    fn signing_in_is_suggested_when_that_is_the_trouble() {
+        assert!(exit_message(Agent::Codex, "Error: 401 Unauthorized").contains("codex login"));
+        assert_eq!(exit_message(Agent::Claude, ""), "Claude stopped unexpectedly.");
+    }
+}

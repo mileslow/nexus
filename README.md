@@ -16,6 +16,28 @@ searchable list.
   showing whether it is working, finished while you were elsewhere, or rang
   the bell. `⌘1`–`⌘9` jump straight to one. (Shortcuts are written here as
   on a Mac; [Keys](#keys) lists the Windows ones.)
+- **Chats as pages.** A Claude Code or Codex tab opens as a page rather than
+  a terminal. The real CLI still runs underneath (`claude -p` with stream-json,
+  `codex app-server`), but its work is drawn the way Cursor shows it:
+  messages as text, thinking folded into a "Thought for 12s" line, each edit
+  as a card with its `+N −M` count and the changed lines in green and red,
+  commands with their output, to-do lists, and permission questions you
+  answer with a click. The files changed so far sit above the box you type
+  in. Pages take their colors from the theme, on flat brushed-metal plates.
+  `Return` sends, `⇧Return` starts a new line and `Esc` stops the agent;
+  **Terminal** in the box, or right-clicking the tab, swaps the page for
+  the CLI in a terminal on the same chat, and **Open as Chat** swaps back.
+- **Look over a chat's changes.** Click a file the chat changed, or
+  **Review** beside the changed files, and it opens beside the chat with
+  the chat's work marked in it, as Cursor shows an agent's: compared with
+  the file as it was before the chat, a stripe beside each changed line,
+  and the words that changed within a line picked out. Claude Code says
+  what each file held before it changed it; Codex's changes are taken back
+  out of the file to work that out, and when they cannot be the file is
+  compared as usual. A bar at the foot steps through the changes and, past
+  the last one, on to the chat's next file in the same tab; its arrows
+  also go straight to the file before or after. It keeps up as the agent
+  goes on editing.
 - **File explorer.** A lazily loaded tree of the open folder. Click a file to
   view it with syntax highlighting; the view reloads when the file changes on
   disk, so you can watch an agent edit it.
@@ -30,8 +52,8 @@ searchable list.
   click to open it at that line. Paths are resolved against the terminal's
   current directory and only light up if they exist.
 - **Chats.** Claude Code and Codex sessions found on this machine, newest
-  first, searchable by title or folder. Clicking one resumes it in the active
-  pane, or focuses it if it is already open.
+  first, searchable by title or folder. Clicking one resumes it as a page in
+  the active pane, or focuses it if it is already open.
 - **Pins and bookmarks.** Point at a chat to pin it to the top of the list or
   bookmark it; the bookmark button beside the filters narrows the list to
   bookmarked chats. Right-click an agent's tab to do the same for the chat it
@@ -81,8 +103,9 @@ searchable list.
   file manager rather than run.
 - **Workspaces that remember.** Each folder you open is a workspace with its
   own window. Nexus saves its panes, splits, tabs, open files, sidebar and the
-  chats running in its terminals, and rebuilds them when you come back:
-  terminals reopen in their old folders and chats are resumed. Quit with
+  chats running in its terminals and pages, and rebuilds them when you come
+  back: terminals reopen in their old folders and chats are resumed, each as
+  a page or in a terminal as you left it. Quit with
   windows open and the next launch reopens them.
 - **Home view.** `⌘⇧N` opens a window listing your workspaces, newest first
   and searchable; pick one to enter it, or open a new folder.
@@ -194,7 +217,7 @@ for Windows. The Windows installer is described in
 | `⌘⇧N` | `Ctrl+Shift+N` | New window on the home view |
 | `⌘O` | `Ctrl+Shift+O` | Open a folder as a workspace |
 | `⌘T` | `Ctrl+Shift+T` | New terminal tab |
-| `⌘⇧C` / `⌘⇧X` | `Alt+Shift+C` / `Alt+Shift+X` | New Claude / Codex chat |
+| `⌘⇧C` / `⌘⇧X` | `Alt+Shift+C` / `Alt+Shift+X` | New Claude / Codex chat, as a page |
 | `⇧`-click a pane's `+` | same | Choose what the new tab runs: Claude Code, Codex or a terminal |
 | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split right / down |
 | `⌘W` | `Ctrl+Shift+W` | Close tab (closes the pane with its last tab) |
@@ -213,8 +236,9 @@ for Windows. The Windows installer is described in
 | `⌘Z` / `⌘⇧Z` / `⌘X` / `⌘V` | `Ctrl+Z` / `Ctrl+Y` / `Ctrl+X` / `Ctrl+V` | In a Markdown file being edited: undo / redo / cut / paste |
 | `⇧PageUp` / `⇧PageDown` | same | Scroll back through terminal history |
 | `⇧Enter` | same | Insert a newline in an agent prompt |
+| `Esc` | same | In a chat page: stop the agent |
 | Right-click a terminal | same | Copy the selected text, split up / right / down / left, or close it; on a file path, show it in Finder (Explorer on Windows) or copy the path |
-| Right-click a tab | same | Bookmark or pin the agent chat it runs, close it, or bookmark and close; for a file's tab, show the file in Finder or copy its path |
+| Right-click a tab | same | Bookmark or pin the agent chat it runs, open it in a terminal or as a page, close it, or bookmark and close; for a file's tab, show the file in Finder or copy its path |
 | Right-click a file | same | In the sidebar, in search results or above an open file: show it in Finder (Explorer on Windows) or copy its path |
 | Drag a tab | same | Reorder it, move it to another pane, or drop on a pane's edge to split |
 | Drag a file from the sidebar | same | Type its path into the terminal or chat it is dropped on |
@@ -233,6 +257,7 @@ onto a terminal pastes their paths.
 | --- | --- |
 | `terminal/` | PTY + VT emulation (`alacritty_terminal`), a custom GPUI element that paints the grid, key/mouse encoding, which shell to run, foreground-process detection for each system |
 | `links.rs` | Finds file paths and URLs in a line of terminal text |
+| `agent/` | Chat pages: running the Claude Code and Codex CLIs headless with the login shell's environment (`process.rs`), reading what each says (`claude.rs`, `codex.rs`) into one transcript (`transcript.rs`), drawing it (`view.rs`, `style.rs`), and working out what a file held before the chat changed it (`review.rs`) |
 | `sessions.rs` | Discovers Claude Code and Codex chats on disk |
 | `session_list.rs` | The searchable chat list |
 | `chat_search.rs` | Finding chats by description with a Codex agent |
@@ -274,7 +299,9 @@ cargo test
 ```
 
 Unit tests cover the non-UI logic: path detection, key and mouse encoding,
-session-log parsing, chat filtering, line diffing, the pane layout tree,
+session-log parsing, chat filtering, reading the Claude Code and Codex
+streams into a chat page's transcript, working out what a file held before
+a chat changed it, line diffing and marking the words that changed, the pane layout tree,
 saved-state round trips, theme contrast, find matching, file search, reading
 Markdown, what a text selection covers and copies, editing text and merging
 it with changes made on disk, reducing chat logs to text
@@ -284,6 +311,8 @@ hand-over between two copies of the app. They run on macOS and Windows.
 
 ## Not yet
 
+- A chat page does not draw the CLIs' own menus (model pickers, settings);
+  **Terminal** opens the same chat in the full CLI for those.
 - Only Markdown files can be edited; other files are shown read-only. The
   source does not wrap long lines.
 - No Linux build.

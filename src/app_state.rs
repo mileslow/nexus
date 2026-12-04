@@ -25,6 +25,11 @@ pub enum SavedTab {
         /// The chat to resume in this terminal, if it was running one.
         #[serde(default)]
         chat: Option<SavedChat>,
+        /// The agent, when the tab showed its chat as a page rather than in
+        /// a terminal. Builds that predate the page ignore it and resume the
+        /// chat in a terminal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<Agent>,
     },
     File {
         path: PathBuf,
@@ -371,10 +376,21 @@ mod tests {
                                     id: "abc".into(),
                                     title: "Fix login".into(),
                                 }),
+                                view: None,
                             },
                             SavedTab::Terminal {
                                 cwd: "/work/app/web".into(),
                                 chat: None,
+                                view: None,
+                            },
+                            SavedTab::Terminal {
+                                cwd: "/work/app".into(),
+                                chat: Some(SavedChat {
+                                    agent: Agent::Codex,
+                                    id: "019a".into(),
+                                    title: "Speed up tests".into(),
+                                }),
+                                view: Some(Agent::Codex),
                             },
                         ],
                         active: 1,
@@ -414,7 +430,7 @@ mod tests {
         assert!(restored.chats.pinned.contains("abc"));
         assert_eq!(restored.chats.bookmarked.len(), 1);
         assert_eq!(restored.layout_for(Path::new("/work/app")), Some(layout()));
-        assert_eq!(layout().counts(), (2, 1));
+        assert_eq!(layout().counts(), (3, 1));
     }
 
     #[test]
@@ -454,5 +470,21 @@ mod tests {
         // Unknown fields from a newer version are ignored.
         let state = AppState::parse(br#"{"theme": "Nord", "future": 1}"#);
         assert_eq!(state.theme.as_deref(), Some("Nord"));
+    }
+
+    #[test]
+    fn terminal_tabs_saved_before_chat_pages_read_as_terminals() {
+        let tab: SavedTab = serde_json::from_str(r#"{"kind": "terminal", "cwd": "/a"}"#).unwrap();
+        assert_eq!(
+            tab,
+            SavedTab::Terminal {
+                cwd: "/a".into(),
+                chat: None,
+                view: None
+            }
+        );
+        // A plain terminal is written as before, without the new field.
+        let written = serde_json::to_string(&tab).unwrap();
+        assert!(!written.contains("view"), "{written}");
     }
 }

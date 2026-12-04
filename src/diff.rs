@@ -5,6 +5,7 @@
 //! file view shows what an agent has changed since the last commit.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -239,6 +240,134 @@ fn build(edits: &[Edit], new_len: usize) -> Diff {
     diff
 }
 
+/// Lines longer than this are not compared word by word.
+const MAX_WORD_DIFF_LINE: usize = 1000;
+
+/// The words, runs of spaces and single marks a line is made of, as byte
+/// ranges, for comparing two versions of a line.
+fn words(line: &str) -> Vec<Range<usize>> {
+    let class = |c: char| {
+        if c.is_alphanumeric() || c == '_' {
+            0
+        } else if c.is_whitespace() {
+            1
+        } else {
+            2
+        }
+    };
+    let mut words = Vec::new();
+    let mut chars = line.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        let kind = class(c);
+        let mut end = start + c.len_utf8();
+        // Marks stand alone; words and spaces run on.
+        while let Some(&(at, next)) = chars.peek().filter(|_| kind != 2) {
+            if class(next) != kind {
+                break;
+            }
+            end = at + next.len_utf8();
+            chars.next();
+        }
+        words.push(start..end);
+    }
+    words
+}
+
+/// The parts of `ranges` of `text`, joined where no more than a space or
+/// one mark lies between, and without spaces at either end: a change of
+/// indentation alone is not marked.
+fn joined(mut ranges: Vec<Range<usize>>, text: &str) -> Vec<Range<usize>> {
+    ranges.sort_by_key(|range| range.start);
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        match out.last_mut() {
+            Some(last) if text[last.end..range.start].trim().chars().count() <= 1 => {
+                last.end = range.end
+            }
+            _ => out.push(range),
+        }
+    }
+    out.into_iter()
+        .filter_map(|range| {
+            let part = &text[range.clone()];
+            let start = range.start + (part.len() - part.trim_start().len());
+            let end = range.end - (part.len() - part.trim_end().len());
+            (start < end).then_some(start..end)
+        })
+        .collect()
+}
+
+/// Where a changed line differs from the line it replaced, word by word:
+/// the parts of `old` that went and the parts of `new` that came. `None`
+/// when the two are mostly different, so the whole line is the change.
+pub fn changed_words(old: &str, new: &str) -> Option<(Vec<Range<usize>>, Vec<Range<usize>>)> {
+    if old.len() > MAX_WORD_DIFF_LINE || new.len() > MAX_WORD_DIFF_LINE {
+        return None;
+    }
+    let (old_words, new_words) = (words(old), words(new));
+    let old_text: Vec<&str> = old_words.iter().map(|range| &old[range.clone()]).collect();
+    let new_text: Vec<&str> = new_words.iter().map(|range| &new[range.clone()]).collect();
+    let diff = diff_lines(&old_text, &new_text)?;
+    let kept: usize = diff
+        .rows
+        .iter()
+        .filter(|row| row.kind == RowKind::Same)
+        .map(|row| new_text[row.index as usize].trim().len())
+        .sum();
+    if kept * 2 < old.trim().len().max(new.trim().len()) {
+        return None;
+    }
+    let (mut went, mut came) = (Vec::new(), Vec::new());
+    for row in &diff.rows {
+        match row.kind {
+            RowKind::Removed => went.push(old_words[row.index as usize].clone()),
+            RowKind::Added => came.push(new_words[row.index as usize].clone()),
+            RowKind::Same => {}
+        }
+    }
+    Some((joined(went, old), joined(came, new)))
+}
+
+/// For each row of `diff` whose line replaced another (or was replaced),
+/// the parts of it that changed. Removed and added lines next to each
+/// other are paired in order.
+pub fn changed_parts<A: AsRef<str>, B: AsRef<str>>(
+    diff: &Diff,
+    old: &[A],
+    new: &[B],
+) -> HashMap<usize, Vec<Range<usize>>> {
+    let rows = &diff.rows;
+    let mut parts = HashMap::new();
+    let mut at = 0;
+    while at < rows.len() {
+        if rows[at].kind != RowKind::Removed {
+            at += 1;
+            continue;
+        }
+        let removed = at;
+        while at < rows.len() && rows[at].kind == RowKind::Removed {
+            at += 1;
+        }
+        let added = at;
+        while at < rows.len() && rows[at].kind == RowKind::Added {
+            at += 1;
+        }
+        for (gone, came) in (removed..added).zip(added..at) {
+            let before = old[rows[gone].index as usize].as_ref();
+            let after = new[rows[came].index as usize].as_ref();
+            if let Some((went, arrived)) = changed_words(before, after) {
+                if !went.is_empty() {
+                    parts.insert(gone, went);
+                }
+                if !arrived.is_empty() {
+                    parts.insert(came, arrived);
+                }
+            }
+        }
+    }
+    parts
+}
+
 /// What a file's current contents should be compared against.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Baseline {
@@ -342,6 +471,50 @@ mod tests {
             );
         }
         diff
+    }
+
+    #[test]
+    fn a_changed_line_marks_the_words_that_changed() {
+        let old = r#"    return "Hello " + name"#;
+        let new = r#"    return f"Hello {name}""#;
+        let (went, came) = changed_words(old, new).unwrap();
+        let shown = |text: &str, ranges: &[Range<usize>]| -> Vec<String> {
+            ranges.iter().map(|range| text[range.clone()].to_string()).collect()
+        };
+        assert_eq!(shown(old, &went), [r#"" +"#]);
+        assert_eq!(shown(new, &came), ["f", "{", r#"}""#]);
+        let (went, came) = changed_words("a += step(&text[b..]);", "at += step(&text[at..]);").unwrap();
+        assert_eq!(shown("a += step(&text[b..]);", &went), ["a", "b"]);
+        assert_eq!(shown("at += step(&text[at..]);", &came), ["at", "at"]);
+    }
+
+    #[test]
+    fn indentation_alone_is_not_marked() {
+        let old = "    (Token::Quoted(text), end + 2)";
+        let new = "        Some(end) => (Token::Quoted(text), end + 2),";
+        let (went, came) = changed_words(old, new).unwrap();
+        assert!(went.is_empty());
+        let came: Vec<&str> = came.iter().map(|range| &new[range.clone()]).collect();
+        assert_eq!(came, ["Some(end) => (", ","]);
+    }
+
+    #[test]
+    fn a_rewritten_line_is_changed_as_a_whole() {
+        assert_eq!(changed_words("let (mut a, mut b) = (0, 0);", "let mut at = 0;"), None);
+        assert_eq!(changed_words("same", "same"), None);
+        // Removed lines pair with the added lines after them, in order.
+        let old = ["keep", "let x = 1;", "gone entirely"];
+        let new = ["keep", "let x = 2;", "something else now"];
+        let diff = diff_lines(&old, &new).unwrap();
+        let parts = changed_parts(&diff, &old, &new);
+        let rows: Vec<usize> = {
+            let mut rows: Vec<usize> = parts.keys().copied().collect();
+            rows.sort();
+            rows
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(&old[1][parts[&rows[0]][0].clone()], "1");
+        assert_eq!(&new[1][parts[&rows[1]][0].clone()], "2");
     }
 
     #[test]

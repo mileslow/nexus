@@ -1,7 +1,10 @@
 //! A file viewer: virtualized lines, background syntax highlighting,
 //! jump-to-line, automatic reload when the file changes, and an inline diff
-//! of what changed since the last commit. A Markdown file can also be
-//! edited in place; what is typed is written to the file as it is typed.
+//! of what changed since the last commit. A file an agent chat changed can
+//! be looked over as Cursor shows an agent's work: compared with how it was
+//! before the chat, with a bar that steps through the changes and on to the
+//! chat's other files. A Markdown file can also be edited in place; what is
+//! typed is written to the file as it is typed.
 
 use std::fs;
 use std::ops::Range;
@@ -19,12 +22,15 @@ use gpui::{
     HighlightStyle, Hsla, KeyBinding, KeyDownEvent, ListAlignment,
     ListHorizontalSizingBehavior, ListOffset, ListState, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Rgba, ScrollStrategy, SharedString,
-    StyledText, Task, UTF16Selection, UnderlineStyle, UniformListScrollHandle, Window,
+    StyledText, Subscription, Task, UTF16Selection, UnderlineStyle, UniformListScrollHandle,
+    WeakEntity, Window,
 };
 use syntect::easy::HighlightLines;
 use syntect::highlighting::Theme;
 use syntect::parsing::SyntaxSet;
 
+use crate::agent::review::{self, FileEdits};
+use crate::agent::{style, AgentView};
 use crate::assets::icon;
 use crate::diff::{self, Baseline, Diff, RowKind};
 use crate::editor::{self, Buffer, Edited, Motion, Reach};
@@ -80,6 +86,33 @@ pub enum FileViewEvent {
     OpenPath(PathBuf),
     /// The file's path, above its content, was right-clicked here.
     PathMenu(gpui::Point<Pixels>),
+    /// Go on to another file the chat being looked over changed, at its
+    /// first change, or at its `last`.
+    ReviewStep { path: PathBuf, last: bool },
+}
+
+/// Which change of a file to go to when it is first looked over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewStart {
+    First,
+    Last,
+}
+
+/// A chat whose changes to this file are being looked over.
+struct Review {
+    chat: WeakEntity<AgentView>,
+    /// The files the chat changed, as last heard.
+    files: Vec<PathBuf>,
+    /// What the chat did to this file, as last heard.
+    edits: FileEdits,
+    /// How many changes the chat had made then, to notice another.
+    seen: usize,
+    /// This tab was opened to look over the chat's changes, so going on
+    /// to another file can take its place.
+    own_tab: bool,
+    /// The change to go to once the file has been compared.
+    start: Option<ReviewStart>,
+    _watch: Subscription,
 }
 
 type LineHighlights = Arc<[(Range<usize>, Hsla)]>;
@@ -91,6 +124,8 @@ struct Changes {
     diff: Diff,
     /// The widest row of the unified view, for horizontal scrolling.
     longest_row: usize,
+    /// For rows whose line replaced another, the words that changed.
+    words: std::collections::HashMap<usize, Vec<Range<usize>>>,
 }
 
 struct TextContent {
@@ -150,6 +185,8 @@ pub struct FileView {
     hunk_cursor: Option<usize>,
     /// The text when the view first loaded: the baseline outside git.
     opened: Option<Lines>,
+    /// A chat whose changes to the file are being looked over.
+    review: Option<Review>,
     mtime: Option<SystemTime>,
     git_watch: Option<PathBuf>,
     git_stamp: Option<SystemTime>,
@@ -574,16 +611,20 @@ fn changes_against(base: Lines, lines: &[SharedString], longest: usize) -> Optio
             }
         }
     }
+    let words = diff::changed_parts(&diff, &base, lines);
     Some(Changes {
         base,
         diff,
         longest_row,
+        words,
     })
 }
 
 /// Reads the file and works out what changed. `opened` is the text from when
-/// the view first loaded, used as the baseline for files outside git.
-fn snapshot(path: &Path, opened: Option<Lines>) -> Snapshot {
+/// the view first loaded, used as the baseline for files outside git;
+/// `edits`, what a chat being looked over did to it, which make the
+/// baseline the file before that chat when it can be worked out.
+fn snapshot(path: &Path, opened: Option<Lines>, edits: Option<FileEdits>) -> Snapshot {
     let (loaded, mtime) = load(path);
     let mut snapshot = Snapshot {
         loaded,
@@ -614,7 +655,26 @@ fn snapshot(path: &Path, opened: Option<Lines>) -> Snapshot {
     snapshot.git_stamp = git.watch.as_deref().and_then(file_mtime);
     snapshot.git_watch = git.watch;
     snapshot.in_repository = git.baseline != Baseline::NoRepository;
+    let before_chat = edits.and_then(|edits| {
+        // Claude Code says what the file held; Codex's changes are taken
+        // back out of the file as it is now.
+        let now = match edits.original {
+            Some(_) => String::new(),
+            None => String::from_utf8_lossy(&fs::read(path).ok()?).into_owned(),
+        };
+        review::before(&now, &edits)
+    });
     let base = match git.baseline {
+        _ if before_chat.is_some() => {
+            snapshot.baseline_note = Some("vs before this chat");
+            let before = before_chat.unwrap_or_default();
+            if before.is_empty() {
+                // The chat created the file.
+                Some(Arc::new(Vec::new()))
+            } else {
+                text_lines(before.as_bytes(), limit).map(|(base, _)| Arc::new(base))
+            }
+        }
         Baseline::Head(bytes) => {
             snapshot.baseline_note = Some("vs last commit");
             (bytes.len() as u64 <= MAX_FILE_BYTES)
@@ -792,6 +852,7 @@ impl FileView {
             show_diff: true,
             hunk_cursor: None,
             opened: None,
+            review: None,
             mtime: None,
             git_watch: None,
             git_stamp: None,
@@ -1054,6 +1115,234 @@ impl FileView {
         self.scroll
             .scroll_to_item_strict(target, ScrollStrategy::Center);
         cx.notify();
+    }
+
+    // ---- looking over a chat's changes -----------------------------------------
+
+    /// Looks over what `chat` changed in this file, as Cursor shows an
+    /// agent's work: the file is compared with how it was before the chat,
+    /// and a bar steps through the changes and on to the chat's other
+    /// files. `start` picks a change to go to; `own_tab` lets going on to
+    /// another file take this tab.
+    pub fn review(
+        &mut self,
+        chat: WeakEntity<AgentView>,
+        start: Option<ReviewStart>,
+        own_tab: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entity) = chat.upgrade() else {
+            return;
+        };
+        let (files, edits, seen) = {
+            let chat = entity.read(cx);
+            (chat.changed_paths(), chat.edits_to(&self.path), chat.edit_count())
+        };
+        // Each further change the chat makes, to this file or another, is
+        // taken in, and the file compared again.
+        let watch = cx.observe(&entity, |this, chat, cx| {
+            let count = chat.read(cx).edit_count();
+            if this.review.as_ref().is_none_or(|review| review.seen == count) {
+                return;
+            }
+            let (files, edits) = {
+                let chat = chat.read(cx);
+                (chat.changed_paths(), chat.edits_to(&this.path))
+            };
+            if let Some(review) = &mut this.review {
+                review.seen = count;
+                review.files = files;
+                review.edits = edits;
+            }
+            this.reload(cx);
+        });
+        let own_tab = own_tab
+            || self.review.as_ref().is_some_and(|review| {
+                review.own_tab && review.chat.entity_id() == chat.entity_id()
+            });
+        self.review = Some(Review {
+            chat,
+            files,
+            edits,
+            seen,
+            own_tab,
+            start,
+            _watch: watch,
+        });
+        // The changes are marked in the source, not the formatted page.
+        self.set_preview(false);
+        self.show_diff = true;
+        self.reload(cx);
+    }
+
+    /// The chat whose changes to this file are being looked over.
+    pub fn review_chat(&self) -> Option<WeakEntity<AgentView>> {
+        self.review.as_ref().map(|review| review.chat.clone())
+    }
+
+    /// Whether this tab was opened to look over a chat's changes.
+    pub fn reviews_in_own_tab(&self) -> bool {
+        self.review.as_ref().is_some_and(|review| review.own_tab)
+    }
+
+    /// The file the chat changed after this one, or before it, going round
+    /// from the last to the first.
+    fn neighbor(&self, forward: bool) -> Option<PathBuf> {
+        let files = &self.review.as_ref()?.files;
+        let count = files.len() as isize;
+        if count == 0 {
+            return None;
+        }
+        let next = match files.iter().position(|file| *file == self.path) {
+            Some(at) => (at as isize + if forward { 1 } else { -1 }).rem_euclid(count),
+            None if forward => 0,
+            None => count - 1,
+        };
+        Some(files[next as usize].clone()).filter(|file| *file != self.path)
+    }
+
+    /// Goes to the next change, or the previous, and past the last one of
+    /// this file on to the chat's next file, as Cursor does.
+    fn review_change(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.set_preview(false);
+        let count = match &self.content {
+            Content::Text(text) => text.changes.as_ref().map_or(0, |changes| changes.diff.hunks.len()),
+            _ => 0,
+        };
+        let past_end = count == 0
+            || match self.hunk_cursor {
+                Some(at) if forward => at + 1 >= count,
+                Some(at) => at == 0,
+                None => false,
+            };
+        if past_end {
+            if let Some(path) = self.neighbor(forward) {
+                cx.emit(FileViewEvent::ReviewStep {
+                    path,
+                    last: !forward,
+                });
+                return;
+            }
+        }
+        self.step_change(if forward { 1 } else { -1 }, cx);
+    }
+
+    fn review_file(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(path) = self.neighbor(forward) {
+            cx.emit(FileViewEvent::ReviewStep { path, last: false });
+        }
+    }
+
+    /// The bar at the foot of a file being looked over: the changes in it,
+    /// and the chat's other files, each a step away.
+    fn render_review_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let review = self.review.as_ref()?;
+        let count = match &self.content {
+            Content::Text(text) => text.changes.as_ref().map_or(0, |changes| changes.diff.hunks.len()),
+            _ => 0,
+        };
+        let changes: SharedString = match (count, self.hunk_cursor) {
+            (0, _) => "No changes".into(),
+            (count, Some(at)) => format!("{} of {count}", at + 1).into(),
+            (1, None) => "1 change".into(),
+            (count, None) => format!("{count} changes").into(),
+        };
+        let files = review.files.len();
+        let can_move = count > 0 || files > 1;
+        let button = |id: &'static str, name: &'static str, enabled: bool| {
+            div()
+                .id(id)
+                .size(px(24.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(style::BUTTON_RADIUS))
+                .when(enabled, |button| {
+                    button
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::bg_hover()))
+                })
+                .child(icon(
+                    name,
+                    px(13.),
+                    if enabled { theme::text_muted() } else { theme::text_faint() },
+                ))
+        };
+        let bar = div()
+            .id("review-bar")
+            .occlude()
+            .relative()
+            .h(px(34.))
+            .px(px(5.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .rounded(px(style::COMPOSER_RADIUS))
+            .border_1()
+            .border_color(style::edge())
+            .bg(style::surface())
+            .font_family(theme::UI_FONT)
+            .text_size(px(12.))
+            .text_color(theme::text_muted())
+            .child(style::brushed_all(style::COMPOSER_RADIUS - 1.))
+            .child(
+                button("review-previous-change", "chevron-up", can_move)
+                    .on_click(cx.listener(|this, _, _, cx| this.review_change(false, cx))),
+            )
+            .child(
+                button("review-next-change", "chevron-down", can_move)
+                    .on_click(cx.listener(|this, _, _, cx| this.review_change(true, cx))),
+            )
+            .child(
+                div()
+                    .min_w(px(70.))
+                    .px(px(6.))
+                    .text_color(theme::text())
+                    .child(changes),
+            )
+            .when(files > 1, |bar| {
+                let place: SharedString = match review.files.iter().position(|file| *file == self.path) {
+                    Some(at) => format!("{} of {files}", at + 1).into(),
+                    None => format!("{files} files").into(),
+                };
+                bar.child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(style::edge()))
+                    .child(
+                        button("review-previous-file", "chevron-left", true)
+                            .on_click(cx.listener(|this, _, _, cx| this.review_file(false, cx))),
+                    )
+                    .child(
+                        div()
+                            .px(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(icon("file", px(12.), theme::text_faint()))
+                            .child(
+                                div()
+                                    .max_w(px(220.))
+                                    .truncate()
+                                    .text_color(theme::text())
+                                    .child(self.title()),
+                            )
+                            .child(div().text_color(theme::text_faint()).child(place)),
+                    )
+                    .child(
+                        button("review-next-file", "chevron-right", true)
+                            .on_click(cx.listener(|this, _, _, cx| this.review_file(true, cx))),
+                    )
+            });
+        Some(
+            div()
+                .absolute()
+                .bottom(px(16.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(bar)
+                .into_any_element(),
+        )
     }
 
     /// Reads the file as Markdown again, off the UI thread.
@@ -1814,9 +2103,10 @@ impl FileView {
     fn reload(&mut self, cx: &mut Context<Self>) {
         let path = self.path.clone();
         let opened = self.opened.clone();
+        let edits = self.review.as_ref().map(|review| review.edits.clone());
         self._load = Some(cx.spawn(async move |this, cx| {
             let snapshot = cx
-                .background_spawn(async move { snapshot(&path, opened) })
+                .background_spawn(async move { snapshot(&path, opened, edits) })
                 .await;
             let _ = this.update(cx, |this, cx| this.apply(snapshot, cx));
         }));
@@ -1890,6 +2180,10 @@ impl FileView {
                 self.scroll
                     .scroll_to_item_strict(self.row_for_line(index), ScrollStrategy::Center);
             }
+        }
+        // A file opened to look over a chat's changes starts at one.
+        if let Some(start) = self.review.as_mut().and_then(|review| review.start.take()) {
+            self.step_change(if start == ReviewStart::Last { -1 } else { 1 }, cx);
         }
         cx.notify();
     }
@@ -2008,17 +2302,45 @@ impl FileView {
                     .and_then(|index| text.highlights.get(index))
                     .and_then(|spans| spans.as_ref())
                     .filter(|spans| !spans.is_empty());
-                let syntax = spans.into_iter().flat_map(|spans| {
-                    spans.iter().map(|(range, color)| {
-                        (
-                            range.clone(),
-                            HighlightStyle {
-                                color: Some(*color),
-                                ..Default::default()
-                            },
-                        )
+                let syntax: Vec<(Range<usize>, HighlightStyle)> = spans
+                    .into_iter()
+                    .flat_map(|spans| {
+                        spans.iter().map(|(range, color)| {
+                            (
+                                range.clone(),
+                                HighlightStyle {
+                                    color: Some(*color),
+                                    ..Default::default()
+                                },
+                            )
+                        })
                     })
-                });
+                    .collect();
+                // The words of a changed line that differ from the line it
+                // replaced stand out from the rest of it.
+                let words = shown.and_then(|changes| changes.words.get(&row_index));
+                let syntax = match words {
+                    Some(words) => {
+                        let tint = match kind {
+                            RowKind::Removed => theme::red(),
+                            _ => theme::green(),
+                        };
+                        let emphasis = HighlightStyle {
+                            background_color: Some(Rgba { a: 0.24, ..tint }.into()),
+                            ..Default::default()
+                        };
+                        let words = words
+                            .iter()
+                            .filter(|range| {
+                                range.end <= content.len()
+                                    && content.is_char_boundary(range.start)
+                                    && content.is_char_boundary(range.end)
+                            })
+                            .map(|range| (range.clone(), emphasis));
+                        combine_highlights(syntax, words).collect()
+                    }
+                    None => syntax,
+                };
                 let (first_match, found) = match line_index {
                     Some(index) if !self.find_matches.is_empty() => self.matches_on_line(index),
                     _ => (0, &[][..]),
@@ -2047,9 +2369,10 @@ impl FileView {
                         combine_highlights(syntax, [(range, underline)]).collect();
                     StyledText::new(content).with_highlights(combined)
                 } else if found.is_empty() {
-                    match spans {
-                        Some(_) => StyledText::new(content).with_highlights(syntax),
-                        None => StyledText::new(content),
+                    if syntax.is_empty() {
+                        StyledText::new(content)
+                    } else {
+                        StyledText::new(content).with_highlights(syntax)
                     }
                 } else {
                     let length = content.len();
@@ -2088,29 +2411,29 @@ impl FileView {
                 } else {
                     None
                 };
-                let marker = match (kind, unified) {
-                    (RowKind::Added, true) => div()
-                        .text_color(theme::green())
-                        .child("+")
-                        .into_any_element(),
-                    (RowKind::Removed, _) => {
-                        div().text_color(theme::red()).child("−").into_any_element()
-                    }
-                    // With removed lines hidden, a bar marks what was added.
-                    (RowKind::Added, false) => div()
-                        .w(px(2.))
-                        .h(px(LINE_HEIGHT - 4.))
-                        .bg(theme::green())
-                        .into_any_element(),
-                    (RowKind::Same, _) => div().into_any_element(),
+                // A stripe beside the numbers marks a changed line, as in
+                // Cursor; the stripes of a run of them join up.
+                let stripe = |color: Rgba| {
+                    div()
+                        .w(px(3.))
+                        .h(px(LINE_HEIGHT))
+                        .bg(color)
+                        .into_any_element()
                 };
-                let number_color = match kind {
-                    _ if highlighted => theme::text_muted(),
-                    RowKind::Removed => Rgba {
-                        a: 0.55,
-                        ..theme::red()
-                    },
-                    _ => theme::text_faint(),
+                let marker = match kind {
+                    RowKind::Added => stripe(theme::green()),
+                    RowKind::Removed => stripe(theme::red()),
+                    RowKind::Same => div().into_any_element(),
+                };
+                // A line that is gone has no number in the file any more.
+                let number: SharedString = match kind {
+                    RowKind::Removed => SharedString::default(),
+                    _ => number.to_string().into(),
+                };
+                let number_color = if highlighted {
+                    theme::text_muted()
+                } else {
+                    theme::text_faint()
                 };
 
                 div()
@@ -2129,7 +2452,7 @@ impl FileView {
                             .items_center()
                             .justify_end()
                             .text_color(number_color)
-                            .child(SharedString::from(number.to_string()))
+                            .child(number)
                             .child(
                                 div()
                                     .w(px(20.))
@@ -2184,16 +2507,20 @@ impl FileView {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(
-                    div()
-                        .text_color(theme::green())
-                        .child(SharedString::from(format!("+{}", changes.diff.added))),
-                )
-                .child(
-                    div()
-                        .text_color(theme::red())
-                        .child(SharedString::from(format!("−{}", changes.diff.removed))),
-                )
+                .when(changes.diff.added > 0, |bar| {
+                    bar.child(
+                        div()
+                            .text_color(theme::green())
+                            .child(SharedString::from(format!("+{}", changes.diff.added))),
+                    )
+                })
+                .when(changes.diff.removed > 0, |bar| {
+                    bar.child(
+                        div()
+                            .text_color(theme::red())
+                            .child(SharedString::from(format!("−{}", changes.diff.removed))),
+                    )
+                })
                 .when_some(note, |bar, note| bar.child(note))
                 .child(
                     small_button("previous-change", "chevron-up")
@@ -2420,12 +2747,15 @@ impl Render for FileView {
                     }),
                 )
                 .track_scroll(self.scroll.clone())
+                // The last lines can be scrolled up clear of the review bar.
+                .when(self.review.is_some(), |lines| lines.pb(px(64.)))
                 .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                 .with_width_from_item(Some(widest_row))
                 .size_full()
                 .into_any_element()
             }
         };
+        let review_bar = self.render_review_bar(cx);
         // The change controls step through the source.
         let change_bar = if previewing {
             None
@@ -2568,7 +2898,8 @@ impl Render for FileView {
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                     .child(body)
                     .child(drag)
-                    .children(find_bar),
+                    .children(find_bar)
+                    .children(review_bar),
             )
     }
 }
@@ -2713,7 +3044,7 @@ mod tests {
         fs::write(&path, "one\ntwo\nthree\n").unwrap();
 
         // First load: nothing to compare against yet.
-        let first = snapshot(&path, None);
+        let first = snapshot(&path, None, None);
         assert!(!first.in_repository);
         assert!(first.changes.is_none());
         let Loaded::Text { lines, .. } = first.loaded else {
@@ -2722,11 +3053,58 @@ mod tests {
         let opened: Lines = Arc::new(lines);
 
         fs::write(&path, "one\n2\nthree\nfour\n").unwrap();
-        let second = snapshot(&path, Some(opened));
+        let second = snapshot(&path, Some(opened), None);
         assert_eq!(second.baseline_note, Some("since opened"));
         let changes = second.changes.expect("file changed");
         assert_eq!((changes.diff.added, changes.diff.removed), (2, 1));
         assert_eq!(changes.base[1], SharedString::from("two"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_a_chat_changed_is_compared_with_how_it_was_before_the_chat() {
+        use crate::agent::transcript::FileDiff;
+        let dir = temp_dir("before-chat");
+        let path = dir.join("app.py");
+        fs::write(&path, "def greet(name):\n    return f\"Hello {name}\"\n").unwrap();
+        let changed = |edits: FileEdits| snapshot(&path, None, Some(edits));
+
+        // Claude Code said what the file held.
+        let said = changed(FileEdits {
+            original: Some("def greet(name):\n    return \"Hello \" + name\n".into()),
+            diffs: vec![FileDiff::default()],
+        });
+        assert_eq!(said.baseline_note, Some("vs before this chat"));
+        let changes = said.changes.expect("changed");
+        assert_eq!((changes.diff.added, changes.diff.removed), (1, 1));
+        // The changed words of the changed line are marked.
+        assert_eq!(changes.words.len(), 2);
+
+        // Codex's change is taken back out of the file.
+        let taken_back = changed(FileEdits {
+            original: None,
+            diffs: vec![FileDiff::unified(
+                "@@ -1,2 +1,2 @@\n def greet(name):\n-    return \"Hi\"\n+    return f\"Hello {name}\"\n",
+            )],
+        });
+        let changes = taken_back.changes.expect("changed");
+        assert_eq!(changes.base[1], SharedString::from("    return \"Hi\""));
+
+        // A file the chat created is all new.
+        let created = changed(FileEdits {
+            original: Some("".into()),
+            diffs: vec![FileDiff::created("x\n")],
+        });
+        let changes = created.changes.expect("changed");
+        assert_eq!((changes.diff.added, changes.diff.removed), (2, 0));
+
+        // A change that cannot be found in the file leaves the usual
+        // comparison.
+        let lost = changed(FileEdits {
+            original: None,
+            diffs: vec![FileDiff::unified("@@ -1 +1 @@\n-a\n+b\n")],
+        });
+        assert_ne!(lost.baseline_note, Some("vs before this chat"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

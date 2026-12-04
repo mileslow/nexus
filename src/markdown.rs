@@ -744,6 +744,8 @@ struct Painter<'a> {
     next_piece: usize,
     /// The color of plain text where the painter is.
     color: Hsla,
+    /// Headings sized for a reply in a chat rather than for a page.
+    compact: bool,
 }
 
 /// Draws one of a document's top-level blocks as a row of the page.
@@ -767,6 +769,7 @@ pub fn render_block(
         row: index,
         next_piece: 0,
         color: theme::text().into(),
+        compact: false,
     };
     div()
         .w_full()
@@ -786,6 +789,33 @@ pub fn render_block(
         .into_any_element()
 }
 
+/// Draws a document's blocks for a view that lays them out itself, as in
+/// a chat: no page margins, headings kept small, and block `index` drawn as
+/// row `first_row + index` of the view's selection.
+pub fn render_blocks(
+    document: &Document,
+    folder: &Path,
+    selection: &Selection,
+    first_row: usize,
+) -> Vec<AnyElement> {
+    document
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| {
+            let mut painter = Painter {
+                folder,
+                selection,
+                row: first_row + index,
+                next_piece: 0,
+                color: theme::text().into(),
+                compact: true,
+            };
+            painter.block(block)
+        })
+        .collect()
+}
+
 impl Painter<'_> {
     /// The number of the next piece of text in the row.
     fn piece(&mut self) -> usize {
@@ -800,19 +830,23 @@ impl Painter<'_> {
     fn block(&mut self, block: &Block) -> AnyElement {
         match block {
             Block::Heading { level, text } => {
-                let size = match level {
-                    1 => 25.,
-                    2 => 20.,
-                    3 => 17.,
-                    4 => 15.,
-                    _ => TEXT_SIZE,
+                let size = match (level, self.compact) {
+                    (1, false) => 25.,
+                    (2, false) => 20.,
+                    (3, false) => 17.,
+                    (4, false) => 15.,
+                    (_, false) => TEXT_SIZE,
+                    (1, true) => 17.,
+                    (2, true) => 15.5,
+                    (_, true) => 14.,
                 };
+                let ruled = *level <= 2 && !self.compact;
                 div()
                     .w_full()
                     .mt(px(if *level <= 2 { 10. } else { 4. }))
                     .text_size(px(size))
                     .line_height(relative(1.3))
-                    .when(*level <= 2, |heading| {
+                    .when(ruled, |heading| {
                         heading
                             .pb(px(5.))
                             .border_b_1()

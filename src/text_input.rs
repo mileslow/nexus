@@ -305,6 +305,19 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Types `text` at the cursor, in place of whatever is selected.
+    pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        let range = self.selected_range.clone();
+        self.content.replace_range(range.clone(), text);
+        let end = range.start + text.len();
+        self.selected_range = end..end;
+        self.marked_range = None;
+        self.reveal_cursor = true;
+        self.column = None;
+        cx.emit(TextInputEvent::Changed);
+        cx.notify();
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         if self.content.is_empty() {
             return;

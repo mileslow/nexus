@@ -458,6 +458,7 @@ mod tests {
         SavedTab::Terminal {
             cwd: "/x".into(),
             chat: None,
+            view: None,
         }
     }
 

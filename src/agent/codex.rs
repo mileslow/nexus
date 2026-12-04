@@ -1,0 +1,953 @@
+//! Codex without its terminal interface: `codex app-server`, which speaks
+//! JSON-RPC, one message per line.
+//!
+//! Nexus starts or resumes a thread, then starts a turn for each message.
+//! The server reports each item of a turn (a reply, its reasoning, a
+//! command, a change to files) as it starts, grows and completes, and asks
+//! before it runs a command or changes files when its settings say to.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+use super::transcript::{
+    Answer, Ask, Choice, FileDiff, Todo, TodoState, Tool, ToolKind, TurnEnd, Update,
+};
+
+/// How many past turns of a resumed thread are shown.
+const HISTORY_TURNS: u64 = 40;
+
+pub fn arguments() -> Vec<String> {
+    vec!["app-server".into()]
+}
+
+/// What a request Nexus sent was for, so its answer can be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sent {
+    Initialize,
+    Thread,
+    History,
+    Turn,
+    Other,
+}
+
+/// A request from the server waiting on the person.
+struct Waiting {
+    /// The JSON-RPC id to answer with.
+    id: Value,
+    /// Whether it is one of the older kinds, answered with other words.
+    legacy: bool,
+}
+
+pub struct Codex {
+    cwd: PathBuf,
+    /// The thread to resume rather than start.
+    resume: Option<String>,
+    next_id: u64,
+    sent: HashMap<u64, Sent>,
+    thread: Option<String>,
+    /// The turn in progress, which more messages can join.
+    turn: Option<String>,
+    /// Messages typed before the thread was ready.
+    queued: Vec<String>,
+    waiting: HashMap<String, Waiting>,
+    /// How many times the thread has been asked to open.
+    open_attempts: u32,
+}
+
+/// How many times to ask for a thread that another program still has open,
+/// as when a chat moves between a terminal and a page, before giving up.
+const OPEN_ATTEMPTS: u32 = 10;
+
+impl Codex {
+    pub fn new(cwd: PathBuf, resume: Option<String>) -> Self {
+        Codex {
+            cwd,
+            resume,
+            next_id: 0,
+            sent: HashMap::new(),
+            thread: None,
+            turn: None,
+            queued: Vec::new(),
+            waiting: HashMap::new(),
+            open_attempts: 0,
+        }
+    }
+
+    /// Asks for the thread: the one being resumed, or a new one.
+    fn open_thread(&mut self) -> String {
+        self.open_attempts += 1;
+        let cwd = self.cwd.to_string_lossy().into_owned();
+        match self.resume.clone() {
+            Some(thread) => self.request(
+                "thread/resume",
+                json!({"threadId": thread, "cwd": cwd, "excludeTurns": true}),
+                Sent::Thread,
+            ),
+            None => self.request("thread/start", json!({"cwd": cwd}), Sent::Thread),
+        }
+    }
+
+    /// Asks again for what was refused for now.
+    pub fn retry(&mut self) -> Vec<String> {
+        if self.thread.is_none() {
+            vec![self.open_thread()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn request(&mut self, method: &str, params: Value, kind: Sent) -> String {
+        self.next_id += 1;
+        self.sent.insert(self.next_id, kind);
+        json!({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
+            .to_string()
+    }
+
+    pub fn start(&mut self) -> Vec<String> {
+        let version = env!("CARGO_PKG_VERSION");
+        vec![self.request(
+            "initialize",
+            json!({
+                "clientInfo": {"name": "nexus", "title": "Nexus", "version": version},
+                "capabilities": null,
+            }),
+            Sent::Initialize,
+        )]
+    }
+
+    pub fn send(&mut self, text: &str) -> Vec<String> {
+        let Some(thread) = self.thread.clone() else {
+            self.queued.push(text.to_string());
+            return Vec::new();
+        };
+        let input = json!([{"type": "text", "text": text, "text_elements": []}]);
+        let line = match &self.turn {
+            // Said while it works: the turn takes it in as it goes.
+            Some(turn) => self.request(
+                "turn/steer",
+                json!({"threadId": thread, "expectedTurnId": turn, "input": input}),
+                Sent::Other,
+            ),
+            None => self.request(
+                "turn/start",
+                json!({"threadId": thread, "input": input}),
+                Sent::Turn,
+            ),
+        };
+        vec![line]
+    }
+
+    pub fn interrupt(&mut self) -> Vec<String> {
+        match (self.thread.clone(), self.turn.clone()) {
+            (Some(thread), Some(turn)) => vec![self.request(
+                "turn/interrupt",
+                json!({"threadId": thread, "turnId": turn}),
+                Sent::Other,
+            )],
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn answer(&mut self, request: &str, answer: Answer) -> Vec<String> {
+        let Some(waiting) = self.waiting.remove(request) else {
+            return Vec::new();
+        };
+        let decision = match (waiting.legacy, answer) {
+            (false, Answer::Allow) => json!("accept"),
+            (false, Answer::AlwaysAllow) => json!("acceptForSession"),
+            (false, Answer::Deny) => json!("decline"),
+            (true, Answer::Allow) => json!("approved"),
+            (true, Answer::AlwaysAllow) => json!("approved_for_session"),
+            (true, Answer::Deny) => json!({"denied": {"rejection": "The user declined this."}}),
+        };
+        vec![json!({"jsonrpc": "2.0", "id": waiting.id, "result": {"decision": decision}})
+            .to_string()]
+    }
+
+    /// Reads one line from the server. Returns what it means, and lines
+    /// to send back at once.
+    pub fn read_line(&mut self, line: &str) -> (Vec<Update>, Vec<String>) {
+        let Ok(message) = serde_json::from_str::<Value>(line) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut updates = Vec::new();
+        let mut replies = Vec::new();
+        let method = message.get("method").and_then(Value::as_str);
+        let id = message.get("id");
+        match (method, id) {
+            (Some(method), Some(id)) => self.server_request(method, id, &message, &mut updates, &mut replies),
+            (Some(method), None) => {
+                let params = message.get("params").unwrap_or(&Value::Null);
+                self.notification(method, params, &mut updates);
+            }
+            (None, Some(id)) => self.response(id, &message, &mut updates, &mut replies),
+            (None, None) => {}
+        }
+        (updates, replies)
+    }
+
+    fn response(&mut self, id: &Value, message: &Value, updates: &mut Vec<Update>, replies: &mut Vec<String>) {
+        let Some(kind) = id.as_u64().and_then(|id| self.sent.remove(&id)) else {
+            return;
+        };
+        if let Some(error) = message.get("error") {
+            let text = str_at(error, "message");
+            // Another program is still letting go of the chat.
+            if kind == Sent::Thread && text.contains("active writer") && self.open_attempts < OPEN_ATTEMPTS {
+                updates.push(Update::RetryLater);
+                return;
+            }
+            updates.push(Update::Notice {
+                error: true,
+                text: match kind {
+                    Sent::Thread => format!("Codex couldn't open the chat: {text}"),
+                    _ => format!("Codex: {text}"),
+                },
+            });
+            if kind == Sent::Turn {
+                updates.push(Update::TurnEnded(TurnEnd::default()));
+            }
+            return;
+        }
+        let result = message.get("result").unwrap_or(&Value::Null);
+        match kind {
+            Sent::Initialize => {
+                replies.push(json!({"jsonrpc": "2.0", "method": "initialized"}).to_string());
+                let line = self.open_thread();
+                replies.push(line);
+            }
+            Sent::Thread => {
+                let thread = result.get("thread").unwrap_or(&Value::Null);
+                let id = str_at(thread, "id").to_string();
+                if id.is_empty() {
+                    return;
+                }
+                self.thread = Some(id.clone());
+                updates.push(Update::Session {
+                    id: id.clone(),
+                    model: result
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                });
+                if let Some(name) = thread.get("name").and_then(Value::as_str) {
+                    updates.push(Update::Title(name.to_string()));
+                }
+                if self.resume.is_some() {
+                    let line = self.request(
+                        "thread/turns/list",
+                        json!({
+                            "threadId": id,
+                            "limit": HISTORY_TURNS,
+                            "sortDirection": "desc",
+                            "itemsView": "full",
+                        }),
+                        Sent::History,
+                    );
+                    replies.push(line);
+                } else {
+                    replies.extend(self.flush_queued());
+                }
+            }
+            Sent::History => {
+                let turns = result.get("data").and_then(Value::as_array);
+                let more = result.get("nextCursor").is_some_and(|cursor| !cursor.is_null());
+                if more {
+                    updates.push(Update::Notice {
+                        error: false,
+                        text: "Earlier messages are not shown".into(),
+                    });
+                }
+                // They come newest first.
+                for turn in turns.into_iter().flatten().rev() {
+                    for item in turn.get("items").and_then(Value::as_array).into_iter().flatten() {
+                        self.item(item, true, true, updates);
+                    }
+                    if turn.get("durationMs").is_some_and(|ms| !ms.is_null()) {
+                        updates.push(Update::TurnEnded(turn_end(turn)));
+                    }
+                }
+                replies.extend(self.flush_queued());
+            }
+            Sent::Turn => {
+                if let Some(turn) = result.pointer("/turn/id").and_then(Value::as_str) {
+                    self.turn = Some(turn.to_string());
+                }
+            }
+            Sent::Other => {}
+        }
+    }
+
+    fn flush_queued(&mut self) -> Vec<String> {
+        let queued = std::mem::take(&mut self.queued);
+        queued.iter().flat_map(|text| self.send(text)).collect()
+    }
+
+    fn notification(&mut self, method: &str, params: &Value, updates: &mut Vec<Update>) {
+        let item_id = || str_at(params, "itemId").to_string();
+        let delta = || str_at(params, "delta").to_string();
+        match method {
+            "turn/started" => {
+                self.turn = params
+                    .pointer("/turn/id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                updates.push(Update::TurnStarted);
+            }
+            "turn/completed" => {
+                self.turn = None;
+                updates.push(Update::TurnEnded(turn_end(
+                    params.get("turn").unwrap_or(&Value::Null),
+                )));
+            }
+            "item/started" => {
+                if let Some(item) = params.get("item") {
+                    self.item(item, false, false, updates);
+                }
+            }
+            "item/completed" => {
+                if let Some(item) = params.get("item") {
+                    self.item(item, true, false, updates);
+                }
+            }
+            "item/agentMessage/delta" => updates.push(Update::TextDelta {
+                id: item_id(),
+                text: delta(),
+            }),
+            "item/reasoning/summaryTextDelta" => updates.push(Update::ThinkingDelta {
+                id: item_id(),
+                text: delta(),
+            }),
+            "item/reasoning/summaryPartAdded" => updates.push(Update::ThinkingDelta {
+                id: item_id(),
+                text: "\n\n".into(),
+            }),
+            "item/commandExecution/outputDelta" => updates.push(Update::ToolOutput {
+                id: item_id(),
+                text: delta(),
+            }),
+            "item/fileChange/patchUpdated" => {
+                let id = item_id();
+                for (index, change) in changes(params).enumerate() {
+                    updates.push(Update::Tool(file_change(&id, index, change, &self.cwd)));
+                }
+            }
+            "turn/plan/updated" => {
+                let todos = params
+                    .get("plan")
+                    .and_then(Value::as_array)
+                    .map(|steps| {
+                        steps
+                            .iter()
+                            .map(|step| Todo {
+                                text: str_at(step, "step").to_string(),
+                                state: TodoState::parse(str_at(step, "status")),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                updates.push(Update::Todos {
+                    id: format!("plan:{}", str_at(params, "turnId")),
+                    todos,
+                });
+            }
+            "thread/tokenUsage/updated" => {
+                let usage = params.get("tokenUsage").unwrap_or(&Value::Null);
+                if let Some(tokens) = usage.pointer("/last/inputTokens").and_then(Value::as_u64) {
+                    updates.push(Update::Usage {
+                        tokens,
+                        window: usage.get("modelContextWindow").and_then(Value::as_u64),
+                    });
+                }
+            }
+            "thread/name/updated" => {
+                if let Some(name) = params
+                    .get("name")
+                    .or_else(|| params.get("threadName"))
+                    .and_then(Value::as_str)
+                {
+                    updates.push(Update::Title(name.to_string()));
+                }
+            }
+            "error" => {
+                let retrying = params
+                    .get("willRetry")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !retrying {
+                    updates.push(Update::Notice {
+                        error: true,
+                        text: str_at(params.get("error").unwrap_or(&Value::Null), "message")
+                            .to_string(),
+                    });
+                }
+            }
+            "serverRequest/resolved" => {
+                let request = match params.get("requestId") {
+                    Some(Value::String(id)) => id.clone(),
+                    Some(other) => other.to_string(),
+                    None => return,
+                };
+                if self.waiting.remove(&request).is_some() {
+                    updates.push(Update::Answered {
+                        request,
+                        label: "Answered elsewhere".into(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Reads a thread item. `done` says whether it has completed; `past`,
+    /// whether it is from the history of a resumed thread.
+    fn item(&mut self, item: &Value, done: bool, past: bool, updates: &mut Vec<Update>) {
+        let id = str_at(item, "id").to_string();
+        match str_at(item, "type") {
+            // What the person typed live is already shown.
+            "userMessage" if past => {
+                let text: Vec<&str> = item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| str_at(part, "type") == "text")
+                    .map(|part| str_at(part, "text"))
+                    .collect();
+                let text = text.join("\n");
+                if !text.trim().is_empty() {
+                    updates.push(Update::User(text));
+                }
+            }
+            "agentMessage" if done => updates.push(Update::Text {
+                id,
+                text: str_at(item, "text").to_string(),
+            }),
+            "reasoning" => {
+                let summary: Vec<&str> = item
+                    .get("summary")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                if done {
+                    updates.push(Update::Thinking {
+                        id,
+                        text: summary.join("\n\n"),
+                    });
+                } else {
+                    updates.push(Update::ThinkingDelta {
+                        id,
+                        text: String::new(),
+                    });
+                }
+            }
+            "commandExecution" => {
+                let tool = command(item, &self.cwd);
+                updates.push(Update::Tool(tool));
+                if done {
+                    let ok = str_at(item, "status") == "completed"
+                        && item.get("exitCode").and_then(Value::as_i64).unwrap_or(0) == 0;
+                    let exit = item.get("exitCode").and_then(Value::as_i64);
+                    updates.push(Update::ToolDone {
+                        id,
+                        ok,
+                        output: item
+                            .get("aggregatedOutput")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        diff: None,
+                        detail: exit.filter(|code| *code != 0).map(|code| format!("exit {code}")),
+                    });
+                }
+            }
+            "fileChange" => {
+                let status = str_at(item, "status");
+                for (index, change) in changes(item).enumerate() {
+                    let mut tool = file_change(&id, index, change, &self.cwd);
+                    if done {
+                        tool = tool.finished(status == "completed");
+                    }
+                    updates.push(Update::Tool(tool));
+                }
+            }
+            "mcpToolCall" | "dynamicToolCall" => {
+                let server = str_at(item, "server");
+                let name = str_at(item, "tool");
+                let subject = if server.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{server}: {name}")
+                };
+                let mut tool = Tool::new(&id, ToolKind::Mcp, name).with_subject(subject);
+                if done {
+                    let failed = item.get("error").is_some_and(|error| !error.is_null())
+                        || item.get("success") == Some(&Value::Bool(false));
+                    tool = tool.finished(!failed);
+                    tool.output = mcp_output(item);
+                }
+                updates.push(Update::Tool(tool));
+            }
+            "webSearch" => {
+                let mut tool =
+                    Tool::new(&id, ToolKind::WebSearch, "web_search").with_subject(str_at(item, "query"));
+                if done {
+                    tool = tool.finished(true);
+                }
+                updates.push(Update::Tool(tool));
+            }
+            "collabAgentToolCall" => {
+                let mut tool = Tool::new(&id, ToolKind::Task, "agent")
+                    .with_subject(str_at(item, "prompt").lines().next().unwrap_or_default());
+                if done {
+                    tool = tool.finished(str_at(item, "status") != "failed");
+                }
+                updates.push(Update::Tool(tool));
+            }
+            "plan" if done => {
+                let mut tool = Tool::new(&id, ToolKind::Plan, "plan").finished(true);
+                tool.output = str_at(item, "text").to_string();
+                updates.push(Update::Tool(tool));
+            }
+            "contextCompaction" if done => updates.push(Update::Notice {
+                error: false,
+                text: "The conversation was compacted".into(),
+            }),
+            "imageView" => {
+                let tool = Tool::new(&id, ToolKind::Read, "image")
+                    .on_file(str_at(item, "path"), &self.cwd)
+                    .finished(true);
+                updates.push(Update::Tool(tool));
+            }
+            _ => {}
+        }
+    }
+
+    fn server_request(
+        &mut self,
+        method: &str,
+        id: &Value,
+        message: &Value,
+        updates: &mut Vec<Update>,
+        replies: &mut Vec<String>,
+    ) {
+        let params = message.get("params").unwrap_or(&Value::Null);
+        let key = match id {
+            Value::String(id) => id.clone(),
+            other => other.to_string(),
+        };
+        let (title, detail, legacy) = match method {
+            "item/commandExecution/requestApproval" => {
+                let command = params
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(unwrap_shell)
+                    .unwrap_or_default();
+                let reason = str_at(params, "reason");
+                let detail = if command.is_empty() { reason.to_string() } else { command };
+                ("Run this command?".to_string(), detail, false)
+            }
+            "item/fileChange/requestApproval" => {
+                let reason = str_at(params, "reason");
+                let detail = if reason.is_empty() {
+                    "Codex wants to change files".to_string()
+                } else {
+                    reason.to_string()
+                };
+                ("Apply these changes?".to_string(), detail, false)
+            }
+            "execCommandApproval" => {
+                let command = params
+                    .get("command")
+                    .and_then(Value::as_array)
+                    .map(|words| {
+                        words
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                ("Run this command?".to_string(), unwrap_shell(&command), true)
+            }
+            "applyPatchApproval" => (
+                "Apply these changes?".to_string(),
+                str_at(params, "reason").to_string(),
+                true,
+            ),
+            _ => {
+                replies.push(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": -32601, "message": "Nexus can't answer this request"},
+                    })
+                    .to_string(),
+                );
+                return;
+            }
+        };
+        self.waiting.insert(
+            key.clone(),
+            Waiting {
+                id: id.clone(),
+                legacy,
+            },
+        );
+        updates.push(Update::Ask(Ask {
+            request: key,
+            title,
+            detail,
+            choices: vec![
+                Choice {
+                    label: "Allow".into(),
+                    answer: Answer::Allow,
+                },
+                Choice {
+                    label: "Allow for this chat".into(),
+                    answer: Answer::AlwaysAllow,
+                },
+                Choice {
+                    label: "Deny".into(),
+                    answer: Answer::Deny,
+                },
+            ],
+            questions: Vec::new(),
+            answered: None,
+        }));
+    }
+}
+
+fn str_at<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn changes(value: &Value) -> impl Iterator<Item = &Value> {
+    value
+        .get("changes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+/// One file of a change to files, as a row of its own.
+fn file_change(item: &str, index: usize, change: &Value, cwd: &Path) -> Tool {
+    let kind = change.pointer("/kind/type").and_then(Value::as_str).unwrap_or("update");
+    let text = str_at(change, "diff");
+    let (tool_kind, diff) = match kind {
+        "add" => (ToolKind::Create, FileDiff::created(text)),
+        "delete" => (ToolKind::Delete, FileDiff::deleted(text)),
+        _ => (ToolKind::Edit, FileDiff::unified(text)),
+    };
+    let moved_to = change
+        .pointer("/kind/move_path")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mut tool = Tool::new(format!("{item}:{index}"), tool_kind, "apply_patch")
+        .on_file(str_at(change, "path"), cwd);
+    if !moved_to.is_empty() {
+        tool.detail = format!("→ {}", super::transcript::shown_path(&cwd.join(moved_to), cwd));
+    }
+    if tool_kind == ToolKind::Create {
+        // A file Codex adds held nothing before.
+        tool.original = Some("".into());
+    }
+    tool.diff = Some(diff);
+    tool
+}
+
+/// The command Codex runs, without the `/bin/zsh -lc "…"` it is wrapped in.
+fn unwrap_shell(command: &str) -> String {
+    for shell in ["/bin/zsh -lc ", "/bin/bash -lc ", "bash -lc ", "zsh -lc ", "/bin/sh -c "] {
+        if let Some(rest) = command.strip_prefix(shell) {
+            let rest = rest.trim();
+            for quote in ['"', '\''] {
+                if let Some(inner) = rest
+                    .strip_prefix(quote)
+                    .and_then(|rest| rest.strip_suffix(quote))
+                {
+                    return if quote == '"' {
+                        inner.replace("\\\"", "\"").replace("\\\\", "\\")
+                    } else {
+                        inner.to_string()
+                    };
+                }
+            }
+            return rest.to_string();
+        }
+    }
+    command.to_string()
+}
+
+/// A command, shown as what it does when Codex could tell: reading a
+/// file, listing a folder or searching.
+fn command(item: &Value, cwd: &Path) -> Tool {
+    let id = str_at(item, "id");
+    let actions: Vec<&Value> = item
+        .get("commandActions")
+        .and_then(Value::as_array)
+        .map(|actions| actions.iter().collect())
+        .unwrap_or_default();
+    let shown = match actions.as_slice() {
+        [action] => str_at(action, "command").to_string(),
+        _ => unwrap_shell(str_at(item, "command")),
+    };
+    if let [action] = actions.as_slice() {
+        match str_at(action, "type") {
+            "read" => {
+                let path = str_at(action, "path");
+                return Tool::new(id, ToolKind::Read, "read").on_file(path, cwd);
+            }
+            "listFiles" => {
+                let path = str_at(action, "path");
+                let tool = Tool::new(id, ToolKind::List, "list");
+                return if path.is_empty() {
+                    tool.with_subject(".")
+                } else {
+                    tool.on_file(path, cwd)
+                };
+            }
+            "search" => {
+                return Tool::new(id, ToolKind::Search, "search")
+                    .with_subject(str_at(action, "query"))
+                    .with_detail(str_at(action, "path"));
+            }
+            _ => {}
+        }
+    }
+    Tool::new(id, ToolKind::Command, "shell").with_subject(shown)
+}
+
+fn mcp_output(item: &Value) -> String {
+    if let Some(error) = item.get("error").filter(|error| !error.is_null()) {
+        return str_at(error, "message").to_string();
+    }
+    let content = item
+        .pointer("/result/content")
+        .or_else(|| item.get("contentItems"))
+        .and_then(Value::as_array);
+    content
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn turn_end(turn: &Value) -> TurnEnd {
+    let status = str_at(turn, "status");
+    let error = turn
+        .get("error")
+        .filter(|error| !error.is_null())
+        .map(|error| str_at(error, "message").to_string())
+        .filter(|message| !message.is_empty() && status == "failed");
+    TurnEnd {
+        seconds: turn
+            .get("durationMs")
+            .and_then(Value::as_f64)
+            .map(|ms| ms / 1000.),
+        cost: None,
+        stopped: status == "interrupted",
+        error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::transcript::{Entry, ToolStatus, Transcript};
+
+    fn sent(line: &str) -> Value {
+        serde_json::from_str(line).unwrap()
+    }
+
+    #[test]
+    fn the_handshake_starts_a_thread_then_sends_what_waited() {
+        let mut codex = Codex::new(PathBuf::from("/work"), None);
+        let start = codex.start();
+        assert_eq!(sent(&start[0])["method"], "initialize");
+        // Typed before the thread is ready: held back.
+        assert!(codex.send("hello").is_empty());
+
+        let (_, replies) = codex.read_line(r#"{"id":1,"result":{"userAgent":"x"}}"#);
+        assert_eq!(sent(&replies[0])["method"], "initialized");
+        let thread = sent(&replies[1]);
+        assert_eq!(thread["method"], "thread/start");
+        assert_eq!(thread["params"]["cwd"], "/work");
+
+        let (updates, replies) =
+            codex.read_line(r#"{"id":2,"result":{"thread":{"id":"th1"},"model":"gpt-x"}}"#);
+        assert_eq!(
+            updates,
+            [Update::Session {
+                id: "th1".into(),
+                model: Some("gpt-x".into())
+            }]
+        );
+        let turn = sent(&replies[0]);
+        assert_eq!(turn["method"], "turn/start");
+        assert_eq!(turn["params"]["threadId"], "th1");
+        assert_eq!(turn["params"]["input"][0]["text"], "hello");
+    }
+
+    #[test]
+    fn a_thread_still_held_elsewhere_is_asked_for_again() {
+        let mut codex = Codex::new(PathBuf::from("/work"), Some("th".into()));
+        codex.start();
+        let (_, replies) = codex.read_line(r#"{"id":1,"result":{}}"#);
+        assert_eq!(sent(&replies[1])["method"], "thread/resume");
+        let held = |id: u64| {
+            format!(r#"{{"id":{id},"error":{{"code":-1,"message":"thread th already has an active writer"}}}}"#)
+        };
+        let (updates, _) = codex.read_line(&held(2));
+        assert_eq!(updates, [Update::RetryLater]);
+        // Asked again, until it has been asked often enough.
+        let mut id = 2;
+        for _ in 1..OPEN_ATTEMPTS {
+            let again = codex.retry();
+            assert_eq!(sent(&again[0])["method"], "thread/resume");
+            id += 1;
+            let (updates, _) = codex.read_line(&held(id));
+            if codex.open_attempts < OPEN_ATTEMPTS {
+                assert_eq!(updates, [Update::RetryLater]);
+            } else {
+                assert!(matches!(&updates[0], Update::Notice { error: true, .. }));
+            }
+        }
+        // Once open, there is nothing to ask again.
+        let again = codex.retry();
+        assert_eq!(sent(&again[0])["method"], "thread/resume");
+        codex.read_line(&format!(r#"{{"id":{},"result":{{"thread":{{"id":"th"}}}}}}"#, id + 1));
+        assert_eq!(codex.thread.as_deref(), Some("th"));
+        assert!(codex.retry().is_empty());
+    }
+
+    #[test]
+    fn a_turn_streams_into_the_transcript() {
+        let mut codex = Codex::new(PathBuf::from("/work"), None);
+        codex.thread = Some("th".into());
+        let lines = [
+            r#"{"method":"turn/started","params":{"threadId":"th","turn":{"id":"turn1"}}}"#,
+            r#"{"method":"item/started","params":{"item":{"type":"userMessage","id":"u","content":[{"type":"text","text":"hi"}]}}}"#,
+            r#"{"method":"item/started","params":{"item":{"type":"agentMessage","id":"m1","text":""}}}"#,
+            r#"{"method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"Look"}}"#,
+            r#"{"method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"ing."}}"#,
+            r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m1","text":"Looking."}}}"#,
+            r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"c1","command":"/bin/zsh -lc \"cat src/main.rs\"","commandActions":[{"type":"read","command":"cat src/main.rs","name":"main.rs","path":"src/main.rs"}],"status":"inProgress"}}}"#,
+            r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"c1","command":"x","commandActions":[{"type":"read","command":"cat src/main.rs","name":"main.rs","path":"src/main.rs"}],"status":"completed","exitCode":0,"aggregatedOutput":"fn main"}}}"#,
+            r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"c2","command":"/bin/zsh -lc \"cargo test\"","commandActions":[{"type":"unknown","command":"cargo test"}],"status":"inProgress"}}}"#,
+            r#"{"method":"item/commandExecution/outputDelta","params":{"itemId":"c2","delta":"running 3 tests\n"}}"#,
+            r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"c2","command":"x","commandActions":[{"type":"unknown","command":"cargo test"}],"status":"failed","exitCode":101,"aggregatedOutput":"running 3 tests\nfailed"}}}"#,
+            r#"{"method":"item/completed","params":{"item":{"type":"fileChange","id":"f1","status":"completed","changes":[{"path":"/work/a.txt","kind":{"type":"update","move_path":null},"diff":"@@ -1 +1 @@\n-hi\n+hello\n"},{"path":"/work/new.txt","kind":{"type":"add"},"diff":"x\ny\n"}]}}}"#,
+            r#"{"method":"turn/completed","params":{"threadId":"th","turn":{"id":"turn1","status":"completed","durationMs":8335,"error":null}}}"#,
+        ];
+        let mut transcript = Transcript::default();
+        transcript.add_user("hi");
+        for line in lines {
+            for update in codex.read_line(line).0 {
+                transcript.apply(update);
+            }
+        }
+        let rows: Vec<String> = transcript
+            .entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::User(text) => format!("user {text}"),
+                Entry::Text(text) => format!("text {}", text.text),
+                Entry::Tool(tool) => format!(
+                    "{:?} {:?} {} {}",
+                    tool.kind, tool.status, tool.subject, tool.detail
+                ),
+                Entry::TurnEnd(end) => format!("end {:?}", end.seconds),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "user hi",
+                "text Looking.",
+                "Read Done src/main.rs ",
+                "Command Failed cargo test exit 101",
+                "Edit Done a.txt ",
+                "Create Done new.txt ",
+                "end Some(8.335)",
+            ]
+        );
+        let Entry::Tool(failed) = &transcript.entries[3] else {
+            panic!()
+        };
+        assert_eq!(failed.output, "running 3 tests\nfailed");
+        assert_eq!(failed.status, ToolStatus::Failed);
+        assert!(!transcript.working);
+        // A changed file is compared by taking the change back out; an
+        // added one held nothing before.
+        let changed = transcript.edits_to(Path::new("/work/a.txt"));
+        assert_eq!(changed.original, None);
+        assert_eq!(crate::agent::review::before("hello\n", &changed).as_deref(), Some("hi\n"));
+        let added = transcript.edits_to(Path::new("/work/new.txt"));
+        assert_eq!(added.original.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn approvals_are_asked_and_answered() {
+        let mut codex = Codex::new(PathBuf::from("/work"), None);
+        let (updates, replies) = codex.read_line(
+            r#"{"id":"srv-7","method":"item/commandExecution/requestApproval","params":{"threadId":"t","turnId":"u","itemId":"c","command":"/bin/zsh -lc \"rm -rf build\""}}"#,
+        );
+        assert!(replies.is_empty());
+        let [Update::Ask(ask)] = updates.as_slice() else {
+            panic!("no question")
+        };
+        assert_eq!(ask.detail, "rm -rf build");
+        let answer = sent(&codex.answer(&ask.request, Answer::AlwaysAllow)[0]);
+        assert_eq!(answer["id"], "srv-7");
+        assert_eq!(answer["result"]["decision"], "acceptForSession");
+
+        // Requests Nexus has no answer for are refused rather than left hanging.
+        let (updates, replies) = codex.read_line(
+            r#"{"id":9,"method":"item/tool/requestUserInput","params":{}}"#,
+        );
+        assert!(updates.is_empty());
+        assert_eq!(sent(&replies[0])["id"], 9);
+        assert!(sent(&replies[0])["error"].is_object());
+    }
+
+    #[test]
+    fn a_resumed_thread_shows_its_history_in_order() {
+        let mut codex = Codex::new(PathBuf::from("/work"), Some("th".into()));
+        codex.start();
+        let (_, replies) = codex.read_line(r#"{"id":1,"result":{}}"#);
+        let resume = sent(&replies[1]);
+        assert_eq!(resume["method"], "thread/resume");
+        assert_eq!(resume["params"]["threadId"], "th");
+        let (_, replies) = codex.read_line(r#"{"id":2,"result":{"thread":{"id":"th"}}}"#);
+        assert_eq!(sent(&replies[0])["method"], "thread/turns/list");
+        let (updates, _) = codex.read_line(
+            r#"{"id":3,"result":{"data":[
+                {"id":"t2","status":"completed","durationMs":1000,"items":[{"type":"userMessage","id":"u2","content":[{"type":"text","text":"second"}]}]},
+                {"id":"t1","status":"completed","durationMs":2000,"items":[{"type":"userMessage","id":"u1","content":[{"type":"text","text":"first"}]},{"type":"agentMessage","id":"a1","text":"ok"}]}
+            ],"nextCursor":null}}"#,
+        );
+        let users: Vec<&str> = updates
+            .iter()
+            .filter_map(|update| match update {
+                Update::User(text) => Some(text.as_str()),
+                Update::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["first", "ok", "second"]);
+    }
+
+    #[test]
+    fn shell_wrappers_are_taken_off() {
+        assert_eq!(unwrap_shell(r#"/bin/zsh -lc "ls -la""#), "ls -la");
+        assert_eq!(unwrap_shell(r#"/bin/zsh -lc 'echo "hi"'"#), r#"echo "hi""#);
+        assert_eq!(unwrap_shell(r#"bash -lc "echo \"x\"""#), r#"echo "x""#);
+        assert_eq!(unwrap_shell("cargo build"), "cargo build");
+    }
+}

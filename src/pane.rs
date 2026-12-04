@@ -8,9 +8,10 @@ use std::rc::Rc;
 use gpui::{
     canvas, div, point, prelude::*, px, AnyElement, App, Bounds, ClickEvent, Context,
     DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle, Focusable, MouseButton,
-    MouseDownEvent, Pixels, Point, Rgba, SharedString, Subscription, Window,
+    MouseDownEvent, Pixels, Point, Rgba, SharedString, Subscription, WeakEntity, Window,
 };
 
+use crate::agent::{AgentEvent, AgentView};
 use crate::assets::icon;
 use crate::file_view::FileView;
 use crate::layout::Direction;
@@ -23,6 +24,8 @@ use crate::theme;
 pub enum PaneItem {
     Terminal(Entity<TerminalView>),
     File(Entity<FileView>),
+    /// A Claude Code or Codex chat shown as a page.
+    Agent(Entity<AgentView>),
 }
 
 impl PaneItem {
@@ -30,6 +33,7 @@ impl PaneItem {
         match self {
             PaneItem::Terminal(terminal) => terminal.entity_id(),
             PaneItem::File(file) => file.entity_id(),
+            PaneItem::Agent(agent) => agent.entity_id(),
         }
     }
 
@@ -37,6 +41,7 @@ impl PaneItem {
         match self {
             PaneItem::Terminal(terminal) => terminal.focus_handle(cx),
             PaneItem::File(file) => file.focus_handle(cx),
+            PaneItem::Agent(agent) => agent.focus_handle(cx),
         }
     }
 
@@ -44,13 +49,21 @@ impl PaneItem {
         match self {
             PaneItem::Terminal(terminal) => terminal.read(cx).title().into(),
             PaneItem::File(file) => file.read(cx).title(),
+            PaneItem::Agent(agent) => agent.read(cx).title().into(),
         }
     }
 
     pub fn as_terminal(&self) -> Option<&Entity<TerminalView>> {
         match self {
             PaneItem::Terminal(terminal) => Some(terminal),
-            PaneItem::File(_) => None,
+            PaneItem::File(_) | PaneItem::Agent(_) => None,
+        }
+    }
+
+    pub fn as_agent(&self) -> Option<&Entity<AgentView>> {
+        match self {
+            PaneItem::Agent(agent) => Some(agent),
+            PaneItem::Terminal(_) | PaneItem::File(_) => None,
         }
     }
 }
@@ -75,6 +88,15 @@ pub enum PaneEvent {
         item: EntityId,
         /// The file or folder named by the text under the pointer.
         path: Option<PathBuf>,
+    },
+    /// An agent chat in this pane asked to be shown in a terminal instead.
+    OpenInTerminal { item: EntityId },
+    /// An agent chat in this pane asked for a file it changed to be shown
+    /// with its changes marked.
+    Review {
+        path: PathBuf,
+        line: Option<u32>,
+        chat: WeakEntity<AgentView>,
     },
     /// A tab in this pane's header was right-clicked.
     TabMenu {
@@ -277,7 +299,7 @@ impl Pane {
     pub fn index_of_file(&self, path: &Path, cx: &App) -> Option<usize> {
         self.items.iter().position(|item| match item {
             PaneItem::File(file) => file.read(cx).path() == path,
-            PaneItem::Terminal(_) => false,
+            PaneItem::Terminal(_) | PaneItem::Agent(_) => false,
         })
     }
 
@@ -286,6 +308,7 @@ impl Pane {
             PaneItem::Terminal(terminal) => {
                 terminal.read(cx).session_id.as_deref() == Some(session_id)
             }
+            PaneItem::Agent(agent) => agent.read(cx).session_id.as_deref() == Some(session_id),
             PaneItem::File(_) => false,
         })
     }
@@ -338,6 +361,24 @@ impl Pane {
             );
             self.subscriptions
                 .insert(terminal.entity_id(), subscription);
+        }
+        if let PaneItem::Agent(agent) = &item {
+            let subscription = cx.subscribe(agent, |_, agent, event: &AgentEvent, cx| match event {
+                AgentEvent::TitleChanged => {
+                    cx.emit(PaneEvent::Changed);
+                    cx.notify();
+                }
+                AgentEvent::Open(target) => cx.emit(PaneEvent::Open(target.clone())),
+                AgentEvent::Review { path, line } => cx.emit(PaneEvent::Review {
+                    path: path.clone(),
+                    line: *line,
+                    chat: agent.downgrade(),
+                }),
+                AgentEvent::OpenInTerminal => cx.emit(PaneEvent::OpenInTerminal {
+                    item: agent.entity_id(),
+                }),
+            });
+            self.subscriptions.insert(agent.entity_id(), subscription);
         }
         let index = index.min(self.items.len());
         self.items.insert(index, item);
@@ -506,6 +547,11 @@ impl Pane {
                 let terminal = terminal.read(cx);
                 let (name, color) = terminal_glyph(terminal.agent);
                 (name, color, status_color(terminal.status()))
+            }
+            PaneItem::Agent(agent) => {
+                let agent = agent.read(cx);
+                let (name, color) = terminal_glyph(Some(agent.agent));
+                (name, color, status_color(agent.status()))
             }
             PaneItem::File(_) => ("file", theme::text_faint(), None),
         };
@@ -721,6 +767,7 @@ impl Render for Pane {
         let body = match self.active_item() {
             Some(PaneItem::Terminal(terminal)) => terminal.clone().into_any_element(),
             Some(PaneItem::File(file)) => file.clone().into_any_element(),
+            Some(PaneItem::Agent(agent)) => agent.clone().into_any_element(),
             None => div()
                 .size_full()
                 .flex()

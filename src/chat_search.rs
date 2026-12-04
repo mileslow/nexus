@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use crate::agent::process::on_path;
 use crate::platform;
 use crate::sessions::{Agent, Session};
 
@@ -525,17 +526,6 @@ struct Codex {
     path: Option<OsString>,
 }
 
-fn on_path(path: &std::ffi::OsStr) -> Option<PathBuf> {
-    let names: &[&str] = if cfg!(windows) {
-        &["codex.exe", "codex.cmd", "codex.bat"]
-    } else {
-        &["codex"]
-    };
-    std::env::split_paths(path)
-        .flat_map(|folder| names.iter().map(move |name| folder.join(name)))
-        .find(|program| program.is_file())
-}
-
 fn find_codex() -> Option<Codex> {
     static FOUND: Mutex<Option<Codex>> = Mutex::new(None);
     let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
@@ -546,7 +536,7 @@ fn find_codex() -> Option<Codex> {
 }
 
 fn locate_codex() -> Option<Codex> {
-    if let Some(program) = std::env::var_os("PATH").and_then(|path| on_path(&path)) {
+    if let Some(program) = std::env::var_os("PATH").and_then(|path| on_path("codex", &path)) {
         return Some(Codex {
             program,
             path: None,
@@ -555,63 +545,20 @@ fn locate_codex() -> Option<Codex> {
     // An app opened from the Finder gets a bare PATH; the person's shell
     // knows the real one, which Codex also needs to find `node`.
     let path = login_shell_path()?;
-    let program = on_path(&path)?;
+    let program = on_path("codex", &path)?;
     Some(Codex {
         program,
         path: Some(path),
     })
 }
 
-#[cfg(not(unix))]
-fn login_shell_path() -> Option<OsString> {
-    None
-}
-
 /// The `PATH` the person's shell sets up for a terminal.
-#[cfg(unix)]
 fn login_shell_path() -> Option<OsString> {
-    use std::io::Read as _;
-    use std::os::unix::ffi::OsStringExt as _;
-    use std::os::unix::process::CommandExt as _;
-
-    let mut command = std::process::Command::new(crate::terminal::shell::program());
-    command
-        .args(["-l", "-i", "-c", "/usr/bin/env"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // An interactive shell would otherwise fight over the terminal the app
-    // was started from, if there is one.
-    unsafe {
-        command.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    let mut child = command.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let (sender, receiver) = std::sync::mpsc::channel();
-    // The shell is left to finish in its own time even if it is slow:
-    // stopping one halfway through starting up can leave its locks behind.
-    std::thread::spawn(move || {
-        let mut output = Vec::new();
-        let _ = stdout.read_to_end(&mut output);
-        let _ = child.wait();
-        let _ = sender.send(output);
-    });
-    let output = receiver.recv_timeout(Duration::from_secs(20)).ok()?;
-    path_from_env(&output).map(OsString::from_vec)
-}
-
-/// Picks `PATH` out of what `env` printed, after whatever the shell said.
-#[cfg(any(unix, test))]
-fn path_from_env(output: &[u8]) -> Option<Vec<u8>> {
-    output
-        .split(|&byte| byte == b'\n')
-        .rev()
-        .find_map(|line| line.strip_prefix(b"PATH="))
+    crate::agent::process::login_environment()?
+        .iter()
+        .find(|(name, _)| name == "PATH")
+        .map(|(_, value)| value.clone())
         .filter(|path| !path.is_empty())
-        .map(<[u8]>::to_vec)
 }
 
 /// Runs the agent in `dir` and waits for it to finish.
@@ -866,13 +813,6 @@ mod tests {
         assert!(failure("ERROR: unexpected status 401 Unauthorized: Missing bearer\n")
             .contains("codex login"));
         assert_eq!(failure("\n"), "Codex stopped without an answer");
-    }
-
-    #[test]
-    fn path_is_read_past_shell_chatter() {
-        let output = b"Welcome back\nPATH=/old\nHOME=/Users/me\nPATH=/opt/bin:/usr/bin\nTERM=dumb\n";
-        assert_eq!(path_from_env(output), Some(b"/opt/bin:/usr/bin".to_vec()));
-        assert_eq!(path_from_env(b"HOME=/Users/me\n"), None);
     }
 
     #[test]
