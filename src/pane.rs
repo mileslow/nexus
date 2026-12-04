@@ -1,7 +1,7 @@
 //! A pane: a strip of tabs over one visible terminal or file.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -289,6 +289,10 @@ pub struct Pane {
     new_tab_button: Rc<Cell<Bounds<Pixels>>>,
     /// Widths tabs were dragged to; a tab not here sizes itself to its title.
     tab_widths: HashMap<EntityId, Pixels>,
+    /// Tabs, in this pane or any other, that show a pinned chat, as the
+    /// workspace last worked out. They lead the strip, in the order they
+    /// were pinned in.
+    pinned: HashSet<EntityId>,
 }
 
 impl EventEmitter<PaneEvent> for Pane {}
@@ -352,7 +356,46 @@ impl Pane {
             drop_zone: None,
             new_tab_button: Rc::default(),
             tab_widths: HashMap::new(),
+            pinned: HashSet::new(),
         }
+    }
+
+    /// Says which tabs show a pinned chat, and moves this pane's to the
+    /// left of the strip. A tab just pinned goes after the ones pinned
+    /// before it; one just unpinned, after the ones still pinned.
+    pub fn set_pinned(&mut self, pinned: HashSet<EntityId>, cx: &mut Context<Self>) {
+        if self.pinned == pinned {
+            return;
+        }
+        self.pinned = pinned;
+        cx.notify();
+        let leading: Vec<bool> = self
+            .items
+            .iter()
+            .map(|item| self.pinned.contains(&item.entity_id()))
+            .collect();
+        let order = pinned_first(&leading);
+        if order.iter().enumerate().all(|(to, from)| to == *from) {
+            return;
+        }
+        let active = self.active_item().map(PaneItem::entity_id);
+        self.items = order.iter().map(|&from| self.items[from].clone()).collect();
+        if let Some(active) = active.and_then(|active| self.index_of(active)) {
+            self.active = active;
+        }
+        cx.emit(PaneEvent::Changed);
+    }
+
+    /// Where tab `id`, asked to go before the tab at `index` among the
+    /// others, may go: a tab showing a pinned chat stays among the others
+    /// at the left of the strip, and any other tab stays after them.
+    fn allowed_index(&self, index: usize, id: EntityId) -> usize {
+        let pinned = self
+            .items
+            .iter()
+            .filter(|item| item.entity_id() != id && self.pinned.contains(&item.entity_id()))
+            .count();
+        within_its_group(index, self.pinned.contains(&id), pinned)
     }
 
     /// The width a tab was dragged to, if it was.
@@ -492,9 +535,30 @@ impl Pane {
             });
             self.subscriptions.insert(agent.entity_id(), subscription);
         }
-        let index = index.min(self.items.len());
+        let index = self.allowed_index(index.min(self.items.len()), item.entity_id());
         self.items.insert(index, item);
         self.activate(index, window, cx);
+    }
+
+    /// Puts `replacement` in tab `id`'s place, pinned if that was, and
+    /// closes that tab.
+    pub fn replace_item(
+        &mut self,
+        id: EntityId,
+        replacement: PaneItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.index_of(id) else {
+            return;
+        };
+        if self.pinned.contains(&id) {
+            self.pinned.insert(replacement.entity_id());
+        }
+        // Added beside the old tab before that is closed: closing it
+        // first could empty the pane, which would close the pane too.
+        self.insert_item(index + 1, replacement, window, cx);
+        self.close_item(index, window, cx);
     }
 
     /// Removes a tab without closing what it shows, so it can be placed in
@@ -538,7 +602,7 @@ impl Pane {
         let Some(from) = self.index_of(id) else {
             return;
         };
-        let to = reordered_index(from, before, self.items.len());
+        let to = self.allowed_index(reordered_index(from, before, self.items.len()), id);
         if to != from {
             let item = self.items.remove(from);
             self.items.insert(to, item);
@@ -730,6 +794,9 @@ impl Pane {
                     .when(width.is_some(), |label| label.flex_grow())
                     .child(title),
             )
+            .when(self.pinned.contains(&item_id), |tab| {
+                tab.child(icon("pin-filled", px(11.), theme::text_faint()).flex_none())
+            })
             .when_some(zoom, |tab, zoom| {
                 tab.child(
                     div()
@@ -1026,10 +1093,54 @@ fn reordered_index(from: usize, before: usize, len: usize) -> usize {
     }
 }
 
+/// The order tabs go in so that those marked in `pinned` lead, each group
+/// keeping its own order: the index each place takes its tab from.
+fn pinned_first(pinned: &[bool]) -> Vec<usize> {
+    let (mut leading, rest): (Vec<usize>, Vec<usize>) =
+        (0..pinned.len()).partition(|&index| pinned[index]);
+    leading.extend(rest);
+    leading
+}
+
+/// Where a tab asked to go to `index` may go when `pinned_tabs` tabs other
+/// than itself lead the strip: a pinned tab no further right than the end
+/// of them, any other tab no further left.
+fn within_its_group(index: usize, pinned: bool, pinned_tabs: usize) -> usize {
+    if pinned {
+        index.min(pinned_tabs)
+    } else {
+        index.max(pinned_tabs)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::{point, size};
+
+    #[test]
+    fn pinned_tabs_lead_the_strip() {
+        // [a* b c* d]: pinning c puts it after a, before b.
+        assert_eq!(pinned_first(&[true, false, true, false]), vec![0, 2, 1, 3]);
+        // [a* b* c d]: unpinning a puts it after b, the one still pinned.
+        assert_eq!(pinned_first(&[false, true, false, false]), vec![1, 0, 2, 3]);
+        // Nothing pinned, or nothing out of place, changes nothing.
+        assert_eq!(pinned_first(&[false, false]), vec![0, 1]);
+        assert_eq!(pinned_first(&[true, false]), vec![0, 1]);
+        assert_eq!(pinned_first(&[]), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn tabs_stay_on_their_side_of_the_pinned_ones() {
+        // Two pinned tabs lead. A new tab asked to go after the first of
+        // them goes after both; a pinned one dragged to the end stops
+        // after them.
+        assert_eq!(within_its_group(1, false, 2), 2);
+        assert_eq!(within_its_group(5, true, 2), 2);
+        // Within its own group a tab goes where it is asked.
+        assert_eq!(within_its_group(0, true, 2), 0);
+        assert_eq!(within_its_group(4, false, 2), 4);
+    }
 
     #[test]
     fn dragging_a_tab_within_its_strip() {

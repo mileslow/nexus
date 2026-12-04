@@ -1,7 +1,7 @@
 //! The window's root view: title bar, sidebar (terminals, files, chats) and
 //! the tiled panes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -163,6 +163,8 @@ pub struct Workspace {
     app_menu: Entity<AppMenu>,
     ticks: usize,
     _tick: Task<()>,
+    /// The pinned chats the tabs were last arranged by.
+    pinned_chats: BTreeSet<String>,
 }
 
 struct ItemMenu {
@@ -272,6 +274,7 @@ impl Workspace {
             app_menu: cx.new(|_| AppMenu::new()),
             ticks: 0,
             _tick: tick,
+            pinned_chats: BTreeSet::new(),
         };
 
         // Come back the way this workspace was left, if it has been open before.
@@ -279,6 +282,14 @@ impl Workspace {
             Some(layout) => this.restore(layout, window, cx),
             None => this.spawn_terminal(&pane, None, window, cx),
         }
+        this.arrange_pinned_tabs(cx);
+        // Chats can be pinned from any window.
+        cx.observe_global::<Store>(|this, cx| {
+            if cx.global::<Store>().chat_marks().pinned != this.pinned_chats {
+                this.arrange_pinned_tabs(cx);
+            }
+        })
+        .detach();
 
         let root = this.root.clone();
         let handle = window.window_handle();
@@ -635,6 +646,8 @@ impl Workspace {
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.ticks += 1;
         if self.ticks % SAVE_EVERY == 0 {
+            // A terminal's agent may have opened a pinned chat, or left one.
+            self.arrange_pinned_tabs(cx);
             self.save_layout(cx);
         }
         let mut any_changed = false;
@@ -803,17 +816,30 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        pane.update(cx, |pane, cx| {
-            let Some(index) = pane.index_of(item) else {
-                return;
-            };
-            // Added beside the old tab before that is closed: closing it
-            // first could empty the pane, which would close the pane too.
-            pane.insert_item(index + 1, replacement, window, cx);
-            pane.close_item(index, window, cx);
-        });
+        pane.update(cx, |pane, cx| pane.replace_item(item, replacement, window, cx));
+        // Every pane learns the new tab is pinned, should it be dragged off.
+        self.arrange_pinned_tabs(cx);
         self.sync_open_sessions(cx);
         cx.notify();
+    }
+
+    /// Keeps the tabs that show a pinned chat at the left of their pane's
+    /// strip.
+    fn arrange_pinned_tabs(&mut self, cx: &mut Context<Self>) {
+        let pinned = cx.global::<Store>().chat_marks().pinned.clone();
+        let tabs: HashSet<EntityId> = if pinned.is_empty() {
+            HashSet::new()
+        } else {
+            self.running_chats(cx)
+                .into_iter()
+                .filter(|(_, chat)| pinned.contains(&chat.id))
+                .map(|(tab, _)| tab)
+                .collect()
+        };
+        self.pinned_chats = pinned;
+        for pane in self.panes() {
+            pane.update(cx, |pane, cx| pane.set_pinned(tabs.clone(), cx));
+        }
     }
 
     /// Shows a chat in the active pane, resuming it as a page unless it is
@@ -839,6 +865,9 @@ impl Workspace {
             title: Some(session.title.clone()),
         };
         self.add_agent_view(&pane, options, window, cx);
+        if self.pinned_chats.contains(&session.id) {
+            self.arrange_pinned_tabs(cx);
+        }
     }
 
     /// Every terminal in sidebar order, with the pane and tab that hold it.

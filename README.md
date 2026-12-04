@@ -67,8 +67,10 @@ searchable list.
 - **Pins and bookmarks.** Point at a chat to pin it to the top of the list or
   bookmark it; the bookmark button beside the filters narrows the list to
   bookmarked chats. Right-click an agent's tab to do the same for the chat it
-  is running, or to bookmark it and close the tab in one step. Marks are
-  remembered and shared by every window.
+  is running, or to bookmark it and close the tab in one step. A pinned
+  chat's tab moves to the far left of its pane, after any pinned before it,
+  and carries a pin; tabs stay on their own side of the pinned ones when
+  dragged or opened. Marks are remembered and shared by every window.
 - **Ask for a chat.** Turn on **Ask** in the chat search box, describe what
   the chat was about ("we discussed drawing the cursor in the browser
   frontend") and press Return. A Codex agent (GPT-6-Luna, medium effort)
