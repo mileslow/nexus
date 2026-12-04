@@ -1810,9 +1810,14 @@ impl Render for AgentView {
                     .flex_col()
                     .items_center()
                     .child(
+                        // A set width that gives way to a narrower pane.
+                        // Full width held to a maximum instead leaves the
+                        // box, in a pane wider than that, measured as if
+                        // it had no width at all: a long message then
+                        // stays on one line instead of wrapping.
                         div()
-                            .w_full()
-                            .max_w(px(CONTENT_WIDTH + 24.))
+                            .w(px(CONTENT_WIDTH + 24.))
+                            .max_w_full()
                             .flex()
                             .flex_col()
                             .children(changed_files)
