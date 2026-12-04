@@ -355,7 +355,13 @@ impl Codex {
             }
             "thread/tokenUsage/updated" => {
                 let usage = params.get("tokenUsage").unwrap_or(&Value::Null);
-                if let Some(tokens) = usage.pointer("/last/inputTokens").and_then(Value::as_u64) {
+                // What the last turn was sent and wrote, all of which the
+                // next one is sent again.
+                let tokens = usage
+                    .pointer("/last/totalTokens")
+                    .or_else(|| usage.pointer("/last/inputTokens"))
+                    .and_then(Value::as_u64);
+                if let Some(tokens) = tokens {
                     updates.push(Update::Usage {
                         tokens,
                         window: usage.get("modelContextWindow").and_then(Value::as_u64),
@@ -762,6 +768,17 @@ mod tests {
 
     fn sent(line: &str) -> Value {
         serde_json::from_str(line).unwrap()
+    }
+
+    #[test]
+    fn the_context_counts_what_the_last_turn_sent_and_wrote() {
+        let mut codex = Codex::new(PathBuf::from("/work"), None);
+        let line = r#"{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"totalTokens":90000,"inputTokens":88000},"last":{"totalTokens":31000,"inputTokens":30000,"outputTokens":1000},"modelContextWindow":272000}}}"#;
+        let (updates, _) = codex.read_line(line);
+        assert!(matches!(
+            updates.as_slice(),
+            [Update::Usage { tokens: 31000, window: Some(272000) }]
+        ));
     }
 
     #[test]

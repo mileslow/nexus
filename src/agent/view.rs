@@ -12,10 +12,11 @@ use std::time::Duration;
 use futures::channel::mpsc::UnboundedReceiver;
 use futures::StreamExt as _;
 use gpui::{
-    actions, div, prelude::*, pulsating_between, px, relative, Animation, AnimationExt as _,
-    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, FontWeight, KeyBinding, ListAlignment, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, SharedString, StyledText, Task, Window,
+    actions, canvas, div, point, prelude::*, pulsating_between, px, relative, Animation,
+    AnimationExt as _, AnyElement, App, ClipboardItem, Context, Entity, EventEmitter,
+    ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, ListAlignment, ListState,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, SharedString,
+    StyledText, Task, WeakEntity, Window,
 };
 
 use super::claude::{self, Claude};
@@ -142,6 +143,9 @@ pub struct AgentView {
     /// The chat running here, once the agent has said which it is.
     pub session_id: Option<String>,
     title: Option<String>,
+    /// How many tokens the context holds, and how many it can, once the
+    /// agent has said.
+    usage: Option<(u64, Option<u64>)>,
     /// The transcript's own focus, for copying what is selected in it.
     focus_handle: FocusHandle,
     composer: Entity<TextInput>,
@@ -216,6 +220,7 @@ impl AgentView {
             cwd: options.cwd,
             session_id: options.resume.clone(),
             title: options.title,
+            usage: None,
             focus_handle: cx.focus_handle(),
             composer,
             list: ListState::new(1, ListAlignment::Bottom, px(800.)),
@@ -422,6 +427,12 @@ impl AgentView {
             Update::Title(title) => {
                 self.title = Some(title.clone());
                 cx.emit(AgentEvent::TitleChanged);
+            }
+            Update::Usage { tokens, window } => {
+                // A count from a reply leaves the window as last heard.
+                let window = window.or(self.usage.and_then(|(_, window)| window));
+                self.usage = Some((*tokens, window));
+                cx.notify();
             }
             Update::RetryLater => {
                 self._retry = Some(cx.spawn(async move |this, cx| {
@@ -1735,12 +1746,16 @@ impl AgentView {
                     .child(
                         div()
                             .px(px(12.))
+                            .when(self.usage.is_some(), |field| field.pr(px(34.)))
                             .py(px(9.))
                             .min_h(px(20.))
                             .text_size(px(style::TEXT_SIZE))
                             .text_color(theme::text())
                             .child(self.composer.clone()),
-                    ),
+                    )
+                    .children(self.usage.map(|(tokens, window)| {
+                        render_context(tokens, window, cx.entity().downgrade())
+                    })),
             )
             .into_any_element()
     }
@@ -1901,6 +1916,138 @@ fn centered(body: AnyElement) -> AnyElement {
         .px(px(20.))
         .child(div().w_full().max_w(px(CONTENT_WIDTH)).child(body))
         .into_any_element()
+}
+
+/// How full the chat's context is, as a ring in the message box's corner
+/// that fills as it is used up; pointing at it gives the exact counts.
+fn render_context(tokens: u64, window: Option<u64>, chat: WeakEntity<AgentView>) -> AnyElement {
+    let used = window
+        .filter(|window| *window > 0)
+        .map(|window| (tokens as f32 / window as f32).clamp(0., 1.));
+    let color = match used {
+        Some(used) if used >= 0.9 => theme::red(),
+        Some(used) if used >= 0.75 => theme::yellow(),
+        _ => theme::text_muted(),
+    };
+    let track = style::edge();
+    div()
+        .id("context")
+        .absolute()
+        .right(px(7.))
+        .bottom(px(8.))
+        .size(px(24.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(style::BUTTON_RADIUS))
+        .hover(|style| style.bg(theme::bg_hover()))
+        .tooltip(move |_, cx| {
+            let chat = chat.clone();
+            cx.new(|_| ContextTip { chat }).into()
+        })
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let stroke = px(2.);
+                    let radius = (bounds.size.width.min(bounds.size.height) - stroke) / 2.;
+                    let center = bounds.center();
+                    let top = point(center.x, center.y - radius);
+                    let radii = point(radius, radius);
+                    let mut ring = PathBuilder::stroke(stroke);
+                    ring.move_to(top);
+                    ring.arc_to(radii, px(0.), false, true, point(center.x, center.y + radius));
+                    ring.arc_to(radii, px(0.), false, true, top);
+                    if let Ok(path) = ring.build() {
+                        window.paint_path(path, track);
+                    }
+                    let Some(used) = used.filter(|used| *used > 0.) else {
+                        return;
+                    };
+                    // Clockwise from the top, as a clock's hand goes.
+                    let angle = used.min(0.9999) * std::f32::consts::TAU;
+                    let end = point(
+                        center.x + radius * angle.sin(),
+                        center.y - radius * angle.cos(),
+                    );
+                    let mut arc = PathBuilder::stroke(stroke);
+                    arc.move_to(top);
+                    arc.arc_to(radii, px(0.), angle > std::f32::consts::PI, true, end);
+                    if let Ok(path) = arc.build() {
+                        window.paint_path(path, color);
+                    }
+                },
+            )
+            .size(px(14.)),
+        )
+        .into_any_element()
+}
+
+/// What pointing at the context ring shows: the chat's counts as they are
+/// each time it is drawn, so they keep up while the agent works.
+struct ContextTip {
+    chat: WeakEntity<AgentView>,
+}
+
+impl Render for ContextTip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (tokens, window) = self
+            .chat
+            .upgrade()
+            .and_then(|chat| chat.read(cx).usage)
+            .unwrap_or((0, None));
+        let (used, left) = match window.filter(|window| *window > 0) {
+            Some(window) => (
+                format!("{} of {} tokens used", grouped(tokens), grouped(window)),
+                format!(
+                    "{} left, {}% of the context",
+                    grouped(window.saturating_sub(tokens)),
+                    percent_left(tokens, window)
+                ),
+            ),
+            None => (
+                format!("{} tokens used", grouped(tokens)),
+                "The context's size comes with the next reply".to_string(),
+            ),
+        };
+        div()
+            .relative()
+            .mb(px(6.))
+            .px(px(10.))
+            .py(px(7.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .rounded(px(style::RADIUS))
+            .bg(style::surface())
+            .border_1()
+            .border_color(style::edge())
+            .font_family(theme::UI_FONT)
+            .text_size(px(style::SMALL_TEXT))
+            .line_height(relative(1.45))
+            .child(style::brushed_all(style::RADIUS - 1.))
+            .child(div().text_color(theme::text()).child(used))
+            .child(div().text_color(theme::text_muted()).child(left))
+    }
+}
+
+/// `1234567` as `1,234,567`.
+fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// How much of a window of `window` tokens is left with `tokens` in it, in
+/// whole percent: rounded down, so a full window never shows as 1% left.
+fn percent_left(tokens: u64, window: u64) -> u64 {
+    window.saturating_sub(tokens) * 100 / window.max(1)
 }
 
 /// A raised card that holds a tool's work.
@@ -2272,6 +2419,18 @@ mod tests {
     fn paths_split_into_name_and_folder() {
         assert_eq!(split_path("src/agent/view.rs"), ("view.rs".into(), "src/agent".into()));
         assert_eq!(split_path("README.md"), ("README.md".into(), String::new()));
+    }
+
+    #[test]
+    fn token_counts_read_naturally() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(38_214), "38,214");
+        assert_eq!(grouped(1_000_000), "1,000,000");
+        assert_eq!(percent_left(38_214, 1_000_000), 96);
+        assert_eq!(percent_left(199_999, 200_000), 0);
+        assert_eq!(percent_left(250_000, 200_000), 0);
+        assert_eq!(percent_left(0, 0), 0);
     }
 
     #[test]

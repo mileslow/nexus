@@ -88,6 +88,10 @@ pub struct Claude {
     next_request: u64,
     /// Tool calls seen so far, by id, to read their results by.
     tools: HashMap<String, (String, Value)>,
+    /// The question about how full the context is still to be answered.
+    usage_request: Option<String>,
+    /// How many tokens the chat's context holds, as last heard.
+    context: Option<u64>,
 }
 
 impl Claude {
@@ -100,6 +104,8 @@ impl Claude {
             pending: HashMap::new(),
             next_request: 0,
             tools: HashMap::new(),
+            usage_request: None,
+            context: None,
         }
     }
 
@@ -112,12 +118,41 @@ impl Claude {
     /// questions about tools.
     pub fn start(&mut self) -> Vec<String> {
         let id = self.request_id();
-        vec![json!({
+        vec![
+            json!({
+                "type": "control_request",
+                "request_id": id,
+                "request": {"subtype": "initialize"},
+            })
+            .to_string(),
+            self.ask_context_usage(),
+        ]
+    }
+
+    /// Asks how full the context is and how much it holds. The summary is
+    /// worked out from the last reply without asking the model anything.
+    fn ask_context_usage(&mut self) -> String {
+        let id = self.request_id();
+        self.usage_request = Some(id.clone());
+        json!({
             "type": "control_request",
             "request_id": id,
-            "request": {"subtype": "initialize"},
+            "request": {"subtype": "get_context_usage", "detail": "summary"},
         })
-        .to_string()]
+        .to_string()
+    }
+
+    /// How full the context is, from what a reply says it was sent and
+    /// wrote. Nothing for a reply that says nothing of it.
+    fn context_from(&mut self, usage: Option<&Value>, updates: &mut Vec<Update>) {
+        let Some(tokens) = usage.map(context_tokens).filter(|tokens| *tokens > 0) else {
+            return;
+        };
+        self.context = Some(tokens);
+        updates.push(Update::Usage {
+            tokens,
+            window: None,
+        });
     }
 
     pub fn send(&mut self, text: &str) -> Vec<String> {
@@ -235,7 +270,35 @@ impl Claude {
             "user" if parent.is_none() => {
                 self.tool_results(&value, "tool_use_result", &mut updates);
             }
-            "result" => updates.push(Update::TurnEnded(turn_end(&value))),
+            "result" => {
+                updates.push(Update::TurnEnded(turn_end(&value)));
+                // The size of the window, in case the question below goes
+                // unanswered, as it does in an older Claude Code.
+                if let (Some(tokens), Some(window)) = (self.context, largest_window(&value)) {
+                    updates.push(Update::Usage {
+                        tokens,
+                        window: Some(window),
+                    });
+                }
+                replies.push(self.ask_context_usage());
+            }
+            "control_response" => {
+                let response = value.get("response").unwrap_or(&Value::Null);
+                let request_id = str_at(response, "request_id");
+                if self.usage_request.as_deref() == Some(request_id) {
+                    self.usage_request = None;
+                    let answer = response.get("response").unwrap_or(&Value::Null);
+                    let tokens = answer.get("totalTokens").and_then(Value::as_u64);
+                    let window = answer.get("maxTokens").and_then(Value::as_u64);
+                    if let (Some(tokens), Some(window)) = (tokens, window.filter(|window| *window > 0)) {
+                        self.context = Some(tokens);
+                        updates.push(Update::Usage {
+                            tokens,
+                            window: Some(window),
+                        });
+                    }
+                }
+            }
             "control_request" => {
                 let request_id = str_at(&value, "request_id").to_string();
                 let request = value.get("request").cloned().unwrap_or(Value::Null);
@@ -279,6 +342,13 @@ impl Claude {
                     .unwrap_or_default()
                     .to_string();
                 self.blocks.clear();
+                self.context_from(event.pointer("/message/usage"), updates);
+            }
+            "message_delta" => {
+                // The final count, where it has what was sent as well as
+                // what was written: some versions give only the latter.
+                let usage = event.get("usage").filter(|usage| usage.get("input_tokens").is_some());
+                self.context_from(usage, updates);
             }
             "content_block_start" => {
                 let block = event.get("content_block").unwrap_or(&Value::Null);
@@ -368,6 +438,7 @@ impl Claude {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let live = live && message == self.message;
+        self.context_from(value.pointer("/message/usage"), updates);
         for block in blocks_of(value) {
             match str_at(block, "type") {
                 "text" => {
@@ -770,6 +841,31 @@ fn turn_end(value: &Value) -> TurnEnd {
     }
 }
 
+/// The tokens a reply leaves in the context: all it was sent, cached or
+/// not, and what it wrote.
+fn context_tokens(usage: &Value) -> u64 {
+    [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "output_tokens",
+    ]
+    .iter()
+    .filter_map(|field| usage.get(*field).and_then(Value::as_u64))
+    .sum()
+}
+
+/// The largest context window among the models a turn used: the chat's own
+/// model has it, while smaller helpers may have had less.
+fn largest_window(result: &Value) -> Option<u64> {
+    result
+        .get("modelUsage")?
+        .as_object()?
+        .values()
+        .filter_map(|model| model.get("contextWindow").and_then(Value::as_u64))
+        .max()
+}
+
 /// Where Claude Code keeps the log of chat `id`, if it can be found.
 pub fn log_path(id: &str) -> Option<PathBuf> {
     let projects = crate::links::home_dir()?.join(".claude").join("projects");
@@ -1075,6 +1171,75 @@ mod tests {
         let reply: Value = serde_json::from_str(&replies[0]).unwrap();
         assert_eq!(reply["response"]["subtype"], "error");
         assert_eq!(reply["response"]["request_id"], "h");
+    }
+
+    /// The context counts among `updates`, in order.
+    fn usages(updates: &[Update]) -> Vec<(u64, Option<u64>)> {
+        updates
+            .iter()
+            .filter_map(|update| match update {
+                Update::Usage { tokens, window } => Some((*tokens, *window)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn how_full_the_context_is_is_asked_at_the_start_and_after_each_turn() {
+        let mut claude = Claude::new(PathBuf::from("/work"));
+        let sent = claude.start();
+        let asked: Value = serde_json::from_str(&sent[1]).unwrap();
+        assert_eq!(asked["request"]["subtype"], "get_context_usage");
+        assert_eq!(asked["request"]["detail"], "summary");
+        let id = asked["request_id"].as_str().unwrap().to_string();
+
+        // The answer gives the count and the window.
+        let answer = json!({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": id, "response": {
+                "totalTokens": 21_000, "maxTokens": 1_000_000, "rawMaxTokens": 1_000_000, "percentage": 2.1,
+            }},
+        });
+        let (updates, _) = claude.read_line(&answer.to_string());
+        assert_eq!(usages(&updates), [(21_000, Some(1_000_000))]);
+        // An answer to some other question is not taken for it.
+        let (updates, _) = claude.read_line(&answer.to_string());
+        assert!(usages(&updates).is_empty());
+
+        // While a turn runs, each reply's own count, without a window.
+        let start = r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"m1","usage":{"input_tokens":2,"cache_creation_input_tokens":10388,"cache_read_input_tokens":13500,"output_tokens":16}}}}"#;
+        let (updates, _) = claude.read_line(start);
+        assert_eq!(usages(&updates), [(23_906, None)]);
+        let delta = r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_delta","usage":{"input_tokens":2,"cache_creation_input_tokens":10388,"cache_read_input_tokens":13500,"output_tokens":85}}}"#;
+        let (updates, _) = claude.read_line(delta);
+        assert_eq!(usages(&updates), [(23_975, None)]);
+        // A final count with only what was written is no count of the context.
+        let (updates, _) = claude.read_line(r#"{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":85}}}"#);
+        assert!(usages(&updates).is_empty());
+        // A sub-agent's replies fill its own context, not the chat's.
+        let (updates, _) = claude.read_line(r#"{"type":"assistant","parent_tool_use_id":"task","message":{"id":"s","usage":{"input_tokens":900,"output_tokens":5},"content":[]}}"#);
+        assert!(usages(&updates).is_empty());
+
+        // At the turn's end: the window from the result, and the question again.
+        let result = r#"{"type":"result","subtype":"success","duration_ms":10,"modelUsage":{"claude-haiku-5-5":{"contextWindow":200000},"claude-sonnet-5-5":{"contextWindow":1000000}}}"#;
+        let (updates, replies) = claude.read_line(result);
+        assert_eq!(usages(&updates), [(23_975, Some(1_000_000))]);
+        let asked: Value = serde_json::from_str(&replies[0]).unwrap();
+        assert_eq!(asked["request"]["subtype"], "get_context_usage");
+        assert_ne!(asked["request_id"].as_str().unwrap(), id);
+    }
+
+    #[test]
+    fn a_resumed_chat_shows_how_full_its_context_was() {
+        let log = [
+            r#"{"type":"assistant","message":{"id":"a","usage":{"input_tokens":5,"cache_read_input_tokens":40000,"output_tokens":300},"content":[{"type":"text","text":"One"}]}}"#,
+            r#"{"type":"assistant","isSidechain":true,"message":{"id":"s","usage":{"input_tokens":90000,"output_tokens":1},"content":[]}}"#,
+            r#"{"type":"assistant","message":{"id":"e","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0},"content":[{"type":"text","text":"API error"}]}}"#,
+        ]
+        .join("\n");
+        let mut updates = Vec::new();
+        read_history(&log, Path::new("/work"), &mut updates);
+        assert_eq!(usages(&updates), [(40_305, None)]);
     }
 
     #[test]
