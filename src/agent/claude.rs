@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use super::transcript::{
-    Answer, Ask, Choice, FileDiff, Question, Todo, TodoState, Tool, ToolKind, TurnEnd, Update,
+    Answer, Ask, Choice, FileDiff, FilesSince, Question, Todo, TodoState, Tool, ToolKind, TurnEnd,
+    Update,
 };
 
 /// The most of a chat log read to show its history.
@@ -92,6 +93,24 @@ pub struct Claude {
     usage_request: Option<String>,
     /// How many tokens the chat's context holds, as last heard.
     context: Option<u64>,
+    /// The trial run of putting the files back to before a message: the
+    /// request, and the message.
+    files_preview: Option<(String, String)>,
+    /// Going back to before a message, as far as it has got.
+    rewind: Option<Rewind>,
+}
+
+/// Going back to before one of the person's messages: first, if asked,
+/// putting the files back as they were then, then the conversation.
+struct Rewind {
+    /// The request waiting on an answer.
+    request: String,
+    message: String,
+    /// The latest message Nexus has seen, so Claude Code can tell the
+    /// conversation has not moved on since.
+    last_seen: Option<String>,
+    /// Whether the request waiting is the one for the files.
+    files: bool,
 }
 
 impl Claude {
@@ -106,6 +125,8 @@ impl Claude {
             tools: HashMap::new(),
             usage_request: None,
             context: None,
+            files_preview: None,
+            rewind: None,
         }
     }
 
@@ -155,14 +176,47 @@ impl Claude {
         });
     }
 
-    pub fn send(&mut self, text: &str) -> Vec<String> {
+    /// Sends a message under `id`, which going back to before it later
+    /// names it by.
+    pub fn send(&mut self, text: &str, id: &str) -> Vec<String> {
         vec![json!({
             "type": "user",
+            "uuid": id,
             "message": {"role": "user", "content": [{"type": "text", "text": text}]},
             "parent_tool_use_id": null,
             "session_id": "",
         })
         .to_string()]
+    }
+
+    /// Asks what putting the files back to before `message` would undo,
+    /// without doing it.
+    pub fn preview_files(&mut self, message: &str) -> Vec<String> {
+        let id = self.request_id();
+        self.files_preview = Some((id.clone(), message.to_string()));
+        vec![json!({
+            "type": "control_request",
+            "request_id": id,
+            "request": {"subtype": "rewind_files", "user_message_id": message, "dry_run": true},
+        })
+        .to_string()]
+    }
+
+    /// Goes back to before `message`, dropping it and everything after,
+    /// and first puts the files back as they were then if `files`.
+    pub fn rewind(&mut self, message: &str, last_seen: Option<&str>, files: bool) -> Vec<String> {
+        let request = self.request_id();
+        self.rewind = Some(Rewind {
+            request: request.clone(),
+            message: message.to_string(),
+            last_seen: last_seen.map(str::to_owned),
+            files,
+        });
+        vec![if files {
+            rewind_files_request(&request, message)
+        } else {
+            rewind_conversation_request(&request, message, last_seen)
+        }]
     }
 
     pub fn interrupt(&mut self) -> Vec<String> {
@@ -285,6 +339,42 @@ impl Claude {
             "control_response" => {
                 let response = value.get("response").unwrap_or(&Value::Null);
                 let request_id = str_at(response, "request_id");
+                if self.files_preview.as_ref().is_some_and(|(request, _)| request == request_id) {
+                    let (_, message) = self.files_preview.take().expect("checked above");
+                    updates.push(Update::FilesSince {
+                        message,
+                        files: files_since(response),
+                    });
+                }
+                if self.rewind.as_ref().is_some_and(|rewind| rewind.request == request_id) {
+                    let rewind = self.rewind.take().expect("checked above");
+                    let answer = response.get("response").unwrap_or(&Value::Null);
+                    let failure = (str_at(response, "subtype") == "error"
+                        || answer.get("canRewind") == Some(&Value::Bool(false))
+                        || (!rewind.files && answer.get("rewound") != Some(&Value::Bool(true))))
+                    .then(|| refusal(response));
+                    match (failure, rewind.files) {
+                        (Some(why), true) => {
+                            updates.push(Update::Rewound(Err(format!("The files couldn't be put back: {why}"))))
+                        }
+                        (Some(why), false) => updates.push(Update::Rewound(Err(why))),
+                        // The files are back; now the conversation.
+                        (None, true) => {
+                            let request = self.request_id();
+                            replies.push(rewind_conversation_request(
+                                &request,
+                                &rewind.message,
+                                rewind.last_seen.as_deref(),
+                            ));
+                            self.rewind = Some(Rewind {
+                                request,
+                                files: false,
+                                ..rewind
+                            });
+                        }
+                        (None, false) => updates.push(Update::Rewound(Ok(()))),
+                    }
+                }
                 if self.usage_request.as_deref() == Some(request_id) {
                     self.usage_request = None;
                     let answer = response.get("response").unwrap_or(&Value::Null);
@@ -911,22 +1001,31 @@ pub fn history(path: &Path, cwd: &Path) -> (Vec<Update>, Option<String>) {
 fn read_history(text: &str, cwd: &Path, updates: &mut Vec<Update>) -> Option<String> {
     let mut claude = Claude::new(cwd.to_path_buf());
     let mut title = None;
-    for line in text.lines() {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
+    let rows: Vec<Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    let kept = kept_after_rewinds(&rows);
+    for (value, kept) in rows.iter().zip(kept) {
         let sidechain = value
             .get("isSidechain")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let meta = value.get("isMeta").and_then(Value::as_bool).unwrap_or(false);
-        if sidechain {
+        let kind = str_at(value, "type");
+        // A title stays, whatever it was written beside.
+        if sidechain || (!kept && kind != "ai-title" && kind != "summary") {
             continue;
         }
-        match str_at(&value, "type") {
+        match kind {
             "user" if !meta => {
                 if let Some(said) = said_by_person(&value) {
+                    let typed = matches!(said, Update::User(_));
                     updates.push(said);
+                    let id = value.get("uuid").and_then(Value::as_str);
+                    if let (true, Some(id)) = (typed, id) {
+                        updates.push(Update::UserId(id.to_string()));
+                    }
                 }
                 claude.tool_results(&value, "toolUseResult", updates);
             }
@@ -953,6 +1052,81 @@ fn read_history(text: &str, cwd: &Path, updates: &mut Vec<Update>) -> Option<Str
         }
     }
     title
+}
+
+/// Which rows of a log are still part of the chat. Going back to before a
+/// message leaves a `last-prompt` row saying so; everything from that
+/// message up to that row was dropped. A message from before the part of
+/// the log read drops all of it up to there.
+fn kept_after_rewinds(rows: &[Value]) -> Vec<bool> {
+    let mut kept = vec![true; rows.len()];
+    for (at, row) in rows.iter().enumerate() {
+        let rewound = str_at(row, "type") == "last-prompt"
+            && row.get("rewound") == Some(&Value::Bool(true));
+        let cut = str_at(row, "cutUuid");
+        if !rewound || cut.is_empty() {
+            continue;
+        }
+        let from = rows[..at]
+            .iter()
+            .rposition(|row| str_at(row, "uuid") == cut)
+            .unwrap_or(0);
+        kept[from..at].fill(false);
+    }
+    kept
+}
+
+fn rewind_files_request(request: &str, message: &str) -> String {
+    json!({
+        "type": "control_request",
+        "request_id": request,
+        "request": {"subtype": "rewind_files", "user_message_id": message},
+    })
+    .to_string()
+}
+
+fn rewind_conversation_request(request: &str, message: &str, last_seen: Option<&str>) -> String {
+    let mut ask = json!({"subtype": "rewind_conversation", "target_message_uuid": message});
+    if let Some(last_seen) = last_seen {
+        ask["last_seen_user_message_uuid"] = json!(last_seen);
+    }
+    json!({"type": "control_request", "request_id": request, "request": ask}).to_string()
+}
+
+/// What a trial run of putting the files back says it would undo, if it
+/// can and anything would change.
+fn files_since(response: &Value) -> Option<FilesSince> {
+    let answer = response.get("response")?;
+    if str_at(response, "subtype") != "success" || answer.get("canRewind") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let files = answer.get("filesChanged").and_then(Value::as_array)?.len();
+    (files > 0).then(|| FilesSince {
+        files,
+        insertions: answer.get("insertions").and_then(Value::as_u64).unwrap_or(0),
+        deletions: answer.get("deletions").and_then(Value::as_u64).unwrap_or(0),
+    })
+}
+
+/// Why Claude Code would not go back, in its own words where it gave any.
+fn refusal(response: &Value) -> String {
+    let answer = response.get("response").unwrap_or(&Value::Null);
+    let said = [
+        answer.get("error"),
+        response.get("error"),
+        answer.get("reason"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Value::as_str)
+    .filter(|text| !text.trim().is_empty());
+    match said {
+        Some("stale target") | Some("stale_target") => {
+            "the chat moved on since this page last heard from it".into()
+        }
+        Some(text) => text.to_string(),
+        None => "Claude Code didn't say why".into(),
+    }
 }
 
 /// What the person typed, from a `user` line of a log, leaving out what
@@ -1227,6 +1401,131 @@ mod tests {
         let asked: Value = serde_json::from_str(&replies[0]).unwrap();
         assert_eq!(asked["request"]["subtype"], "get_context_usage");
         assert_ne!(asked["request_id"].as_str().unwrap(), id);
+    }
+
+    /// The request a line Nexus sent asks, and its id.
+    fn asked(line: &str) -> (Value, String) {
+        let sent: Value = serde_json::from_str(line).unwrap();
+        let id = sent["request_id"].as_str().unwrap_or_default().to_string();
+        (sent["request"].clone(), id)
+    }
+
+    fn answer(id: &str, subtype: &str, response: Value) -> String {
+        json!({
+            "type": "control_response",
+            "response": {"subtype": subtype, "request_id": id, "response": response, "error": "No file checkpoint found for this message."},
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_message_goes_out_under_the_id_nexus_gave_it() {
+        let mut claude = Claude::new(PathBuf::from("/work"));
+        let sent: Value = serde_json::from_str(&claude.send("hi", "m-1")[0]).unwrap();
+        assert_eq!(sent["uuid"], "m-1");
+        assert_eq!(sent["message"]["content"][0]["text"], "hi");
+    }
+
+    #[test]
+    fn going_back_puts_the_files_back_and_then_the_conversation() {
+        let mut claude = Claude::new(PathBuf::from("/work"));
+        let sent = claude.rewind("m-2", Some("m-3"), true);
+        let (request, id) = asked(&sent[0]);
+        assert_eq!(request, json!({"subtype": "rewind_files", "user_message_id": "m-2"}));
+
+        // The files are back: now the conversation, told the latest message
+        // seen so it can tell nothing was missed.
+        let (updates, replies) = claude.read_line(&answer(&id, "success", json!({"canRewind": true})));
+        assert!(updates.is_empty());
+        let (request, id) = asked(&replies[0]);
+        assert_eq!(request["subtype"], "rewind_conversation");
+        assert_eq!(request["target_message_uuid"], "m-2");
+        assert_eq!(request["last_seen_user_message_uuid"], "m-3");
+
+        let (updates, _) = claude.read_line(&answer(&id, "success", json!({"rewound": true})));
+        assert_eq!(updates, [Update::Rewound(Ok(()))]);
+    }
+
+    #[test]
+    fn going_back_that_cannot_be_done_says_why() {
+        // Files with no checkpoint stop it before the conversation changes.
+        let mut claude = Claude::new(PathBuf::from("/work"));
+        let (_, id) = asked(&claude.rewind("m-2", None, true)[0]);
+        let (updates, replies) = claude.read_line(&answer(&id, "error", Value::Null));
+        assert!(replies.is_empty());
+        assert_eq!(
+            updates,
+            [Update::Rewound(Err(
+                "The files couldn't be put back: No file checkpoint found for this message.".into()
+            ))]
+        );
+
+        // A conversation that moved on is refused in words of its own.
+        let (request, id) = asked(&claude.rewind("m-2", Some("m-1"), false)[0]);
+        assert_eq!(request["subtype"], "rewind_conversation");
+        let refused = json!({"rewound": false, "error": "stale target", "reason": "stale_target"});
+        let (updates, _) = claude.read_line(&answer(&id, "success", refused));
+        assert_eq!(
+            updates,
+            [Update::Rewound(Err("the chat moved on since this page last heard from it".into()))]
+        );
+    }
+
+    #[test]
+    fn a_trial_run_says_which_files_going_back_would_undo() {
+        let mut claude = Claude::new(PathBuf::from("/work"));
+        let (request, id) = asked(&claude.preview_files("m-2")[0]);
+        assert_eq!(request["dry_run"], true);
+        let changed = json!({"canRewind": true, "filesChanged": ["/work/a.rs", "/work/b.rs"], "insertions": 7, "deletions": 2});
+        let (updates, _) = claude.read_line(&answer(&id, "success", changed));
+        assert_eq!(
+            updates,
+            [Update::FilesSince {
+                message: "m-2".into(),
+                files: Some(FilesSince { files: 2, insertions: 7, deletions: 2 }),
+            }]
+        );
+
+        // Nothing to put back, or no way to.
+        let (_, id) = asked(&claude.preview_files("m-1")[0]);
+        let (updates, _) = claude.read_line(&answer(&id, "success", json!({"canRewind": false})));
+        assert_eq!(updates, [Update::FilesSince { message: "m-1".into(), files: None }]);
+    }
+
+    #[test]
+    fn a_resumed_chat_leaves_out_what_going_back_dropped() {
+        let log = [
+            r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"First"}}"#,
+            r#"{"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"id":"m1","content":[{"type":"text","text":"One"}]}}"#,
+            r#"{"type":"user","uuid":"u2","parentUuid":"a1","message":{"role":"user","content":"Second"}}"#,
+            r#"{"type":"assistant","uuid":"a2","parentUuid":"u2","message":{"id":"m2","content":[{"type":"text","text":"Two"}]}}"#,
+            r#"{"type":"ai-title","aiTitle":"Counting"}"#,
+            r#"{"type":"last-prompt","lastPrompt":"Second","leafUuid":"a1","rewound":true,"cutUuid":"u2"}"#,
+            r#"{"type":"user","uuid":"u3","parentUuid":"a1","message":{"role":"user","content":"Second, changed"}}"#,
+            r#"{"type":"assistant","uuid":"a3","parentUuid":"u3","message":{"id":"m3","content":[{"type":"text","text":"Three"}]}}"#,
+        ]
+        .join("\n");
+        let mut updates = Vec::new();
+        let title = read_history(&log, Path::new("/work"), &mut updates);
+        let mut transcript = Transcript::default();
+        for update in updates {
+            transcript.apply(update);
+        }
+        let said: Vec<String> = transcript
+            .entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::User(text) => format!("user {text}"),
+                Entry::Text(text) => format!("reply {}", text.text),
+                _ => "other".into(),
+            })
+            .collect();
+        assert_eq!(said, ["user First", "reply One", "user Second, changed", "reply Three"]);
+        // Each message is named, so it can be gone back to in turn.
+        assert_eq!(transcript.user_id(0), Some("u1"));
+        assert_eq!(transcript.user_id(2), Some("u3"));
+        // A title written in the part dropped still names the chat.
+        assert_eq!(title.as_deref(), Some("Counting"));
     }
 
     #[test]

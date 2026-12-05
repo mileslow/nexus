@@ -64,6 +64,25 @@ pub enum Update {
     Notice { error: bool, text: String },
     /// How much of the model's context the chat fills.
     Usage { tokens: u64, window: Option<u64> },
+    /// The agent's own id for the message the person sent last: what going
+    /// back to before that message names it by.
+    UserId(String),
+    /// What going back to before `message` would undo in the files, from a
+    /// trial run. None when the files cannot be put back, or none changed.
+    FilesSince {
+        message: String,
+        files: Option<FilesSince>,
+    },
+    /// Whether the agent went back to before a message, or why not.
+    Rewound(Result<(), String>),
+}
+
+/// The files changed since a message, and the lines added and taken out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FilesSince {
+    pub files: usize,
+    pub insertions: u64,
+    pub deletions: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -519,6 +538,8 @@ pub struct Transcript {
     pub entries: Vec<Entry>,
     /// Where each reply, tool call and question is, by its id.
     by_id: HashMap<String, usize>,
+    /// The agent's own ids for the person's messages, by entry.
+    user_ids: HashMap<usize, String>,
     /// The first entry changed since the view last looked.
     dirty_from: Option<usize>,
     pub working: bool,
@@ -548,14 +569,72 @@ impl Transcript {
         self.by_id.get(id).copied()
     }
 
-    /// Adds what the person just sent.
-    pub fn add_user(&mut self, text: &str) {
-        self.push(None, Entry::User(text.to_string()));
+    /// Adds what the person just sent, with the agent's id for it if Nexus
+    /// chose that id itself.
+    pub fn add_user(&mut self, text: &str, id: Option<String>) {
+        let index = self.push(None, Entry::User(text.to_string()));
+        if let Some(id) = id {
+            self.user_ids.insert(index, id);
+        }
+    }
+
+    /// The agent's id for the person's message at `index`, once known.
+    pub fn user_id(&self, index: usize) -> Option<&str> {
+        self.user_ids.get(&index).map(String::as_str)
+    }
+
+    /// The agent's id for the person's latest message that has one.
+    pub fn last_user_id(&self) -> Option<&str> {
+        self.user_ids
+            .iter()
+            .max_by_key(|(index, _)| **index)
+            .map(|(_, id)| id.as_str())
+    }
+
+    /// Whether the person's message at `index` can be changed and sent
+    /// again: the agent has named it, and it began its own turn rather
+    /// than joining one already going.
+    pub fn can_edit(&self, index: usize) -> bool {
+        let Some(id) = self.user_id(index) else {
+            return false;
+        };
+        !self
+            .user_ids
+            .iter()
+            .any(|(other, other_id)| *other < index && other_id == id)
+    }
+
+    /// Drops the entry at `index` and everything after it, as when the chat
+    /// goes back to before a message.
+    pub fn cut(&mut self, index: usize) {
+        if index >= self.entries.len() {
+            return;
+        }
+        self.entries.truncate(index);
+        self.by_id.retain(|_, at| *at < index);
+        self.user_ids.retain(|at, _| *at < index);
+        self.working = false;
+        self.touch(index);
     }
 
     pub fn apply(&mut self, update: Update) {
         match update {
-            Update::Session { .. } | Update::Title(_) | Update::Usage { .. } | Update::RetryLater => {}
+            Update::Session { .. }
+            | Update::Title(_)
+            | Update::Usage { .. }
+            | Update::RetryLater
+            | Update::FilesSince { .. }
+            | Update::Rewound(_) => {}
+            Update::UserId(id) => {
+                // The latest of the person's messages, if it has no id yet.
+                let latest = self
+                    .entries
+                    .iter()
+                    .rposition(|entry| matches!(entry, Entry::User(_)));
+                if let Some(index) = latest {
+                    self.user_ids.entry(index).or_insert(id);
+                }
+            }
             Update::User(text) => {
                 self.push(None, Entry::User(text));
             }
@@ -931,7 +1010,7 @@ mod tests {
     #[test]
     fn replies_stream_in_and_are_replaced_by_their_final_text() {
         let mut transcript = Transcript::default();
-        transcript.add_user("hi");
+        transcript.add_user("hi", None);
         transcript.apply(Update::TextDelta {
             id: "a".into(),
             text: "Hel".into(),
@@ -1152,5 +1231,24 @@ mod tests {
         let before = out.len();
         push_capped(&mut out, "more");
         assert_eq!(out.len(), before);
+    }
+
+    #[test]
+    fn going_back_drops_a_message_and_all_that_came_after() {
+        let mut transcript = Transcript::default();
+        transcript.add_user("one", Some("u1".into()));
+        transcript.apply(Update::Text { id: "r1".into(), text: "Reply one".into() });
+        transcript.add_user("two", Some("u2".into()));
+        transcript.apply(Update::TurnStarted);
+        transcript.apply(Update::Text { id: "r2".into(), text: "Reply two".into() });
+        assert_eq!(transcript.last_user_id(), Some("u2"));
+
+        transcript.cut(2);
+        assert_eq!(transcript.entries.len(), 2);
+        assert!(!transcript.working);
+        assert_eq!(transcript.last_user_id(), Some("u1"));
+        // A reply with an id that was dropped starts afresh.
+        transcript.apply(Update::Text { id: "r2".into(), text: "New".into() });
+        assert!(matches!(&transcript.entries[2], Entry::Text(text) if text.text == "New"));
     }
 }

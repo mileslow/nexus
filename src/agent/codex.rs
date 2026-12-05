@@ -29,6 +29,8 @@ enum Sent {
     Thread,
     History,
     Turn,
+    /// Going back to before one of the person's messages.
+    Revert,
     Other,
 }
 
@@ -54,6 +56,8 @@ pub struct Codex {
     waiting: HashMap<String, Waiting>,
     /// How many times the thread has been asked to open.
     open_attempts: u32,
+    /// The past turn whose messages are being read, which names them.
+    history_turn: Option<String>,
 }
 
 /// How many times to ask for a thread that another program still has open,
@@ -72,6 +76,7 @@ impl Codex {
             queued: Vec::new(),
             waiting: HashMap::new(),
             open_attempts: 0,
+            history_turn: None,
         }
     }
 
@@ -139,6 +144,19 @@ impl Codex {
         vec![line]
     }
 
+    /// Goes back to before the turn `turn` began, dropping it and every
+    /// turn after. The files are left as they are.
+    pub fn rewind(&mut self, turn: &str) -> Vec<String> {
+        let Some(thread) = self.thread.clone() else {
+            return Vec::new();
+        };
+        vec![self.request(
+            "thread/revert",
+            json!({"threadId": thread, "beforeTurnId": turn}),
+            Sent::Revert,
+        )]
+    }
+
     pub fn interrupt(&mut self) -> Vec<String> {
         match (self.thread.clone(), self.turn.clone()) {
             (Some(thread), Some(turn)) => vec![self.request(
@@ -197,6 +215,10 @@ impl Codex {
             // Another program is still letting go of the chat.
             if kind == Sent::Thread && text.contains("active writer") && self.open_attempts < OPEN_ATTEMPTS {
                 updates.push(Update::RetryLater);
+                return;
+            }
+            if kind == Sent::Revert {
+                updates.push(Update::Rewound(Err(text.to_string())));
                 return;
             }
             updates.push(Update::Notice {
@@ -262,6 +284,7 @@ impl Codex {
                 }
                 // They come newest first.
                 for turn in turns.into_iter().flatten().rev() {
+                    self.history_turn = turn.get("id").and_then(Value::as_str).map(str::to_owned);
                     for item in turn.get("items").and_then(Value::as_array).into_iter().flatten() {
                         self.item(item, true, true, updates);
                     }
@@ -269,12 +292,18 @@ impl Codex {
                         updates.push(Update::TurnEnded(turn_end(turn)));
                     }
                 }
+                self.history_turn = None;
                 replies.extend(self.flush_queued());
             }
             Sent::Turn => {
                 if let Some(turn) = result.pointer("/turn/id").and_then(Value::as_str) {
                     self.turn = Some(turn.to_string());
+                    updates.push(Update::UserId(turn.to_string()));
                 }
+            }
+            Sent::Revert => {
+                self.turn = None;
+                updates.push(Update::Rewound(Ok(())));
             }
             Sent::Other => {}
         }
@@ -295,6 +324,9 @@ impl Codex {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
                 updates.push(Update::TurnStarted);
+                if let Some(turn) = &self.turn {
+                    updates.push(Update::UserId(turn.clone()));
+                }
             }
             "turn/completed" => {
                 self.turn = None;
@@ -425,6 +457,9 @@ impl Codex {
                 let text = text.join("\n");
                 if !text.trim().is_empty() {
                     updates.push(Update::User(text));
+                    if let Some(turn) = &self.history_turn {
+                        updates.push(Update::UserId(turn.clone()));
+                    }
                 }
             }
             "agentMessage" if done => updates.push(Update::Text {
@@ -781,6 +816,56 @@ mod tests {
         ));
     }
 
+    /// A Codex whose thread `th` is open.
+    fn with_thread() -> Codex {
+        let mut codex = Codex::new(PathBuf::from("/work"), None);
+        codex.thread = Some("th".into());
+        codex
+    }
+
+    #[test]
+    fn going_back_reverts_the_thread_to_before_a_turn() {
+        let mut codex = with_thread();
+        let sent = sent(&codex.rewind("turn2")[0]);
+        assert_eq!(sent["method"], "thread/revert");
+        assert_eq!(sent["params"], json!({"threadId": "th", "beforeTurnId": "turn2"}));
+        let id = sent["id"].as_u64().unwrap();
+        let (updates, _) = codex.read_line(&json!({"id": id, "result": {"thread": {"id": "th"}}}).to_string());
+        assert_eq!(updates, [Update::Rewound(Ok(()))]);
+
+        // A refusal comes back as one, not as a notice in the chat.
+        let id = sent_id(&codex.rewind("turn1")[0]);
+        let refusal = json!({"id": id, "error": {"code": -32600, "message": "no such turn"}});
+        let (updates, _) = codex.read_line(&refusal.to_string());
+        assert_eq!(updates, [Update::Rewound(Err("no such turn".into()))]);
+    }
+
+    fn sent_id(line: &str) -> u64 {
+        sent(line)["id"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn each_message_is_named_by_the_turn_it_started() {
+        let mut codex = with_thread();
+        let mut transcript = Transcript::default();
+        transcript.add_user("first", None);
+        let id = sent_id(&codex.send("first")[0]);
+        let started = json!({"id": id, "result": {"turn": {"id": "turn1"}}});
+        for update in codex.read_line(&started.to_string()).0 {
+            transcript.apply(update);
+        }
+        // Said while that turn works: it joins the turn, so going back to it
+        // alone cannot be done.
+        transcript.add_user("also", None);
+        let (updates, _) = codex.read_line(r#"{"method":"turn/started","params":{"threadId":"th","turn":{"id":"turn1"}}}"#);
+        for update in updates {
+            transcript.apply(update);
+        }
+        assert_eq!(transcript.user_id(0), Some("turn1"));
+        assert!(transcript.can_edit(0));
+        assert!(!transcript.can_edit(1));
+    }
+
     #[test]
     fn the_handshake_starts_a_thread_then_sends_what_waited() {
         let mut codex = Codex::new(PathBuf::from("/work"), None);
@@ -862,7 +947,7 @@ mod tests {
             r#"{"method":"turn/completed","params":{"threadId":"th","turn":{"id":"turn1","status":"completed","durationMs":8335,"error":null}}}"#,
         ];
         let mut transcript = Transcript::default();
-        transcript.add_user("hi");
+        transcript.add_user("hi", None);
         for line in lines {
             for update in codex.read_line(line).0 {
                 transcript.apply(update);

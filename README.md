@@ -21,24 +21,29 @@ searchable list.
   showing whether it is working, finished while you were elsewhere, or rang
   the bell. `⌘1`–`⌘9` jump straight to one. (Shortcuts are written here as
   on a Mac; [Keys](#keys) lists the Windows ones.)
-- **Chats as pages.** A Claude Code or Codex tab opens as a page rather than
-  a terminal. The real CLI still runs underneath (`claude -p` with stream-json,
-  `codex app-server`), but its work is drawn the way Cursor shows it:
-  messages as text, thinking folded into a "Thought for 12s" line, each edit
-  as a card with its `+N −M` count and the changed lines in green and red,
-  commands with their output, to-do lists, and permission questions you
-  answer with a click. The files changed so far sit above the box you type
-  in. Pages take their colors from the theme, on flat brushed-metal plates.
-  `Return` sends, `⇧Return` starts a new line and `Esc` stops the agent.
-  A scroll bar down the page's right edge shows where you are in the whole
-  chat; drag it, or press beside it to jump there. Clicking anywhere in the
-  page, or coming back to its window, puts the cursor in the box. A ring in
-  the box's corner fills as the chat's context is used up, turning yellow at
-  three quarters and red at nine tenths; pointing at it gives the exact tokens
-  used and left. Claude Code is asked how full the context is when the chat
-  starts and after each turn, so a resumed chat shows it at once.
-  Right-clicking the tab swaps the page for the CLI in a terminal on the same
-  chat, and **Open as Chat** swaps back.
+- **Chats as pages.** A Claude Code or Codex tab opens as a page rather than a
+  terminal. The real CLI still runs underneath (`claude -p` with stream-json,
+  `codex app-server`), but its work is drawn the way Cursor shows it: messages
+  as text, thinking folded into a "Thought for 12s" line, each edit as a card
+  with its `+N −M` count and the changed lines in green and red, commands with
+  their output, to-do lists, and permission questions you answer with a click.
+  The files changed so far sit above the box you type in. Pages take their
+  colors from the theme, on flat brushed-metal plates. `Return` sends and
+  `⇧Return` starts a new line. While the agent works, a stop button sits in
+  the box's corner; it, `Esc` and `⌃C` stop the agent. Click one of your
+  earlier messages to change it, as in Cursor: `Return` sends the new text in
+  its place, and the agent goes back to before the original, forgetting it and
+  everything after. If Claude Code changed files since, it asks first whether
+  to put them back as they were; Codex keeps the files as they are. A scroll
+  bar down the page's right edge shows where you are in the whole chat; drag
+  it, or press beside it to jump there. Clicking anywhere in the page, or
+  coming back to its window, puts the cursor in the box. A ring in the box's
+  corner fills as the chat's context is used up, turning yellow at three
+  quarters and red at nine tenths; pointing at it gives the exact tokens used
+  and left. Claude Code is asked how full the context is when the chat starts
+  and after each turn, so a resumed chat shows it at once. Right-clicking the
+  tab swaps the page for the CLI in a terminal on the same chat, and **Open as
+  Chat** swaps back.
 - **Look over a chat's changes.** Click a file the chat changed, or
   **Review** beside the changed files, and it opens beside the chat with
   the chat's work marked in it, as Cursor shows an agent's: compared with
@@ -252,7 +257,7 @@ for Windows. The Windows installer is described in
 | `⌘Z` / `⌘⇧Z` / `⌘X` / `⌘V` | `Ctrl+Z` / `Ctrl+Y` / `Ctrl+X` / `Ctrl+V` | In a Markdown file being edited: undo / redo / cut / paste |
 | `⇧PageUp` / `⇧PageDown` | same | Scroll back through terminal history |
 | `⇧Enter` | same | Insert a newline in an agent prompt |
-| `Esc` | same | In a chat page: stop the agent |
+| `Esc` or `⌃C` | `Esc`, or `Ctrl+C` with nothing selected | In a chat page: stop the agent |
 | `⌃⌫` or `⌥⌫` / `⌃⌦` or `⌥⌦` | `Ctrl+Backspace` / `Ctrl+Delete` | In a text box (a chat's message box, a search field): delete the word before / after the cursor |
 | `⌘⌫` or `⌃U` | `Ctrl+U` | In a text box: delete to the start of the line |
 | Right-click a terminal | same | Copy the selected text, split up / right / down / left, or close it; on a file path, show it in Finder (Explorer on Windows) or copy the path |

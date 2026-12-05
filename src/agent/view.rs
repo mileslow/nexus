@@ -16,7 +16,7 @@ use gpui::{
     AnimationExt as _, AnyElement, App, ClipboardItem, Context, Entity, EventEmitter,
     ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, ListAlignment, ListState,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, SharedString,
-    StyledText, Task, WeakEntity, Window,
+    StyledText, Subscription, Task, WeakEntity, Window,
 };
 
 use super::claude::{self, Claude};
@@ -24,8 +24,8 @@ use super::codex::{self, Codex};
 use super::process::{self, Output, Process};
 use super::style::{self, CONTENT_WIDTH};
 use super::transcript::{
-    Answer, Ask, Entry, FileEdits, LineKind, Thinking, TodoState, Tool, ToolKind, ToolStatus,
-    Transcript, TurnEnd, Update,
+    Answer, Ask, Entry, FileEdits, FilesSince, LineKind, Thinking, TodoState, Tool, ToolKind,
+    ToolStatus, Transcript, TurnEnd, Update,
 };
 use crate::assets::icon;
 use crate::file_tree::DraggedPath;
@@ -36,10 +36,10 @@ use crate::scrollbar::ListScrollbar;
 use crate::selection::{self, Place, Selection};
 use crate::sessions::Agent;
 use crate::terminal::{dropped_path_text, Status};
-use crate::text_input::{TextInput, TextInputEvent};
+use crate::text_input::{self, TextInput, TextInputEvent};
 use crate::theme;
 
-actions!(agent_view, [CopySelection]);
+actions!(agent_view, [CopySelection, Interrupt]);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(
@@ -47,6 +47,11 @@ pub fn bind_keys(cx: &mut App) {
         CopySelection,
         Some("AgentTranscript"),
     )]);
+    // Elsewhere `Ctrl-C` copies; there it stops the agent when nothing is
+    // selected to copy.
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([KeyBinding::new("ctrl-c", Interrupt, Some("AgentView"))]);
+    }
 }
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -60,6 +65,68 @@ const DIFF_PREVIEW_LINES: usize = 10;
 const LIVE_OUTPUT_LINES: usize = 5;
 /// How long to wait before asking again for what the agent refused for now.
 const RETRY_AFTER: Duration = Duration::from_millis(500);
+
+/// One of the person's earlier messages being changed.
+struct Editing {
+    entry: usize,
+    /// The agent's id for the message.
+    message: String,
+    input: Entity<TextInput>,
+    /// What going back would undo in the files.
+    files: Preview,
+    /// Asking whether to put the files back before sending.
+    asking: bool,
+    /// Sent before the agent said what it would undo in the files.
+    submitted: bool,
+    _subscription: Subscription,
+}
+
+/// What a trial run said going back would undo in the files.
+enum Preview {
+    Waiting,
+    /// The files changed since, or None when none did or they cannot be put
+    /// back.
+    Ready(Option<FilesSince>),
+}
+
+/// A changed message waiting for the agent to go back to before the
+/// original.
+struct PendingEdit {
+    entry: usize,
+    message: String,
+    text: String,
+    /// Whether to put the files back too.
+    revert: bool,
+    /// Whether the agent has been asked yet; it is not while a turn it was
+    /// told to stop is still ending.
+    asked: bool,
+}
+
+/// A new id for a message, in the form Claude Code expects: a random
+/// (version 4) UUID. Uniqueness is all that matters, so the standard
+/// library's randomly keyed hasher stands in for a random source.
+fn new_message_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static NEXT_MESSAGE: AtomicUsize = AtomicUsize::new(0);
+    let state = std::collections::hash_map::RandomState::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_nanos())
+        .unwrap_or(0);
+    let count = NEXT_MESSAGE.fetch_add(1, Ordering::Relaxed);
+    let mut bytes = [0u8; 16];
+    for (half, chunk) in bytes.chunks_mut(8).enumerate() {
+        let mut hasher = state.build_hasher();
+        hasher.write_usize(half);
+        hasher.write_u128(now);
+        hasher.write_usize(count);
+        chunk.copy_from_slice(&hasher.finish().to_le_bytes());
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+}
 
 pub struct AgentOptions {
     pub agent: Agent,
@@ -89,10 +156,35 @@ impl Protocol {
         }
     }
 
-    fn send(&mut self, text: &str) -> Vec<String> {
+    /// Sends a message. Claude Code is told the message's id, `id`; Codex
+    /// names it by the turn it starts.
+    fn send(&mut self, text: &str, id: &str) -> Vec<String> {
         match self {
-            Protocol::Claude(claude) => claude.send(text),
+            Protocol::Claude(claude) => claude.send(text, id),
             Protocol::Codex(codex) => codex.send(text),
+        }
+    }
+
+    /// Whether a message's id is the one Nexus sends with it.
+    fn names_messages(&self) -> bool {
+        matches!(self, Protocol::Claude(_))
+    }
+
+    /// Asks what going back to before `message` would undo in the files.
+    /// Codex cannot put files back, so it is not asked.
+    fn preview_files(&mut self, message: &str) -> Vec<String> {
+        match self {
+            Protocol::Claude(claude) => claude.preview_files(message),
+            Protocol::Codex(_) => Vec::new(),
+        }
+    }
+
+    /// Goes back to before `message`, and first puts the files back as they
+    /// were then if `files`.
+    fn rewind(&mut self, message: &str, last_seen: Option<&str>, files: bool) -> Vec<String> {
+        match self {
+            Protocol::Claude(claude) => claude.rewind(message, last_seen, files),
+            Protocol::Codex(codex) => codex.rewind(message),
         }
     }
 
@@ -156,11 +248,18 @@ pub struct AgentView {
     protocol: Protocol,
     process: Option<Process>,
     state: State,
-    /// Messages typed before the agent was running.
-    unsent: Vec<String>,
+    /// Messages typed before the agent was running, with their ids.
+    unsent: Vec<(String, String)>,
     /// Messages sent to an agent that has said nothing yet, to send again
     /// if it turns out it could not start.
-    unheard: Vec<String>,
+    unheard: Vec<(String, String)>,
+    /// One of the person's earlier messages being changed.
+    editing: Option<Editing>,
+    /// A changed message waiting for the agent to go back to before the
+    /// original.
+    pending_edit: Option<PendingEdit>,
+    /// The message box is to take the cursor when next drawn.
+    refocus: bool,
     /// Whether the running agent has said anything yet.
     heard: bool,
     /// Whether to ask Claude Code for its thinking, which an older version
@@ -235,6 +334,9 @@ impl AgentView {
             state: State::Starting,
             unsent: Vec::new(),
             unheard: Vec::new(),
+            editing: None,
+            pending_edit: None,
+            refocus: false,
             heard: false,
             thinking_summaries: true,
             status: Status::Idle,
@@ -352,11 +454,11 @@ impl AgentView {
             process.send(line);
         }
         self.heard = false;
-        for text in std::mem::take(&mut self.unsent) {
-            for line in self.protocol.send(&text) {
+        for (text, id) in std::mem::take(&mut self.unsent) {
+            for line in self.protocol.send(&text, &id) {
                 process.send(line);
             }
-            self.unheard.push(text);
+            self.unheard.push((text, id));
         }
         self.process = Some(process);
         self.state = State::Running;
@@ -415,6 +517,23 @@ impl AgentView {
                         }));
                     }
                     self.state = State::Exited(message);
+                    // A changed message waiting on the agent goes back to
+                    // the message box, and one still open no longer waits
+                    // to hear about the files.
+                    if let Some(pending) = self.pending_edit.take() {
+                        self.edit_failed(pending, "the agent stopped running".into(), cx);
+                    }
+                    let submitted = self
+                        .editing
+                        .as_mut()
+                        .filter(|editing| matches!(editing.files, Preview::Waiting))
+                        .map(|editing| {
+                            editing.files = Preview::Ready(None);
+                            std::mem::take(&mut editing.submitted)
+                        });
+                    if submitted == Some(true) {
+                        self.submit_edit(cx);
+                    }
                 }
             }
         }
@@ -424,7 +543,26 @@ impl AgentView {
     }
 
     fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
+        let turn_ended = matches!(update, Update::TurnEnded(_));
         match &update {
+            Update::FilesSince { message, files } => {
+                let answered = self.editing.as_mut().filter(|editing| editing.message == *message).map(|editing| {
+                    editing.files = Preview::Ready(files.clone());
+                    (editing.entry, std::mem::take(&mut editing.submitted))
+                });
+                if let Some((entry, submitted)) = answered {
+                    self.refresh_entry(entry);
+                    // It was sent while the answer was on its way.
+                    if submitted {
+                        self.submit_edit(cx);
+                    }
+                    cx.notify();
+                }
+            }
+            Update::Rewound(result) => {
+                self.rewound(result.clone(), cx);
+                return;
+            }
             Update::Session { id, .. } => {
                 self.session_id = Some(id.clone());
                 cx.emit(AgentEvent::TitleChanged);
@@ -455,6 +593,10 @@ impl AgentView {
             _ => {}
         }
         self.transcript.apply(update);
+        // A changed message waits for the turn it stopped to end.
+        if turn_ended && self.pending_edit.is_some() {
+            self.go_back(cx);
+        }
     }
 
     /// Tells the list which rows changed: those from `from` on, and always
@@ -473,27 +615,35 @@ impl AgentView {
             return;
         }
         self.composer.update(cx, |composer, cx| composer.clear(cx));
+        self.send_message(text, cx);
+        window.focus(&self.composer.focus_handle(cx));
+    }
+
+    /// Shows a message and sends it, or holds it until the agent runs.
+    fn send_message(&mut self, text: String, cx: &mut Context<Self>) {
         let first = !self
             .transcript
             .entries
             .iter()
             .any(|entry| matches!(entry, Entry::User(_)));
-        self.transcript.add_user(&text);
+        let id = new_message_id();
+        let named = self.protocol.names_messages().then(|| id.clone());
+        self.transcript.add_user(&text, named);
         self.transcript.apply(Update::TurnStarted);
         match (&self.process, &self.state) {
             (Some(process), _) => {
-                for line in self.protocol.send(&text) {
+                for line in self.protocol.send(&text, &id) {
                     process.send(line);
                 }
                 if !self.heard {
-                    self.unheard.push(text);
+                    self.unheard.push((text, id));
                 }
             }
             (None, State::Exited(_)) => {
-                self.unsent.push(text);
+                self.unsent.push((text, id));
                 self.restart(cx);
             }
-            (None, _) => self.unsent.push(text),
+            (None, _) => self.unsent.push((text, id)),
         }
         // What was just said is shown, wherever the list was scrolled to.
         self.transcript.take_dirty();
@@ -502,8 +652,209 @@ impl AgentView {
         if first {
             cx.emit(AgentEvent::TitleChanged);
         }
+        cx.notify();
+    }
+
+    // ---- changing an earlier message -------------------------------------
+
+    /// Opens the person's message at `entry` to be changed and sent again
+    /// in its place.
+    fn start_edit(&mut self, entry: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_edit(entry) {
+            return;
+        }
+        let (Some(Entry::User(text)), Some(message)) = (
+            self.transcript.entries.get(entry),
+            self.transcript.user_id(entry).map(str::to_owned),
+        ) else {
+            return;
+        };
+        let text = text.clone();
+        let input = cx.new(|cx| {
+            let mut input = TextInput::multiline("", cx);
+            input.insert(&text, cx);
+            input
+        });
+        let subscription = cx.subscribe_in(&input, window, |this, _, event: &TextInputEvent, window, cx| {
+            match event {
+                TextInputEvent::Submit => {
+                    this.submit_edit(cx);
+                    this.focus_after_edit(window, cx);
+                }
+                TextInputEvent::Cancel => this.cancel_edit(window, cx),
+                _ => {}
+            }
+        });
+        window.focus(&input.focus_handle(cx));
+        let preview = self.protocol.preview_files(&message);
+        let files = if preview.is_empty() {
+            Preview::Ready(None)
+        } else {
+            self.send_lines(preview);
+            Preview::Waiting
+        };
+        if let Some(previous) = self.editing.replace(Editing {
+            entry,
+            message,
+            input,
+            files,
+            asking: false,
+            submitted: false,
+            _subscription: subscription,
+        }) {
+            self.refresh_entry(previous.entry);
+        }
+        self.selection.clear();
+        self.refresh_entry(entry);
+        cx.notify();
+    }
+
+    /// Whether the person's message at `entry` can be changed now: the agent
+    /// is running to go back to before it, and is not already going back.
+    fn can_edit(&self, entry: usize) -> bool {
+        self.process.is_some() && self.pending_edit.is_none() && self.transcript.can_edit(entry)
+    }
+
+    fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editing) = self.editing.take() {
+            self.refresh_entry(editing.entry);
+        }
         window.focus(&self.composer.focus_handle(cx));
         cx.notify();
+    }
+
+    /// The changed message was sent: asks about the files first if later
+    /// turns changed any, and waits for the agent to say if it does not
+    /// know yet.
+    fn submit_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(editing) = self.editing.as_mut() else {
+            return;
+        };
+        if editing.input.read(cx).text().trim().is_empty() || editing.asking {
+            return;
+        }
+        match &editing.files {
+            Preview::Waiting => editing.submitted = true,
+            Preview::Ready(Some(_)) => {
+                editing.asking = true;
+                let entry = editing.entry;
+                self.refresh_entry(entry);
+            }
+            Preview::Ready(None) => self.send_edit(false, cx),
+        }
+        cx.notify();
+    }
+
+    /// Once the box is gone, the cursor goes back to the message box.
+    fn focus_after_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.is_none() {
+            window.focus(&self.composer.focus_handle(cx));
+        }
+    }
+
+    /// Sends the changed message in place of the original, putting the
+    /// files back first if `revert`: stops the agent if it is working,
+    /// then asks it to go back to before the original.
+    fn send_edit(&mut self, revert: bool, cx: &mut Context<Self>) {
+        let Some(editing) = self.editing.take() else {
+            return;
+        };
+        let text = editing.input.read(cx).text().trim().to_string();
+        if text.is_empty() {
+            self.editing = Some(editing);
+            return;
+        }
+        self.refresh_entry(editing.entry);
+        self.pending_edit = Some(PendingEdit {
+            entry: editing.entry,
+            message: editing.message,
+            text,
+            revert,
+            asked: false,
+        });
+        self.refocus = true;
+        if self.transcript.working {
+            self.stop(cx);
+        } else {
+            self.go_back(cx);
+        }
+        cx.notify();
+    }
+
+    /// Asks the agent to go back to before the message being replaced.
+    fn go_back(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_edit.as_mut().filter(|pending| !pending.asked) else {
+            return;
+        };
+        let Some(process) = &self.process else {
+            let pending = self.pending_edit.take().expect("checked above");
+            self.edit_failed(pending, "the agent isn't running".into(), cx);
+            return;
+        };
+        pending.asked = true;
+        let last_seen = self.transcript.last_user_id().map(str::to_owned);
+        for line in self.protocol.rewind(&pending.message, last_seen.as_deref(), pending.revert) {
+            process.send(line);
+        }
+    }
+
+    /// The agent answered about going back: the chat is cut there and the
+    /// changed message sent, or the person is told why not.
+    fn rewound(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_edit.take() else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                self.cut(pending.entry);
+                self.send_message(pending.text, cx);
+            }
+            Err(why) => self.edit_failed(pending, why, cx),
+        }
+    }
+
+    /// Says why a changed message was not sent, and keeps its text in the
+    /// message box so it is not lost.
+    fn edit_failed(&mut self, pending: PendingEdit, why: String, cx: &mut Context<Self>) {
+        self.transcript.apply(Update::Notice {
+            error: true,
+            text: format!("Couldn't go back to that message: {why}. Your changed message is in the box below."),
+        });
+        if self.composer.read(cx).text().trim().is_empty() {
+            self.composer.update(cx, |composer, cx| composer.insert(&pending.text, cx));
+        }
+        self.refresh_entry(pending.entry);
+        let dirty = self.transcript.take_dirty();
+        self.sync_list(dirty);
+        cx.notify();
+    }
+
+    /// Drops the entry at `entry` and everything after it.
+    fn cut(&mut self, entry: usize) {
+        self.transcript.cut(entry);
+        self.transcript.take_dirty();
+        self.opened.retain(|at| *at < entry);
+        self.closed.retain(|at| *at < entry);
+        self.documents.retain(|at, _| *at < entry);
+        self.picks.clear();
+        self.selection.clear();
+        self.list.reset(self.transcript.entries.len() + 1);
+    }
+
+    /// Draws an entry again, as at a different height.
+    fn refresh_entry(&mut self, entry: usize) {
+        if entry < self.list.item_count() {
+            self.list.splice(entry..entry + 1, 1);
+            self.scrollbar.rows_changed();
+        }
+    }
+
+    fn send_lines(&self, lines: Vec<String>) {
+        if let Some(process) = &self.process {
+            for line in lines {
+                process.send(line);
+            }
+        }
     }
 
     /// Starts the agent again, carrying on with the same chat.
@@ -700,8 +1051,17 @@ impl AgentView {
     }
 
     fn copy(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = self.selected_text() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        match self.selected_text() {
+            Some(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            None => self.copy_nothing(cx),
+        }
+    }
+
+    /// Off macOS, `Ctrl-C` with nothing selected to copy stops the agent,
+    /// as it would in a terminal.
+    fn copy_nothing(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(target_os = "macos") {
+            self.stop(cx);
         }
     }
 
@@ -739,7 +1099,7 @@ impl AgentView {
             return self.render_footer_row(cx);
         };
         let body = match entry {
-            Entry::User(text) => self.render_user(index, &text),
+            Entry::User(text) => self.render_user(index, &text, cx),
             Entry::Text(text) => {
                 let document = self.document(index, &text.text, text.streaming);
                 div()
@@ -765,13 +1125,128 @@ impl AgentView {
         centered(body)
     }
 
-    fn render_user(&self, index: usize, text: &str) -> AnyElement {
+    fn render_user(&self, index: usize, text: &str, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(editing) = self.editing.as_ref().filter(|editing| editing.entry == index) {
+            return self.render_edit(index, editing, cx);
+        }
+        let editable = self.can_edit(index);
+        let going_back = self.pending_edit.as_ref().is_some_and(|pending| pending.entry == index);
         let text: SharedString = text.to_string().into();
         let styled = StyledText::new(text.clone());
         div()
             .w_full()
             .pt(px(if index == 0 { 18. } else { 22. }))
             .pb(px(2.))
+            .child(
+                div()
+                    .id(("user", index))
+                    .group("user-message")
+                    .relative()
+                    .w_full()
+                    .px(px(12.))
+                    .when(editable, |bubble| bubble.pr(px(34.)))
+                    .py(px(9.))
+                    .rounded(px(style::RADIUS))
+                    .bg(style::surface())
+                    .border_1()
+                    .border_color(style::edge())
+                    .text_color(theme::text())
+                    .when(going_back, |bubble| bubble.opacity(0.55))
+                    .child(style::brushed_all(style::RADIUS - 1.))
+                    .child(self.selection.text(index * ROWS_PER_ENTRY, 0, text, styled))
+                    .when(editable, |bubble| {
+                        bubble
+                            .hover(|style| style.border_color(theme::border_strong()))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(7.))
+                                    .right(px(7.))
+                                    .size(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(style::BUTTON_RADIUS))
+                                    .invisible()
+                                    .group_hover("user-message", |style| style.visible())
+                                    .child(icon("pencil", px(12.), theme::text_muted())),
+                            )
+                            // A click, not a drag to select, opens it to be
+                            // changed.
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.selection.range().is_none() {
+                                    this.start_edit(index, window, cx);
+                                }
+                            }))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// One of the person's messages, open to be changed.
+    fn render_edit(&self, index: usize, editing: &Editing, cx: &mut Context<Self>) -> AnyElement {
+        let below = match (&editing.files, editing.asking) {
+            (Preview::Ready(Some(files)), true) => {
+                let count = if files.files == 1 {
+                    "1 file".to_string()
+                } else {
+                    format!("{} files", files.files)
+                };
+                div()
+                    .pt(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(style::SMALL_TEXT + 0.5))
+                            .text_color(theme::text_muted())
+                            .child(format!(
+                                "This chat changed {count} after this message (+{} −{}). Put them back as they were before sending?",
+                                files.insertions, files.deletions
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(
+                                primary_button(("edit-revert", index), "Put files back and send", true)
+                                    .on_click(cx.listener(|this, _, _, cx| this.send_edit(true, cx))),
+                            )
+                            .child(
+                                button(("edit-keep", index), "Keep files and send".to_string(), false)
+                                    .on_click(cx.listener(|this, _, _, cx| this.send_edit(false, cx))),
+                            )
+                            .child(
+                                button(("edit-cancel", index), "Cancel".to_string(), false)
+                                    .on_click(cx.listener(|this, _, window, cx| this.cancel_edit(window, cx))),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            _ => div()
+                .pt(px(6.))
+                .text_size(px(style::SMALL_TEXT))
+                .text_color(theme::text_faint())
+                .child(if editing.submitted {
+                    "Checking what this chat changed since…".to_string()
+                } else {
+                    format!(
+                        "{} sends this in place of the original, dropping what came after · Esc cancels",
+                        keys("Return", "Enter")
+                    )
+                })
+                .into_any_element(),
+        };
+        div()
+            .w_full()
+            .pt(px(if index == 0 { 18. } else { 22. }))
+            .pb(px(2.))
+            // Clicks in here are the box's own, not the start of a selection
+            // in the conversation round it.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .relative()
@@ -781,11 +1256,12 @@ impl AgentView {
                     .rounded(px(style::RADIUS))
                     .bg(style::surface())
                     .border_1()
-                    .border_color(style::edge())
+                    .border_color(style::mix(style::edge(), theme::accent(), 0.5))
                     .text_color(theme::text())
                     .child(style::brushed_all(style::RADIUS - 1.))
-                    .child(self.selection.text(index * ROWS_PER_ENTRY, 0, text, styled)),
+                    .child(editing.input.clone()),
             )
+            .child(below)
             .into_any_element()
     }
 
@@ -1734,6 +2210,8 @@ impl AgentView {
     /// The box messages are typed in: Return sends, Esc stops the agent.
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let focused = self.composer.focus_handle(cx).is_focused(window);
+        let working = self.transcript.working;
+        let controls = usize::from(working) + usize::from(self.usage.is_some());
         div()
             .w_full()
             .px(px(12.))
@@ -1754,16 +2232,28 @@ impl AgentView {
                     .child(
                         div()
                             .px(px(12.))
-                            .when(self.usage.is_some(), |field| field.pr(px(34.)))
+                            .when(controls > 0, |field| field.pr(px(10. + 28. * controls as f32)))
                             .py(px(9.))
                             .min_h(px(20.))
                             .text_size(px(style::TEXT_SIZE))
                             .text_color(theme::text())
                             .child(self.composer.clone()),
                     )
-                    .children(self.usage.map(|(tokens, window)| {
-                        render_context(tokens, window, cx.entity().downgrade())
-                    })),
+                    .when(controls > 0, |field| {
+                        field.child(
+                            div()
+                                .absolute()
+                                .right(px(7.))
+                                .bottom(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .when(working, |row| row.child(render_stop(cx)))
+                                .children(self.usage.map(|(tokens, window)| {
+                                    render_context(tokens, window, cx.entity().downgrade())
+                                })),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -1771,6 +2261,9 @@ impl AgentView {
 
 impl Render for AgentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.refocus) {
+            window.focus(&self.composer.focus_handle(cx));
+        }
         // The text is about to say where it is drawn this time.
         self.selection.begin_frame();
         let changed_files = self.render_changed_files(cx);
@@ -1784,6 +2277,10 @@ impl Render for AgentView {
             .text_size(px(style::TEXT_SIZE))
             .line_height(relative(1.55))
             .text_color(theme::text())
+            .key_context("AgentView")
+            .on_action(cx.listener(|this, _: &Interrupt, _, cx| this.stop(cx)))
+            // `Ctrl-C` in a text box with nothing selected comes here.
+            .on_action(cx.listener(|this, _: &text_input::Copy, _, cx| this.copy_nothing(cx)))
             // A click anywhere else in the page, round the message box or on
             // the files it changed, puts the cursor in the message box too.
             .on_mouse_down(
@@ -1866,7 +2363,7 @@ fn prepare(
         Agent::Claude => "Claude Code",
         Agent::Codex => "Codex",
     };
-    let launch = process::locate(program).ok_or_else(|| {
+    let mut launch = process::locate(program).ok_or_else(|| {
         format!("{label} isn't installed, or isn't on your PATH. Install the `{program}` command and restart.")
     })?;
     let history = match (agent, resume, wants_history) {
@@ -1875,6 +2372,14 @@ fn prepare(
         }
         _ => None,
     };
+    if agent == Agent::Claude {
+        // Keeps the files as they were before each message, so changing an
+        // earlier message can put them back. Claude Code started by its
+        // own SDK asks for the same.
+        launch
+            .env
+            .push(("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(), "true".into()));
+    }
     let args = match agent {
         Agent::Claude => claude::arguments(resume, summaries),
         Agent::Codex => codex::arguments(),
@@ -1942,9 +2447,6 @@ fn render_context(tokens: u64, window: Option<u64>, chat: WeakEntity<AgentView>)
     let track = style::edge();
     div()
         .id("context")
-        .absolute()
-        .right(px(7.))
-        .bottom(px(8.))
         .size(px(24.))
         .flex()
         .items_center()
@@ -1991,6 +2493,52 @@ fn render_context(tokens: u64, window: Option<u64>, chat: WeakEntity<AgentView>)
             .size(px(14.)),
         )
         .into_any_element()
+}
+
+/// The button that stops the agent, while it works.
+fn render_stop(cx: &mut Context<AgentView>) -> AnyElement {
+    div()
+        .id("stop")
+        .size(px(24.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(style::BUTTON_RADIUS))
+        .cursor_pointer()
+        .bg(style::inset())
+        .border_1()
+        .border_color(style::edge())
+        .hover(|style| style.border_color(theme::border_strong()))
+        .child(icon("stop", px(10.), theme::text()))
+        .tooltip(|_, cx| {
+            let keys = keys("Esc or ⌃C", "Esc or Ctrl+C");
+            cx.new(|_| TextTip(format!("Stop · {keys}").into())).into()
+        })
+        .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+        .into_any_element()
+}
+
+/// A tooltip holding a line of text.
+struct TextTip(SharedString);
+
+impl Render for TextTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .relative()
+            .mb(px(6.))
+            .px(px(9.))
+            .py(px(5.))
+            .rounded(px(style::RADIUS))
+            .bg(style::surface())
+            .border_1()
+            .border_color(style::edge())
+            .font_family(theme::UI_FONT)
+            .text_size(px(style::SMALL_TEXT))
+            .text_color(theme::text())
+            .child(style::brushed_all(style::RADIUS - 1.))
+            .child(self.0.clone())
+    }
 }
 
 /// What pointing at the context ring shows: the chat's counts as they are
@@ -2429,6 +2977,17 @@ mod tests {
     fn paths_split_into_name_and_folder() {
         assert_eq!(split_path("src/agent/view.rs"), ("view.rs".into(), "src/agent".into()));
         assert_eq!(split_path("README.md"), ("README.md".into(), String::new()));
+    }
+
+    #[test]
+    fn message_ids_are_random_uuids() {
+        let id = new_message_id();
+        let parts: Vec<&str> = id.split('-').collect();
+        assert_eq!(parts.iter().map(|part| part.len()).collect::<Vec<_>>(), [8, 4, 4, 4, 12]);
+        assert!(parts[2].starts_with('4'), "{id}");
+        assert!("89ab".contains(&parts[3][..1]), "{id}");
+        let many: HashSet<String> = (0..1000).map(|_| new_message_id()).collect();
+        assert_eq!(many.len(), 1000);
     }
 
     #[test]
