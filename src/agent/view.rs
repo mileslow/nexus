@@ -32,6 +32,7 @@ use crate::file_tree::DraggedPath;
 use crate::links::LinkTarget;
 use crate::markdown::{self, Document};
 use crate::platform::keys;
+use crate::scrollbar::ListScrollbar;
 use crate::selection::{self, Place, Selection};
 use crate::sessions::Agent;
 use crate::terminal::{dropped_path_text, Status};
@@ -150,6 +151,7 @@ pub struct AgentView {
     focus_handle: FocusHandle,
     composer: Entity<TextInput>,
     list: ListState,
+    scrollbar: ListScrollbar,
     transcript: Transcript,
     protocol: Protocol,
     process: Option<Process>,
@@ -214,6 +216,8 @@ impl AgentView {
             Agent::Claude => Protocol::Claude(Claude::new(options.cwd.clone())),
             Agent::Codex => Protocol::Codex(Codex::new(options.cwd.clone(), options.resume.clone())),
         };
+        let list = ListState::new(1, ListAlignment::Bottom, px(800.));
+        let scrollbar = ListScrollbar::new(&list);
         let mut this = AgentView {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             agent: options.agent,
@@ -223,7 +227,8 @@ impl AgentView {
             usage: None,
             focus_handle: cx.focus_handle(),
             composer,
-            list: ListState::new(1, ListAlignment::Bottom, px(800.)),
+            list,
+            scrollbar,
             transcript: Transcript::default(),
             protocol,
             process: None,
@@ -459,6 +464,7 @@ impl AgentView {
         let old = self.list.item_count();
         let from = from.unwrap_or(count - 1).min(old.saturating_sub(1)).min(count - 1);
         self.list.splice(from..old, count - from);
+        self.scrollbar.rows_changed();
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -562,6 +568,7 @@ impl AgentView {
             (None, _) => picks.push((question, option)),
         }
         self.list.splice(0..self.list.item_count(), self.transcript.entries.len() + 1);
+        self.scrollbar.rows_changed();
         cx.notify();
     }
 
@@ -576,6 +583,7 @@ impl AgentView {
         }
         if entry < self.transcript.entries.len() {
             self.list.splice(entry..entry + 1, 1);
+            self.scrollbar.rows_changed();
         }
         cx.notify();
     }
@@ -1808,13 +1816,15 @@ impl Render for AgentView {
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                     .on_mouse_move(cx.listener(Self::on_mouse_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                    .relative()
                     .child(
                         gpui::list(
                             self.list.clone(),
                             cx.processor(|this, index: usize, _window, cx| this.render_row(index, cx)),
                         )
                         .size_full(),
-                    ),
+                    )
+                    .child(self.scrollbar.render()),
             )
             .child(
                 // A column, so the box below is laid out knowing its width:

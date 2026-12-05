@@ -24,6 +24,7 @@ mod pane;
 mod platform;
 mod selection;
 mod session_list;
+mod scrollbar;
 mod sessions;
 mod terminal;
 mod text_input;
