@@ -118,9 +118,10 @@ pub fn on_accent() -> Rgba {
     on(theme::accent())
 }
 
-/// The light themes' accents are deep blues (about 0.15 to 0.24) and read
-/// best with white on them, though the usual contrast formula prefers
-/// black; the dark themes' are pale (0.34 and up) and want black.
+/// The light themes' accents are deep (about 0.1 to 0.24) and read best
+/// with white on them, though the usual contrast formula prefers black;
+/// most dark themes' are pale (0.33 and up) and want black. The Owlet
+/// family's purple is deep (about 0.18) and takes white.
 fn on(background: Rgba) -> Rgba {
     if relative_luminance(background) > 0.3 {
         BLACK
@@ -321,11 +322,18 @@ mod tests {
             b: (value & 0xff) as f32 / 255.,
             a: 1.,
         };
-        // Every light theme's accent takes white, every dark theme's black.
-        for deep in [0x268bd2, 0x0969da, 0x1e66f5] {
+        // Every light theme's accent takes white, as does Owlet's purple;
+        // the other dark themes' take black.
+        for deep in [
+            0x268bd2, 0x0969da, 0x1e66f5, 0x8662cf, 0xb5532e, 0x3b5bdb, 0xd22d2d, 0x1f7a7a, 0x2f6e5a,
+            0x7048c8,
+        ] {
             assert_eq!(on(hex(deep)), WHITE, "{deep:06x}");
         }
-        for pale in [0x6ea8fe, 0x7aa2f7, 0x89b4fa, 0x83a598, 0x88c0d0, 0x82aaff, 0xbd93f9, 0x61afef] {
+        for pale in [
+            0x6ea8fe, 0x7aa2f7, 0x89b4fa, 0x83a598, 0x88c0d0, 0x82aaff, 0xbd93f9, 0x61afef, 0x9aa8ff,
+            0xc6f36b, 0xf47a4a, 0xf2b35b, 0x86d0b0, 0x62d0d6, 0xf2a0c4, 0xa3b8cc,
+        ] {
             assert_eq!(on(hex(pale)), BLACK, "{pale:06x}");
         }
     }

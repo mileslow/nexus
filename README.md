@@ -139,9 +139,14 @@ searchable list.
   every match and counts them. Enter steps through them (upward in a terminal,
   from the newest output back), `⇧Enter` goes the other way, and `Esc` closes
   the bar. Lowercase searches ignore case; a capital letter makes them exact.
-- **Themes.** Thirteen color themes (ten dark, three light), including Owlet,
-  Night Owl, Dracula, One Dark and both Solarized variants, switched from the
-  palette button in the title bar and applied to every window at once.
+- **Themes.** Forty-two color themes (thirty-three dark, nine light),
+  switched from the palette button in the title bar and applied to every
+  window at once: the whole Owlet family (Owlet's code colors and purple on
+  sixteen grounds, from Purple and Palenight to Espresso), fourteen of
+  Nexus's own (dark Graphite, Obsidian, Sumi, Ember, Moss, Tidal, Plum and
+  Fog; light Paper, Porcelain, Newsprint, Dune, Sage and Lilac), and
+  well-known ones such as Tokyo Night, Nord, Dracula and both Solarized
+  variants.
 
 ## Install
 

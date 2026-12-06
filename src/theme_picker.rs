@@ -32,8 +32,10 @@ impl ThemePicker {
 }
 
 impl Render for ThemePicker {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = theme::active_index();
+        // A list longer than the window scrolls instead of running off it.
+        let max_height = (window.viewport_size().height - px(56.)).max(px(160.));
         let menu = self.open.then(|| {
             let rows = theme::THEMES.iter().enumerate().map(|(index, entry)| {
                 div()
@@ -66,6 +68,8 @@ impl Render for ThemePicker {
                                 .id("theme-menu")
                                 .occlude()
                                 .w(px(190.))
+                                .max_h(max_height)
+                                .overflow_y_scroll()
                                 .p(px(4.))
                                 .flex()
                                 .flex_col()
