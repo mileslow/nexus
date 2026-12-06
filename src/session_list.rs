@@ -13,6 +13,7 @@ use gpui::{
 use crate::app_state::{ChatMarks, SavedChat, Store};
 use crate::assets::icon;
 use crate::chat_search::{self, Match};
+use crate::codex_exec;
 use crate::platform::{folder_key, is_within};
 use crate::sessions::{self, Agent, Session};
 use crate::text_input::{TextInput, TextInputEvent};
@@ -26,7 +27,7 @@ const SEARCH_PLACEHOLDER: &str = "Search chats";
 const ASK_PLACEHOLDER: &str = "Describe a chat, then press Return";
 
 /// Stops a search by description when it is no longer wanted.
-struct StopOnDrop(Arc<chat_search::Handle>);
+struct StopOnDrop(Arc<codex_exec::Handle>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
@@ -275,6 +276,11 @@ impl SessionList {
             })
     }
 
+    /// The listed chat with this id, with where its log is.
+    pub fn session(&self, id: &str) -> Option<Session> {
+        self.sessions.iter().find(|session| session.id == id).cloned()
+    }
+
     /// A fallback for agents that keep no record of their running chat:
     /// guesses it as the most recently active chat of that agent, in that
     /// folder, whose log was created after the agent started. Chats in
@@ -424,7 +430,7 @@ impl SessionList {
             return self.set_agent_search(nothing, cx);
         }
 
-        let handle = Arc::new(chat_search::Handle::default());
+        let handle = Arc::new(codex_exec::Handle::default());
         let reading = chats.len();
         cx.spawn({
             let handle = handle.clone();

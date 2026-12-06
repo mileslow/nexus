@@ -8,6 +8,7 @@ mod app_state;
 mod assets;
 mod chat_search;
 mod chrome;
+mod codex_exec;
 mod diff;
 mod editor;
 mod file_search;
@@ -26,6 +27,8 @@ mod selection;
 mod session_list;
 mod scrollbar;
 mod sessions;
+mod summary_panel;
+mod tab_summary;
 mod terminal;
 mod text_input;
 mod theme;
@@ -45,7 +48,7 @@ use app_state::Store;
 use update::Updater;
 use workspace::{
     CloseTab, NewClaude, NewCodex, NewTerminal, NewWindow, NextPane, NextTab, OpenFolder, PrevPane,
-    PrevTab, Quit, SearchChats, SearchFiles, SelectTerminal1, SelectTerminal2, SelectTerminal3, SelectTerminal4,
+    PrevTab, Quit, SearchChats, SearchFiles, ShowTabSummaries, SelectTerminal1, SelectTerminal2, SelectTerminal3, SelectTerminal4,
     SelectTerminal5, SelectTerminal6, SelectTerminal7, SelectTerminal8, SelectTerminal9, SplitDown,
     SplitRight, ToggleSidebar, ZoomIn, ZoomOut, ResetZoom,
 };
@@ -109,6 +112,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(keys("cmd-b", "ctrl-shift-b"), ToggleSidebar, None),
         KeyBinding::new(keys("cmd-p", "ctrl-shift-p"), SearchChats, None),
         KeyBinding::new(keys("cmd-shift-f", "alt-shift-f"), SearchFiles, None),
+        KeyBinding::new(keys("cmd-i", "ctrl-shift-i"), ShowTabSummaries, None),
         KeyBinding::new(keys("cmd-o", "ctrl-shift-o"), OpenFolder, None),
         KeyBinding::new(keys("cmd-q", "ctrl-shift-q"), Quit, None),
         KeyBinding::new(keys("cmd-1", "alt-1"), SelectTerminal1, None),
@@ -184,6 +188,7 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 MenuItem::action("Search Files", SearchFiles),
                 MenuItem::action("Search Chats", SearchChats),
+                MenuItem::action("What Each Tab Is About", ShowTabSummaries),
                 MenuItem::separator(),
                 MenuItem::action("Split Right", SplitRight),
                 MenuItem::action("Split Down", SplitDown),
@@ -316,8 +321,14 @@ fn main() {
         .detach();
         // Quitting closes every terminal. This runs once they are closed, so
         // their shells are hung up in their own time before the app is gone.
-        cx.on_app_quit(|_| async { terminal::finish_hang_ups() })
-            .detach();
+        cx.on_app_quit(|cx| {
+            // Summaries still being made would outlive the app otherwise.
+            if let Some(summaries) = cx.try_global::<tab_summary::Summaries>() {
+                summaries.cancel_all();
+            }
+            async { terminal::finish_hang_ups() }
+        })
+        .detach();
 
         // Folders the app was launched to open are already waiting.
         let mut requested: Vec<PathBuf> = requested.into_iter().collect();

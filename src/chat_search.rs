@@ -3,27 +3,22 @@
 //! A Codex agent does the finding. Chat logs are huge and mostly tool
 //! output, so each chat is first reduced to its readable text, which is kept
 //! in the cache folder and rebuilt only when the log changes. A search links
-//! those texts into a folder of its own and runs `codex exec` there,
-//! read-only, with a fixed shape for the answer.
+//! those texts into a folder of its own and runs `codex exec` there
+//! (`codex_exec`), read-only, with a fixed shape for the answer.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::agent::process::on_path;
+use crate::codex_exec::{self, Handle, Question, RunDir};
 use crate::platform;
 use crate::sessions::{Agent, Session};
 
-/// The model the search agent runs, and how hard it thinks.
-const MODEL: &str = "gpt-6-luna";
+/// How hard the search agent thinks.
 const EFFORT: &str = "medium";
 /// What to call that agent on screen.
 pub const AGENT_NAME: &str = "Codex (GPT-6-Luna)";
@@ -48,64 +43,26 @@ pub struct Match {
     pub reason: String,
 }
 
-/// Lets a running search be stopped from another thread.
-#[derive(Default)]
-pub struct Handle {
-    cancelled: AtomicBool,
-    /// The agent's process id, from when it starts until it is reaped.
-    process: Mutex<Option<u32>>,
-}
-
-impl Handle {
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        // Reaping happens under this lock, so the id still names the agent.
-        if let Some(pid) = *self.process.lock().unwrap_or_else(|e| e.into_inner()) {
-            kill_tree(pid);
-        }
-    }
-
-    fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
-    }
-}
-
-#[cfg(unix)]
-fn kill_tree(pid: u32) {
-    // The agent runs in a process group of its own.
-    unsafe {
-        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-    }
-}
-
-#[cfg(windows)]
-fn kill_tree(pid: u32) {
-    let _ = platform::command("taskkill")
-        .args(["/T", "/F", "/PID", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
 /// Searches `chats` for the ones `query` describes, best match first.
 /// Blocking, and slow: run it on a background thread.
 pub fn run(query: &str, chats: &[Session], handle: &Handle) -> Result<Vec<Match>, String> {
-    let codex = find_codex().ok_or(
-        "Codex isn't installed, or isn't on your PATH. Install the Codex CLI and try again.",
-    )?;
+    let codex = codex_exec::find()?;
     let base = platform::cache_dir()
         .ok_or("There is no cache folder to work in")?
         .join("chat-search");
-    remove_old_runs(&base);
 
     let run = prepare(&base, chats, handle).map_err(|error| format!("Couldn't prepare the chats: {error}"))?;
     if run.keys.is_empty() || handle.cancelled() {
         return Ok(Vec::new());
     }
     let today = date(crate::sessions::now_secs());
-    ask_codex(&codex, &run.dir, &prompt(query, &today), handle)?;
-
-    let answer = fs::read_to_string(run.dir.join(ANSWER_FILE)).unwrap_or_default();
+    let question = Question {
+        prompt: &prompt(query, &today),
+        schema: SCHEMA,
+        effort: EFFORT,
+        time_limit: TIME_LIMIT,
+    };
+    let answer = codex_exec::ask(&codex, run.dir.path(), question, handle)?;
     parse_answer(&answer, &run.keys).ok_or_else(|| "Codex gave an answer that couldn't be read".to_string())
 }
 
@@ -117,7 +74,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|window| window == needle)
 }
 
-fn push_capped(out: &mut String, text: &str, max_chars: usize) {
+pub fn push_capped(out: &mut String, text: &str, max_chars: usize) {
     match text.char_indices().nth(max_chars) {
         Some((end, _)) => {
             out.push_str(&text[..end]);
@@ -302,6 +259,15 @@ fn millis(time: SystemTime) -> u128 {
         .unwrap_or(0)
 }
 
+/// The file holding a chat's readable text, kept in the cache folder and
+/// rebuilt when the chat's log changes. `None` when the chat has nothing
+/// readable in it. Blocking: the first read of a long chat takes a while.
+pub fn text_of(session: &Session) -> Option<PathBuf> {
+    let texts = platform::cache_dir()?.join("chat-search").join(TEXTS_FOLDER);
+    fs::create_dir_all(&texts).ok()?;
+    text_file(session, &texts)
+}
+
 /// The file holding a chat's text, written or refreshed as needed. A text
 /// is current when it carries the modification time of the log it was read
 /// from. `None` when the chat has nothing readable in it.
@@ -338,46 +304,20 @@ fn text_file(session: &Session, texts: &Path) -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 const INDEX_FILE: &str = "index.tsv";
-const SCHEMA_FILE: &str = "schema.json";
-const ANSWER_FILE: &str = "answer.json";
-const ERRORS_FILE: &str = "errors.txt";
 const CHATS_FOLDER: &str = "chats";
-const RUN_PREFIX: &str = "run-";
+const TEXTS_FOLDER: &str = "text-v1";
 
 const SCHEMA: &str = r#"{"type":"object","properties":{"matches":{"type":"array","items":{"type":"object","properties":{"key":{"type":"string"},"reason":{"type":"string"}},"required":["key","reason"],"additionalProperties":false}}},"required":["matches"],"additionalProperties":false}"#;
 
 /// A search's own folder, removed when the search is over.
 struct Run {
-    dir: PathBuf,
+    dir: RunDir,
     /// The short name each chat goes by in this run, to its chat id.
     keys: HashMap<String, String>,
 }
 
-impl Drop for Run {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
-
-/// Clears out folders left by searches that never got to tidy up.
-fn remove_old_runs(base: &Path) {
-    const OLD: Duration = Duration::from_secs(24 * 60 * 60);
-    let Ok(entries) = fs::read_dir(base) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let old = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > OLD));
-        if old && entry.file_name().to_string_lossy().starts_with(RUN_PREFIX) {
-            let _ = fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
 /// `YYYY-MM-DD` for a time in seconds since the Unix epoch, in UTC.
-fn date(secs: u64) -> String {
+pub fn date(secs: u64) -> String {
     // Howard Hinnant's days-to-civil algorithm.
     let days = (secs / 86_400) as i64 + 719_468;
     let era = days.div_euclid(146_097);
@@ -405,9 +345,7 @@ fn index_row(key: &str, session: &Session) -> String {
 
 /// Lays out a folder holding the text of every chat and an index of them.
 fn prepare(base: &Path, chats: &[Session], handle: &Handle) -> io::Result<Run> {
-    static RUNS: AtomicUsize = AtomicUsize::new(0);
-
-    let texts = base.join("text-v1");
+    let texts = base.join(TEXTS_FOLDER);
     fs::create_dir_all(&texts)?;
 
     // Reading logs is the slow part the first time; later it is a stat each.
@@ -441,31 +379,24 @@ fn prepare(base: &Path, chats: &[Session], handle: &Handle) -> io::Result<Run> {
             .collect()
     });
 
-    let dir = base.join(format!(
-        "{RUN_PREFIX}{}-{}",
-        std::process::id(),
-        RUNS.fetch_add(1, Ordering::Relaxed)
-    ));
     let mut run = Run {
-        dir,
+        dir: RunDir::new(base)?,
         keys: HashMap::new(),
     };
-    let _ = fs::remove_dir_all(&run.dir);
-    fs::create_dir_all(run.dir.join(CHATS_FOLDER))?;
+    fs::create_dir_all(run.dir.path().join(CHATS_FOLDER))?;
 
     let mut index = String::from("key\tagent\tlast active\tfolder\ttitle\n");
     for (session, file) in chats.iter().zip(files) {
         let Some(file) = file else { continue };
         let key = format!("c{:03}", run.keys.len() + 1);
-        let link = run.dir.join(CHATS_FOLDER).join(format!("{key}.txt"));
+        let link = run.dir.path().join(CHATS_FOLDER).join(format!("{key}.txt"));
         if fs::hard_link(&file, &link).is_err() && fs::copy(&file, &link).is_err() {
             continue;
         }
         index.push_str(&index_row(&key, session));
         run.keys.insert(key, session.id.clone());
     }
-    fs::write(run.dir.join(INDEX_FILE), index)?;
-    fs::write(run.dir.join(SCHEMA_FILE), SCHEMA)?;
+    fs::write(run.dir.path().join(INDEX_FILE), index)?;
     Ok(run)
 }
 
@@ -513,161 +444,6 @@ fn parse_answer(answer: &str, keys: &HashMap<String, String>) -> Option<Vec<Matc
         }
     }
     Some(matches)
-}
-
-// ---------------------------------------------------------------------------
-// Running Codex
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-struct Codex {
-    program: PathBuf,
-    /// The `PATH` to run it with, when the app's own doesn't reach it.
-    path: Option<OsString>,
-}
-
-fn find_codex() -> Option<Codex> {
-    static FOUND: Mutex<Option<Codex>> = Mutex::new(None);
-    let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
-    if found.as_ref().is_none_or(|codex| !codex.program.is_file()) {
-        *found = locate_codex();
-    }
-    found.clone()
-}
-
-fn locate_codex() -> Option<Codex> {
-    if let Some(program) = std::env::var_os("PATH").and_then(|path| on_path("codex", &path)) {
-        return Some(Codex {
-            program,
-            path: None,
-        });
-    }
-    // An app opened from the Finder gets a bare PATH; the person's shell
-    // knows the real one, which Codex also needs to find `node`.
-    let path = login_shell_path()?;
-    let program = on_path("codex", &path)?;
-    Some(Codex {
-        program,
-        path: Some(path),
-    })
-}
-
-/// The `PATH` the person's shell sets up for a terminal.
-fn login_shell_path() -> Option<OsString> {
-    crate::agent::process::login_environment()?
-        .iter()
-        .find(|(name, _)| name == "PATH")
-        .map(|(_, value)| value.clone())
-        .filter(|path| !path.is_empty())
-}
-
-/// Runs the agent in `dir` and waits for it to finish.
-fn ask_codex(codex: &Codex, dir: &Path, prompt: &str, handle: &Handle) -> Result<(), String> {
-    let failed = |error: io::Error| format!("Couldn't start Codex: {error}");
-    let errors = File::create(dir.join(ERRORS_FILE)).map_err(failed)?;
-
-    let mut command = platform::command(&codex.program);
-    command
-        .args([
-            "exec",
-            // The search needs none of the person's MCP servers or hooks.
-            "--ignore-user-config",
-            "-m",
-            MODEL,
-            "-c",
-            &format!("model_reasoning_effort={EFFORT}"),
-            "-s",
-            "read-only",
-            "--skip-git-repo-check",
-            // The search itself is not a chat worth keeping.
-            "--ephemeral",
-            "--color",
-            "never",
-            "--output-schema",
-            SCHEMA_FILE,
-            "-o",
-            ANSWER_FILE,
-            "-",
-        ])
-        .current_dir(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(errors);
-    if let Some(path) = &codex.path {
-        command.env("PATH", path);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        // A group of its own, so stopping it stops what it started too.
-        command.process_group(0);
-    }
-
-    let mut child = {
-        let mut process = handle.process.lock().unwrap_or_else(|e| e.into_inner());
-        if handle.cancelled() {
-            return Err("Cancelled".into());
-        }
-        let child = command.spawn().map_err(failed)?;
-        *process = Some(child.id());
-        child
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(prompt.as_bytes());
-    }
-
-    let started = std::time::Instant::now();
-    let mut timed_out = false;
-    let status = loop {
-        if started.elapsed() > TIME_LIMIT && !timed_out {
-            timed_out = true;
-            kill_tree(child.id());
-        }
-        {
-            let mut process = handle.process.lock().unwrap_or_else(|e| e.into_inner());
-            match child.try_wait() {
-                Ok(None) => {}
-                finished => {
-                    *process = None;
-                    break finished;
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
-
-    if handle.cancelled() {
-        return Err("Cancelled".into());
-    }
-    if timed_out {
-        return Err("Codex took too long and was stopped".into());
-    }
-    match status {
-        Ok(Some(status)) if status.success() => Ok(()),
-        _ => Err(failure(
-            &fs::read_to_string(dir.join(ERRORS_FILE)).unwrap_or_default(),
-        )),
-    }
-}
-
-/// Says why Codex failed, from what it printed on the way out.
-fn failure(errors: &str) -> String {
-    let last = errors
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or_default();
-    let last = last.strip_prefix("ERROR:").unwrap_or(last).trim();
-    if last.contains("401") || last.to_lowercase().contains("not logged in") {
-        return "Codex isn't signed in. Run `codex login` in a terminal, then try again.".into();
-    }
-    if last.is_empty() {
-        return "Codex stopped without an answer".into();
-    }
-    let mut message = String::from("Codex failed: ");
-    push_capped(&mut message, last, 200);
-    message
 }
 
 #[cfg(test)]
@@ -802,17 +578,6 @@ mod tests {
         assert!(text.contains("\"\"\"\nwhere we drew the cursor\n\"\"\""));
         assert!(text.contains("Today is 2026-11-21."));
         assert!(text.contains("index.tsv"));
-    }
-
-    #[test]
-    fn failures_are_explained() {
-        assert_eq!(
-            failure("user\nhi\n\nERROR: The 'x' model is not supported.\n"),
-            "Codex failed: The 'x' model is not supported."
-        );
-        assert!(failure("ERROR: unexpected status 401 Unauthorized: Missing bearer\n")
-            .contains("codex login"));
-        assert_eq!(failure("\n"), "Codex stopped without an answer");
     }
 
     #[test]

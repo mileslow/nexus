@@ -91,6 +91,17 @@ searchable list.
   indentation, `Tab` indents, and pasted text keeps its line breaks and
   indentation; `↑`/`↓` move through the rows before they move through the
   list.
+- **What each tab is about.** `⌘I` lays the window's terminals and chats
+  over the panes, in sidebar order, each chat with a few words on what it
+  is about, what has been done, and where it was left: still working,
+  waiting on you, or finished. A Codex agent (GPT-6-Luna, low effort) writes
+  them from the start and the most recent part of each chat, several at a
+  time, read-only and without leaving a chat of its own behind. A summary
+  is kept until its chat moves on, so a tab left alone is summarized once
+  and shows at once from then on; a chat that has moved on shows its last
+  summary until the new one is ready. Plain terminals are not sent
+  anywhere: they show their folder and what they run. `↑`/`↓` and
+  `Return`, or `1`–`9`, go to a tab; `Esc` or `⌘I` closes the panel.
 - **Search the folder.** The box above the file tree (`⌘⇧F`) finds files by
   name as you type, and under them the lines in any file that contain the
   text, with the match marked. `↑`/`↓` and `Enter` open a file, at the line
@@ -251,6 +262,7 @@ for Windows. The Windows installer is described in
 | `⌃Tab` / `⌃⇧Tab` | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `⌘1`–`⌘9` | `Alt+1`–`Alt+9` | Jump to the nth terminal in the sidebar |
 | `⌘P` | `Ctrl+Shift+P` | Search chats (`↑`/`↓` to move, `Enter` to open, `Esc` to leave) |
+| `⌘I` | `Ctrl+Shift+I` | What each tab is about: a summary of every terminal and chat in the window (`↑`/`↓` and `Enter`, or `1`–`9`, to go to one; `Esc` to close) |
 | `⌘⇧F` | `Alt+Shift+F` | Search the folder's files by name and by text |
 | `⌘F` | `Ctrl+Shift+F` | Find in the terminal or file (`Enter` / `⇧Enter` to step, `Esc` to close); with nothing open, search the folder |
 | `⌘G` / `⌘⇧G` | `F3` / `Shift+F3` | Next / previous match |
@@ -289,6 +301,8 @@ onto a terminal pastes their paths.
 | `sessions.rs` | Discovers Claude Code and Codex chats on disk |
 | `session_list.rs` | The searchable chat list |
 | `chat_search.rs` | Finding chats by description with a Codex agent |
+| `codex_exec.rs` | Asking GPT-6-Luna something through a one-off, read-only Codex agent |
+| `tab_summary.rs`, `summary_panel.rs` | Summaries of each tab's chat, kept until the chat moves on, and the panel that shows them |
 | `file_tree.rs`, `file_view.rs` | File explorer and viewer |
 | `editor.rs` | The text of a Markdown file being edited: the cursor, what each key changes, undo, and merging with changes made on disk |
 | `file_search.rs` | Finding files by name and lines by text |
@@ -333,7 +347,8 @@ a chat changed it, line diffing and marking the words that changed, the pane lay
 saved-state round trips, theme contrast, find matching, file search, reading
 Markdown, what a text selection covers and copies, editing text and merging
 it with changes made on disk, reducing chat logs to text
-for the agent, version comparison,
+for the agent, cutting a long chat down for its summary and reading the
+summary back, version comparison,
 swapping the app during an update, shell arguments and quoting, and the
 hand-over between two copies of the app. They run on macOS and Windows.
 

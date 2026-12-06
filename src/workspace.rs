@@ -29,6 +29,7 @@ use crate::pane::{
 };
 use crate::session_list::{SessionList, SessionListEvent};
 use crate::sessions::{self, Agent, Session};
+use crate::summary_panel::{SummaryPanel, SummaryPanelEvent, TabEntry};
 use crate::terminal::{SpawnOptions, TerminalView};
 use crate::theme;
 use crate::theme_picker::ThemePicker;
@@ -51,6 +52,7 @@ actions!(
         ToggleSidebar,
         SearchChats,
         SearchFiles,
+        ShowTabSummaries,
         OpenFolder,
         NewWindow,
         Quit,
@@ -165,6 +167,8 @@ pub struct Workspace {
     _tick: Task<()>,
     /// The pinned chats the tabs were last arranged by.
     pinned_chats: BTreeSet<String>,
+    /// What each tab is about, while that panel is open.
+    summary_panel: Option<Entity<SummaryPanel>>,
 }
 
 struct ItemMenu {
@@ -275,6 +279,7 @@ impl Workspace {
             ticks: 0,
             _tick: tick,
             pinned_chats: BTreeSet::new(),
+            summary_panel: None,
         };
 
         // Come back the way this workspace was left, if it has been open before.
@@ -649,6 +654,11 @@ impl Workspace {
             // A terminal's agent may have opened a pinned chat, or left one.
             self.arrange_pinned_tabs(cx);
             self.save_layout(cx);
+            // Tabs come and go, and an agent's chat comes to be known.
+            if let Some(panel) = self.summary_panel.clone() {
+                let entries = self.summary_entries(cx);
+                panel.update(cx, |panel, cx| panel.set_entries(entries, cx));
+            }
         }
         let mut any_changed = false;
         for pane in self.panes() {
@@ -900,6 +910,111 @@ impl Workspace {
     /// Jumps to the nth terminal listed in the sidebar (zero-based).
     fn select_terminal(&mut self, position: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((pane, index, _)) = self.sidebar_items(cx).into_iter().nth(position) {
+            pane.update(cx, |pane, cx| pane.activate(index, window, cx));
+        }
+    }
+
+    // ---- what each tab is about ---------------------------------------------
+
+    /// Every terminal and agent chat, in sidebar order, as the panel of
+    /// summaries lists them.
+    fn summary_entries(&self, cx: &App) -> Vec<TabEntry> {
+        let chats = self.running_chats(cx);
+        let sessions = self.sessions.read(cx);
+        let current = self
+            .active_pane
+            .read(cx)
+            .active_item()
+            .map(PaneItem::entity_id);
+        self.sidebar_items(cx)
+            .into_iter()
+            .filter_map(|(_, _, item)| {
+                let id = item.entity_id();
+                let chat = chats
+                    .get(&id)
+                    .and_then(|chat| sessions.session(&chat.id));
+                let current = current == Some(id);
+                Some(match &item {
+                    PaneItem::Terminal(terminal) => {
+                        let terminal = terminal.read(cx);
+                        TabEntry {
+                            item: id,
+                            agent: terminal.agent,
+                            title: terminal.title(),
+                            cwd: terminal.cwd(),
+                            process: terminal.process_label(),
+                            status: terminal.status(),
+                            chat,
+                            current,
+                        }
+                    }
+                    PaneItem::Agent(view) => {
+                        let view = view.read(cx);
+                        TabEntry {
+                            item: id,
+                            agent: Some(view.agent),
+                            title: view.title(),
+                            cwd: view.cwd(),
+                            process: String::new(),
+                            status: view.status(),
+                            chat,
+                            current,
+                        }
+                    }
+                    PaneItem::File(_) => return None,
+                })
+            })
+            .collect()
+    }
+
+    /// Opens the panel saying what each tab is about, or closes it.
+    fn toggle_tab_summaries(
+        &mut self,
+        _: &ShowTabSummaries,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.summary_panel.is_some() {
+            self.close_summary_panel(true, window, cx);
+            return;
+        }
+        self.dismiss_item_menu(cx);
+        // A chat started moments ago may not be listed yet.
+        self.sessions.update(cx, |sessions, cx| sessions.rescan(cx));
+        let entries = self.summary_entries(cx);
+        let panel = cx.new(|cx| SummaryPanel::new(entries, window, cx));
+        cx.subscribe_in(&panel, window, |this, _, event: &SummaryPanelEvent, window, cx| {
+            match event {
+                SummaryPanelEvent::Show(item) => this.show_item(*item, window, cx),
+                SummaryPanelEvent::Dismissed => this.close_summary_panel(true, window, cx),
+                SummaryPanelEvent::Left => this.close_summary_panel(false, window, cx),
+            }
+        })
+        .detach();
+        window.focus(&panel.focus_handle(cx));
+        self.summary_panel = Some(panel);
+        cx.notify();
+    }
+
+    /// Closes the panel of summaries; `refocus` puts focus back on the tab
+    /// that had it, for when the panel still has it.
+    fn close_summary_panel(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.summary_panel.take().is_some() {
+            if refocus {
+                self.focus_active_pane(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Shows the tab holding `item`, closing the panel of summaries.
+    fn show_item(&mut self, item: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self.panes().into_iter().find_map(|pane| {
+            let index = pane.read(cx).index_of(item)?;
+            Some((pane, index))
+        });
+        self.close_summary_panel(found.is_none(), window, cx);
+        if let Some((pane, index)) = found {
             pane.update(cx, |pane, cx| pane.activate(index, window, cx));
         }
     }
@@ -2498,6 +2613,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::search_chats))
             .on_action(cx.listener(Self::search_files))
+            .on_action(cx.listener(Self::toggle_tab_summaries))
             .on_action(cx.listener(Self::open_folder))
             .on_action(cx.listener(|this, _: &SelectTerminal1, window, cx| {
                 this.select_terminal(0, window, cx)
@@ -2539,13 +2655,16 @@ impl Render for Workspace {
             .child(self.render_titlebar(window, cx))
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .when(self.sidebar_visible, |body| {
                         body.child(self.render_sidebar(cx))
                     })
-                    .child(div().flex_1().min_w_0().h_full().child(center)),
+                    .child(div().flex_1().min_w_0().h_full().child(center))
+                    // Over the sidebar and panes, below the title bar.
+                    .children(self.summary_panel.clone()),
             )
             .children(self.render_item_menu(cx))
     }
