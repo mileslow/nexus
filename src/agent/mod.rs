@@ -5,6 +5,7 @@
 pub mod attachments;
 pub mod claude;
 pub mod codex;
+pub mod models;
 pub mod process;
 pub mod review;
 pub mod style;

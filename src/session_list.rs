@@ -15,6 +15,7 @@ use crate::assets::icon;
 use crate::chat_search::{self, Match};
 use crate::codex_exec;
 use crate::platform::{folder_key, is_within};
+use crate::search_log;
 use crate::sessions::{self, Agent, Session};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
@@ -39,11 +40,9 @@ impl Drop for StopOnDrop {
 enum AgentSearch {
     Idle,
     Running {
-        /// How many chats the agent is reading, and how many older ones
-        /// were left out.
-        reading: usize,
-        left_out: usize,
-        started: Instant,
+        /// What was asked, of how many chats, and when: for the status
+        /// line, and for the search log once it ends.
+        asked: search_log::Ask,
         search: StopOnDrop,
         /// Keeps the elapsed time on screen moving.
         _tick: Task<()>,
@@ -202,8 +201,8 @@ impl SessionList {
             TextInputEvent::Submit => {
                 if this.ask && !this.shows_answer_to(this.search.read(cx).text()) {
                     this.start_agent_search(cx);
-                } else if let Some(session) = this.session_at(this.highlighted) {
-                    cx.emit(SessionListEvent::Open(session.clone()));
+                } else if let Some(session) = this.session_at(this.highlighted).cloned() {
+                    this.open_chat(session, this.highlighted, cx);
                 }
             }
             TextInputEvent::Cancel => {
@@ -378,7 +377,16 @@ impl SessionList {
     }
 
     fn set_agent_search(&mut self, search: AgentSearch, cx: &mut Context<Self>) {
-        self.agent_search = search;
+        let before = std::mem::replace(&mut self.agent_search, search);
+        if let AgentSearch::Running { asked, .. } = &before {
+            let outcome = match &self.agent_search {
+                AgentSearch::Found { matches, .. } => search_log::Outcome::Found(matches),
+                AgentSearch::Failed(message) => search_log::Outcome::Failed(message),
+                _ => search_log::Outcome::Stopped,
+            };
+            asked.finished(outcome, &self.sessions);
+        }
+        drop(before);
         self.highlighted = 0;
         self.refilter(cx);
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -431,7 +439,16 @@ impl SessionList {
         }
 
         let handle = Arc::new(codex_exec::Handle::default());
-        let reading = chats.len();
+        let root = self.root.to_string_lossy().into_owned();
+        let asked = search_log::Ask {
+            query: query.clone(),
+            folder: self.scope_to_root.then_some(root),
+            agent: self.agent_filter,
+            bookmarks_only: self.bookmarks_only,
+            reading: chats.len(),
+            left_out,
+            started: Instant::now(),
+        };
         cx.spawn({
             let handle = handle.clone();
             async move |this, cx| {
@@ -465,13 +482,28 @@ impl SessionList {
             }
         });
         let running = AgentSearch::Running {
-            reading,
-            left_out,
-            started: Instant::now(),
+            asked,
             search: StopOnDrop(handle),
             _tick: tick,
         };
         self.set_agent_search(running, cx);
+    }
+
+    /// Opens the chat on `row` of the list, first noting in the search log
+    /// what it was picked from, when a search was in the box.
+    fn open_chat(&mut self, session: Session, row: usize, cx: &mut Context<Self>) {
+        let typed = self.search.read(cx).text().trim().to_string();
+        let (query, found_rank) = match &self.agent_search {
+            AgentSearch::Found { query, matches } if self.ask => (
+                query.clone(),
+                matches.iter().position(|found| found.id == session.id),
+            ),
+            _ => (typed, None),
+        };
+        if !query.is_empty() {
+            search_log::opened(&query, self.ask, row, self.filtered.len(), found_rank, &session);
+        }
+        cx.emit(SessionListEvent::Open(session));
     }
 
     fn session_at(&self, row: usize) -> Option<&Session> {
@@ -579,13 +611,8 @@ impl SessionList {
                 theme::text_faint(),
                 false,
             ),
-            AgentSearch::Running {
-                reading,
-                left_out,
-                started,
-                ..
-            } => {
-                let chats = match (*reading, *left_out) {
+            AgentSearch::Running { asked, .. } => {
+                let chats = match (asked.reading, asked.left_out) {
                     (1, 0) => "1 chat".to_string(),
                     (count, 0) => format!("{count} chats"),
                     (count, _) => format!("the {count} most recent chats"),
@@ -594,7 +621,7 @@ impl SessionList {
                     format!(
                         "{} is reading {chats}… {}s",
                         chat_search::AGENT_NAME,
-                        started.elapsed().as_secs()
+                        asked.started.elapsed().as_secs()
                     ),
                     theme::text_muted(),
                     true,
@@ -829,7 +856,7 @@ impl SessionList {
                     )),
             )
             .on_click(
-                cx.listener(move |_, _, _, cx| cx.emit(SessionListEvent::Open(opened.clone()))),
+                cx.listener(move |this, _, _, cx| this.open_chat(opened.clone(), row, cx)),
             )
     }
 }

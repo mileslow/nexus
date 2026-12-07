@@ -12,21 +12,23 @@ use std::time::Duration;
 use futures::channel::mpsc::UnboundedReceiver;
 use futures::StreamExt as _;
 use gpui::{
-    actions, canvas, div, point, prelude::*, pulsating_between, px, relative, Animation,
-    AnimationExt as _, AnyElement, App, ClipboardItem, Context, Entity, EventEmitter,
-    ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, ListAlignment, ListState,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, SharedString,
-    StyledText, Subscription, Task, WeakEntity, Window,
+    actions, anchored, canvas, deferred, div, point, prelude::*, pulsating_between, px,
+    relative, Animation, AnimationExt as _, AnyElement, App, ClipboardItem, Context, Corner,
+    Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathBuilder, ScrollHandle, SharedString, StyledText, Subscription, Task, TextRun, WeakEntity,
+    Window,
 };
 
 use super::attachments;
 use super::claude::{self, Claude};
 use super::codex::{self, Codex};
+use super::models::{self, Catalog, Offer, AGENTS};
 use super::process::{self, Output, Process};
 use super::style::{self, CONTENT_WIDTH};
 use super::transcript::{
-    Answer, Ask, Entry, FileEdits, FilesSince, LineKind, Thinking, TodoState, Tool, ToolKind,
-    ToolStatus, Transcript, TurnEnd, Update,
+    self, Answer, Ask, Entry, FileEdits, FilesSince, LineKind, Model, Thinking, TodoState, Tool,
+    ToolKind, ToolStatus, Transcript, TurnEnd, Update,
 };
 use crate::assets::icon;
 use crate::file_tree::DraggedPath;
@@ -149,6 +151,9 @@ pub struct AgentOptions {
     /// The chat to resume, rather than starting a new one.
     pub resume: Option<String>,
     pub title: Option<String>,
+    /// The model picked for the chat, if one was; otherwise it runs on the
+    /// agent's own default.
+    pub model: Option<String>,
 }
 
 pub enum AgentEvent {
@@ -156,6 +161,28 @@ pub enum AgentEvent {
     Open(LinkTarget),
     /// Show a file this chat changed, with the chat's changes marked in it.
     Review { path: PathBuf, line: Option<u32> },
+    /// Start a new chat beside this one on `model` of `agent`: one of the
+    /// other agent's models, picked once this chat had begun, which cannot
+    /// carry the conversation over.
+    NewChat { agent: Agent, model: String },
+}
+
+/// A row of the list of models.
+#[derive(Clone, PartialEq)]
+enum MenuRow {
+    /// An agent's name, above its models.
+    Heading(Agent),
+    Model(Agent, Model),
+    /// Shows or hides an agent's older models.
+    More(Agent),
+}
+
+/// What the message box says before anything is typed.
+fn placeholder(agent: Agent) -> &'static str {
+    match agent {
+        Agent::Claude => "Ask Claude to build, fix or explain anything",
+        Agent::Codex => "Ask Codex to build, fix or explain anything",
+    }
 }
 
 enum Protocol {
@@ -164,10 +191,29 @@ enum Protocol {
 }
 
 impl Protocol {
-    fn start(&mut self) -> Vec<String> {
+    fn new(agent: Agent, cwd: &Path, resume: Option<String>) -> Self {
+        match agent {
+            Agent::Claude => Protocol::Claude(Claude::new(cwd.to_path_buf())),
+            Agent::Codex => Protocol::Codex(Codex::new(cwd.to_path_buf(), resume)),
+        }
+    }
+
+    /// The first lines to send, with the model picked for the chat.
+    fn start(&mut self, model: Option<&str>) -> Vec<String> {
         match self {
-            Protocol::Claude(claude) => claude.start(),
-            Protocol::Codex(codex) => codex.start(),
+            Protocol::Claude(claude) => claude.start(model),
+            Protocol::Codex(codex) => codex.start(model),
+        }
+    }
+
+    /// Runs the chat on `model` from the next reply on.
+    fn set_model(&mut self, model: &str) -> Vec<String> {
+        match self {
+            Protocol::Claude(claude) => claude.set_model(model),
+            Protocol::Codex(codex) => {
+                codex.set_model(model);
+                Vec::new()
+            }
         }
     }
 
@@ -254,6 +300,21 @@ pub struct AgentView {
     /// How many tokens the context holds, and how many it can, once the
     /// agent has said.
     usage: Option<(u64, Option<u64>)>,
+    /// The model the chat runs on, as the agent last named it.
+    model: Option<String>,
+    /// The model picked for the chat, which it is started on again.
+    picked: Option<String>,
+    /// Whether the list of models is open, the agents whose older models it
+    /// shows, the row chosen with the arrow keys, and how it is scrolled.
+    model_menu: bool,
+    more_models: HashSet<Agent>,
+    model_highlight: Option<MenuRow>,
+    model_scroll: ScrollHandle,
+    /// Whether the chat was opened to carry on with an earlier one.
+    resumed: bool,
+    /// Whether the pointer is on the button that opens the list, so a press
+    /// there toggles the list rather than closing it and opening it again.
+    model_button_hovered: bool,
     /// The transcript's own focus, for copying what is selected in it.
     focus_handle: FocusHandle,
     composer: Entity<TextInput>,
@@ -310,15 +371,16 @@ impl Focusable for AgentView {
 
 impl AgentView {
     pub fn new(options: AgentOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let placeholder = match options.agent {
-            Agent::Claude => "Ask Claude to build, fix or explain anything",
-            Agent::Codex => "Ask Codex to build, fix or explain anything",
-        };
-        let composer = cx.new(|cx| TextInput::multiline(placeholder, cx));
+        let composer = cx.new(|cx| TextInput::multiline(placeholder(options.agent), cx));
         cx.subscribe_in(&composer, window, |this, _, event: &TextInputEvent, window, cx| {
             match event {
                 TextInputEvent::Submit => this.submit(window, cx),
+                // Esc closes the list of models first, if it is open.
+                TextInputEvent::Cancel if this.model_menu => this.close_model_menu(cx),
                 TextInputEvent::Cancel => this.stop(cx),
+                // The arrows step through the list of models while it is open.
+                TextInputEvent::MoveUp if this.model_menu => this.move_model_highlight(false, cx),
+                TextInputEvent::MoveDown if this.model_menu => this.move_model_highlight(true, cx),
                 _ => {}
             }
         })
@@ -329,10 +391,11 @@ impl AgentView {
             async {}
         })
         .detach();
-        let protocol = match options.agent {
-            Agent::Claude => Protocol::Claude(Claude::new(options.cwd.clone())),
-            Agent::Codex => Protocol::Codex(Codex::new(options.cwd.clone(), options.resume.clone())),
-        };
+        let protocol = Protocol::new(options.agent, &options.cwd, options.resume.clone());
+        // The other agent's models are asked for at once; this one's come
+        // with it as it starts.
+        models::ask(&options.cwd, Some(options.agent), cx);
+        cx.observe_global::<Catalog>(|_, cx| cx.notify()).detach();
         let list = ListState::new(1, ListAlignment::Bottom, px(800.));
         let scrollbar = ListScrollbar::new(&list);
         let mut this = AgentView {
@@ -342,6 +405,14 @@ impl AgentView {
             session_id: options.resume.clone(),
             title: options.title,
             usage: None,
+            model: None,
+            picked: options.model,
+            model_menu: false,
+            more_models: HashSet::new(),
+            model_highlight: None,
+            model_scroll: ScrollHandle::new(),
+            resumed: options.resume.is_some(),
+            model_button_hovered: false,
             focus_handle: cx.focus_handle(),
             composer,
             attached: Vec::new(),
@@ -386,7 +457,7 @@ impl AgentView {
         });
         match first {
             Some(line) => truncate(&line, 48),
-            None => self.agent.label().to_string(),
+            None => "New chat".to_string(),
         }
     }
 
@@ -397,6 +468,11 @@ impl AgentView {
 
     pub fn cwd(&self) -> PathBuf {
         self.cwd.clone()
+    }
+
+    /// The model picked for the chat, to start it on again next time.
+    pub fn picked_model(&self) -> Option<&str> {
+        self.picked.as_deref()
     }
 
     pub fn status(&self) -> Status {
@@ -451,6 +527,9 @@ impl AgentView {
             Ok(started) => started,
             Err(message) => {
                 self.state = State::Exited(Some(message));
+                // It will not say which models it has: ask, so the list can
+                // tell they cannot be had.
+                models::ask(&self.cwd, None, cx);
                 self.sync_list(None);
                 cx.notify();
                 return;
@@ -470,7 +549,7 @@ impl AgentView {
                 self.transcript.take_dirty();
             }
         }
-        for line in self.protocol.start() {
+        for line in self.protocol.start(self.picked.as_deref()) {
             process.send(line);
         }
         self.heard = false;
@@ -517,6 +596,7 @@ impl AgentView {
                 }
                 Output::Exited { success, errors } => {
                     self.process = None;
+                    models::ask(&self.cwd, None, cx);
                     if self.agent == Agent::Claude
                         && self.thinking_summaries
                         && !self.heard
@@ -583,9 +663,20 @@ impl AgentView {
                 self.rewound(result.clone(), cx);
                 return;
             }
-            Update::Session { id, .. } => {
+            Update::Session { id, model } => {
                 self.session_id = Some(id.clone());
+                if model.is_some() {
+                    self.model = model.clone();
+                }
                 cx.emit(AgentEvent::TitleChanged);
+            }
+            Update::Models(offered) => {
+                models::offered(self.agent, offered.clone(), cx);
+                cx.notify();
+            }
+            Update::Model(model) => {
+                self.model = Some(model.clone());
+                cx.notify();
             }
             Update::Title(title) => {
                 self.title = Some(title.clone());
@@ -631,6 +722,22 @@ impl AgentView {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).text().trim().to_string();
+        if let Some(name) = models::command(&text) {
+            let name = name.to_string();
+            self.composer.update(cx, |composer, cx| composer.clear(cx));
+            self.model_command(&name, cx);
+            window.focus(&self.composer.focus_handle(cx));
+            return;
+        }
+        if self.model_menu {
+            // Return picks from the open list; a message typed meanwhile is
+            // sent instead.
+            if text.is_empty() {
+                self.choose_highlighted(cx);
+                return;
+            }
+            self.close_model_menu(cx);
+        }
         if text.is_empty() && self.attached.is_empty() {
             return;
         }
@@ -888,11 +995,236 @@ impl AgentView {
     /// Starts the agent again, carrying on with the same chat.
     fn restart(&mut self, cx: &mut Context<Self>) {
         let resume = self.session_id.clone();
-        self.protocol = match self.agent {
-            Agent::Claude => Protocol::Claude(Claude::new(self.cwd.clone())),
-            Agent::Codex => Protocol::Codex(Codex::new(self.cwd.clone(), resume.clone())),
-        };
+        self.protocol = Protocol::new(self.agent, &self.cwd, resume.clone());
         self.start(resume, cx);
+    }
+
+    // ---- the model --------------------------------------------------------------
+
+    /// The model the chat runs on, among those its agent offers.
+    fn current_model<'a>(&self, cx: &'a App) -> Option<&'a Model> {
+        let running = self.model.as_deref().or(self.picked.as_deref())?;
+        let catalog = cx.try_global::<Catalog>()?;
+        transcript::model_named(catalog.models(self.agent), running)
+    }
+
+    /// Whether anything has been said in the chat, or it carries on an
+    /// earlier one: then it can no longer move to the other agent.
+    fn begun(&self) -> bool {
+        self.resumed
+            || !self.unsent.is_empty()
+            || self
+                .transcript
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::User(_)))
+    }
+
+    /// Runs the chat on `model` of `agent` from the next reply on, and on
+    /// every start after. A model of the other agent takes over a chat
+    /// that has not begun; one that has carries on where it is, and the
+    /// model gets a new chat of its own beside it.
+    fn pick_model(&mut self, agent: Agent, model: Model, cx: &mut Context<Self>) {
+        self.model_menu = false;
+        self.refocus = true;
+        // New chats start on it from now on.
+        models::remember(agent, &model.id, cx);
+        if agent != self.agent {
+            if self.begun() {
+                cx.emit(AgentEvent::NewChat {
+                    agent,
+                    model: model.id,
+                });
+            } else {
+                self.swap_agent(agent, model, cx);
+            }
+            cx.notify();
+            return;
+        }
+        let changed = self.current_model(cx).is_none_or(|current| current.id != model.id);
+        self.picked = Some(model.id.clone());
+        // Shown at once; the agent says soon after what it runs.
+        self.model = Some(model.resolved.clone());
+        // Not yet running: the pick is sent when it starts.
+        if self.state == State::Running {
+            let lines = self.protocol.set_model(&model.id);
+            self.send_lines(lines);
+        }
+        // Where the conversation changed hands is kept in it.
+        if changed && self.begun() {
+            self.transcript.apply(Update::Notice {
+                error: false,
+                text: format!("Switched to {}", model.name),
+            });
+            let dirty = self.transcript.take_dirty();
+            self.sync_list(dirty);
+        }
+        cx.notify();
+    }
+
+    /// Runs this chat, which has not begun, on `model` of `agent` instead
+    /// of the agent it has: that one is stopped, and `agent` started in its
+    /// place.
+    fn swap_agent(&mut self, agent: Agent, model: Model, cx: &mut Context<Self>) {
+        // Dropping the running agent stops it.
+        self.process = None;
+        self._reader = None;
+        self._start = None;
+        self._retry = None;
+        self.agent = agent;
+        self.session_id = None;
+        self.usage = None;
+        self.picked = Some(model.id.clone());
+        self.model = Some(model.resolved);
+        self.heard = false;
+        self.unheard.clear();
+        self.thinking_summaries = true;
+        // Nothing has been said; anything shown was about the other agent.
+        self.transcript = Transcript::default();
+        self.documents.clear();
+        self.opened.clear();
+        self.closed.clear();
+        self.selection.clear();
+        self.list.reset(1);
+        self.scrollbar.rows_changed();
+        self.protocol = Protocol::new(agent, &self.cwd, None);
+        self.composer
+            .update(cx, |composer, cx| composer.set_placeholder(placeholder(agent), cx));
+        self.start(None, cx);
+        cx.emit(AgentEvent::TitleChanged);
+    }
+
+    /// `/model` typed in the message box, with what followed it: the list
+    /// of models for nothing, otherwise the model it names.
+    fn model_command(&mut self, name: &str, cx: &mut Context<Self>) {
+        if name.is_empty() {
+            self.open_model_menu(cx);
+            return;
+        }
+        let found = cx
+            .try_global::<Catalog>()
+            .and_then(|catalog| catalog.find(name))
+            .map(|(agent, model)| (agent, model.clone()));
+        match found {
+            Some((agent, model)) => self.pick_model(agent, model, cx),
+            None => {
+                self.transcript.apply(Update::Notice {
+                    error: true,
+                    text: format!("No model is called \u{201c}{name}\u{201d}. Pick one from the list."),
+                });
+                let dirty = self.transcript.take_dirty();
+                self.sync_list(dirty);
+                self.open_model_menu(cx);
+            }
+        }
+    }
+
+    /// The rows of the list of models: each agent's name, then its models,
+    /// newer ones first, then its older ones if they are shown.
+    fn menu_rows(&self, cx: &App) -> Vec<MenuRow> {
+        let catalog = cx.try_global::<Catalog>();
+        let mut rows = Vec::new();
+        for agent in AGENTS {
+            rows.push(MenuRow::Heading(agent));
+            let offered = catalog.map_or(&[][..], |catalog| catalog.models(agent));
+            rows.extend(
+                offered
+                    .iter()
+                    .filter(|model| !model.more)
+                    .map(|model| MenuRow::Model(agent, model.clone())),
+            );
+            if offered.iter().any(|model| model.more) {
+                rows.push(MenuRow::More(agent));
+                if self.more_models.contains(&agent) {
+                    rows.extend(
+                        offered
+                            .iter()
+                            .filter(|model| model.more)
+                            .map(|model| MenuRow::Model(agent, model.clone())),
+                    );
+                }
+            }
+        }
+        rows
+    }
+
+    fn open_model_menu(&mut self, cx: &mut Context<Self>) {
+        self.model_menu = true;
+        // Older models are shown at once if one of them runs now, and the
+        // arrows start from the model that runs.
+        let current = self.current_model(cx).cloned();
+        if current.as_ref().is_some_and(|model| model.more) {
+            self.more_models.insert(self.agent);
+        }
+        let rows = self.menu_rows(cx);
+        let row = current
+            .map(|model| MenuRow::Model(self.agent, model))
+            .filter(|row| rows.contains(row))
+            .or_else(|| rows.iter().find(|row| matches!(row, MenuRow::Model(..))).cloned());
+        self.highlight_model_row(row, &rows);
+        cx.notify();
+    }
+
+    fn toggle_model_menu(&mut self, cx: &mut Context<Self>) {
+        if self.model_menu {
+            self.close_model_menu(cx);
+        } else {
+            self.open_model_menu(cx);
+        }
+    }
+
+    fn close_model_menu(&mut self, cx: &mut Context<Self>) {
+        if self.model_menu {
+            self.model_menu = false;
+            self.refocus = true;
+            cx.notify();
+        }
+    }
+
+    /// Marks `row` as the one Return picks, scrolled into view.
+    fn highlight_model_row(&mut self, row: Option<MenuRow>, rows: &[MenuRow]) {
+        if let Some(index) = row.as_ref().and_then(|row| rows.iter().position(|other| other == row)) {
+            self.model_scroll.scroll_to_item(index);
+        }
+        self.model_highlight = row;
+    }
+
+    /// Moves the row Return picks to the next one down, or up, that can be
+    /// picked.
+    fn move_model_highlight(&mut self, down: bool, cx: &mut Context<Self>) {
+        let rows = self.menu_rows(cx);
+        let choosable: Vec<usize> = (0..rows.len())
+            .filter(|&index| !matches!(rows[index], MenuRow::Heading(_)))
+            .collect();
+        let at = self
+            .model_highlight
+            .as_ref()
+            .and_then(|row| choosable.iter().position(|&index| rows[index] == *row));
+        let next = match (at, down) {
+            (None, true) => choosable.first(),
+            (None, false) => choosable.last(),
+            (Some(at), true) => choosable.get(at + 1).or(choosable.last()),
+            (Some(at), false) => choosable.get(at.saturating_sub(1)),
+        };
+        let row = next.map(|&index| rows[index].clone());
+        self.highlight_model_row(row, &rows);
+        cx.notify();
+    }
+
+    /// Return in the open list: picks the row the arrows are on.
+    fn choose_highlighted(&mut self, cx: &mut Context<Self>) {
+        match self.model_highlight.clone() {
+            Some(MenuRow::Model(agent, model)) => self.pick_model(agent, model, cx),
+            Some(MenuRow::More(agent)) => self.toggle_more_models(agent, cx),
+            Some(MenuRow::Heading(_)) | None => {}
+        }
+    }
+
+    fn toggle_more_models(&mut self, agent: Agent, cx: &mut Context<Self>) {
+        if !self.more_models.remove(&agent) {
+            self.more_models.insert(agent);
+        }
+        cx.notify();
     }
 
     /// Stops what the agent is doing, keeping the chat open.
@@ -2329,7 +2661,11 @@ impl AgentView {
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let focused = self.composer.focus_handle(cx).is_focused(window);
         let working = self.transcript.working;
+        let picker = self.render_model_picker(window, cx);
+        let menu = self.model_menu.then(|| self.render_model_menu(window, cx));
         let controls = usize::from(working) + usize::from(self.usage.is_some());
+        // The text keeps clear of the buttons in the corner.
+        let reserved = 28. * controls as f32 + picker.as_ref().map_or(0., |(width, _)| width + 4.);
         div()
             .w_full()
             .px(px(12.))
@@ -2367,14 +2703,14 @@ impl AgentView {
                     .child(
                         div()
                             .px(px(12.))
-                            .when(controls > 0, |field| field.pr(px(10. + 28. * controls as f32)))
+                            .when(reserved > 0., |field| field.pr(px(10. + reserved)))
                             .py(px(9.))
                             .min_h(px(20.))
                             .text_size(px(style::TEXT_SIZE))
                             .text_color(theme::text())
                             .child(self.composer.clone()),
                     )
-                    .when(controls > 0, |field| {
+                    .when(reserved > 0., |field| {
                         field.child(
                             div()
                                 .absolute()
@@ -2383,12 +2719,248 @@ impl AgentView {
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
+                                .children(picker.map(|(_, picker)| picker))
                                 .when(working, |row| row.child(render_stop(cx)))
                                 .children(self.usage.map(|(tokens, window)| {
                                     render_context(tokens, window, cx.entity().downgrade())
                                 })),
                         )
-                    }),
+                    })
+                    .children(menu),
+            )
+            .into_any_element()
+    }
+
+    /// The button in the message box that names the model the chat runs on
+    /// and opens the list of the others, with its width. Nothing until a
+    /// model is known.
+    fn render_model_picker(&self, window: &Window, cx: &mut Context<Self>) -> Option<(f32, AnyElement)> {
+        let known = cx
+            .try_global::<Catalog>()
+            .is_some_and(|catalog| AGENTS.iter().any(|&agent| !catalog.models(agent).is_empty()));
+        if !known && self.model.is_none() {
+            return None;
+        }
+        let current = self.current_model(cx).map(|model| model.name.clone());
+        let label: SharedString = match (current, &self.model) {
+            (Some(name), _) => name.into(),
+            (None, Some(running)) => running.clone().into(),
+            (None, None) => "Model".into(),
+        };
+        let text_size = px(style::SMALL_TEXT);
+        let run = TextRun {
+            len: label.len(),
+            font: gpui::font(theme::UI_FONT),
+            color: theme::text_muted().into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let text_width = f32::from(window.text_system().shape_line(label.clone(), text_size, &[run], None).width);
+        // Padding, the gap and the arrow either side of the name.
+        let width = (text_width + 25.).ceil();
+        let button = div()
+            .id("model")
+            .h(px(24.))
+            .w(px(width))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(3.))
+            .rounded(px(style::BUTTON_RADIUS))
+            .cursor_pointer()
+            .text_size(text_size)
+            .line_height(px(16.))
+            .text_color(theme::text_muted())
+            .when(self.model_menu, |button| button.bg(theme::bg_active()))
+            .hover(|style| style.bg(theme::bg_hover()).text_color(theme::text()))
+            .child(div().flex_none().whitespace_nowrap().child(label))
+            .child(icon("chevron-down", px(10.), theme::text_faint()))
+            .on_hover(cx.listener(|this, hovered: &bool, _, _| this.model_button_hovered = *hovered))
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_model_menu(cx);
+            }));
+        Some((width, button.into_any_element()))
+    }
+
+    /// The list of models, Claude Code's and then Codex's, opening upwards
+    /// from above the message box at its right edge.
+    fn render_model_menu(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.current_model(cx).map(|model| model.id.clone());
+        let begun = self.begun();
+        let catalog = cx.try_global::<Catalog>();
+        let notes: Vec<(Agent, Option<&'static str>)> = AGENTS
+            .iter()
+            .map(|&agent| {
+                let offer = catalog.map_or(&Offer::Unknown, |catalog| catalog.offer(agent));
+                let note = match offer {
+                    Offer::Known(_) if agent != self.agent && begun => Some("Opens a new chat"),
+                    Offer::Known(_) => None,
+                    Offer::Unavailable => Some("Not available"),
+                    Offer::Unknown | Offer::Asking => Some("Loading\u{2026}"),
+                };
+                (agent, note)
+            })
+            .collect();
+        let rows: Vec<AnyElement> = self
+            .menu_rows(cx)
+            .into_iter()
+            .enumerate()
+            .map(|(index, menu_row)| {
+                let highlighted = self.model_highlight.as_ref() == Some(&menu_row);
+                match menu_row {
+                    MenuRow::Heading(agent) => {
+                        let note = notes.iter().find(|(other, _)| *other == agent).and_then(|(_, note)| *note);
+                        let name = match agent {
+                            Agent::Claude => "Claude Code",
+                            Agent::Codex => "Codex",
+                        };
+                        div()
+                            .id(("model-heading", index))
+                            .px(px(8.))
+                            .pt(px(if index == 0 { 4. } else { 10. }))
+                            .pb(px(3.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(style::SMALL_TEXT - 0.5))
+                            .line_height(px(16.))
+                            .text_color(theme::text_faint())
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_muted())
+                                    .child(name),
+                            )
+                            .child(div().flex_1())
+                            .children(note)
+                            .into_any_element()
+                    }
+                    MenuRow::Model(agent, model) => {
+                        let chosen = agent == self.agent && current.as_deref() == Some(model.id.as_str());
+                        let name = model.name.clone();
+                        let description = model.description.clone();
+                        div()
+                            .id(("model-row", index))
+                            .px(px(8.))
+                            .py(px(5.))
+                            .flex()
+                            .items_start()
+                            .gap(px(8.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .when(highlighted, |row| row.bg(theme::bg_active()))
+                            .hover(|style| style.bg(theme::bg_active()))
+                            .child(
+                                div()
+                                    .w(px(13.))
+                                    .h(px(18.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .when(chosen, |mark| mark.child(icon("check", px(13.), theme::accent()))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().line_height(px(18.)).child(SharedString::from(name)))
+                                    .when(!description.is_empty(), |text| {
+                                        text.child(
+                                            div()
+                                                .text_size(px(style::SMALL_TEXT - 0.5))
+                                                .line_height(px(16.))
+                                                .text_color(theme::text_faint())
+                                                .child(SharedString::from(description)),
+                                        )
+                                    }),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.pick_model(agent, model.clone(), cx);
+                            }))
+                            .into_any_element()
+                    }
+                    MenuRow::More(agent) => {
+                        let open = self.more_models.contains(&agent);
+                        div()
+                            .id(("more-models", index))
+                            .h(px(26.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .text_color(theme::text_muted())
+                            .when(highlighted, |row| row.bg(theme::bg_active()))
+                            .hover(|style| style.bg(theme::bg_active()))
+                            .child(icon(
+                                if open { "chevron-down" } else { "chevron-right" },
+                                px(13.),
+                                theme::text_faint(),
+                            ))
+                            .child("Older models")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_more_models(agent, cx);
+                            }))
+                            .into_any_element()
+                    }
+                }
+            })
+            .collect();
+        // A list longer than the window scrolls instead of running off it.
+        let max_height = (window.viewport_size().height - px(120.)).max(px(160.));
+        div()
+            .absolute()
+            .bottom(relative(1.))
+            .right_0()
+            .child(
+                deferred(
+                    anchored()
+                        .anchor(Corner::BottomRight)
+                        .offset(point(px(0.), px(-6.)))
+                        .snap_to_window_with_margin(px(8.))
+                        .child(
+                            div()
+                                .id("model-menu")
+                                .occlude()
+                                .w(px(300.))
+                                .max_h(max_height)
+                                .overflow_y_scroll()
+                                .track_scroll(&self.model_scroll)
+                                .p(px(4.))
+                                .flex()
+                                .flex_col()
+                                .bg(theme::bg_sidebar())
+                                .border_1()
+                                .border_color(theme::border_strong())
+                                .rounded(px(8.))
+                                .shadow_lg()
+                                .font_family(theme::UI_FONT)
+                                .text_size(theme::UI_TEXT_SIZE)
+                                .line_height(relative(1.3))
+                                .text_color(theme::text())
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                    // A press on the button toggles the list itself.
+                                    if !this.model_button_hovered {
+                                        this.close_model_menu(cx);
+                                    }
+                                }))
+                                .children(rows),
+                        ),
+                )
+                .with_priority(1),
             )
             .into_any_element()
     }
@@ -2459,27 +3031,26 @@ impl Render for AgentView {
                     .child(self.scrollbar.render()),
             )
             .child(
-                // A column, so the box below is laid out knowing its width:
-                // the text in it wraps, and the box grows to fit.
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(
-                        // A set width that gives way to a narrower pane.
-                        // Full width held to a maximum instead leaves the
-                        // box, in a pane wider than that, measured as if
-                        // it had no width at all: a long message then
-                        // stays on one line instead of wrapping.
-                        div()
-                            .w(px(CONTENT_WIDTH + 24.))
-                            .max_w_full()
-                            .flex()
-                            .flex_col()
-                            .children(changed_files)
-                            .child(composer),
-                    ),
+                // A plain block, which settles the box's width before it
+                // measures its height: the text wraps where it is drawn,
+                // and the box grows to fit.
+                div().w_full().child(
+                    // A set width that gives way to a narrower pane, centered.
+                    // Full width held to a maximum instead leaves the box, in
+                    // a pane wider than that, measured with no width at all,
+                    // so a long message never wraps. Centered in a flex column
+                    // instead, its height is measured at the set width: too
+                    // few rows for a narrower pane, and its bottom runs off the
+                    // window. Centered in a row, it shrinks to its placeholder.
+                    div()
+                        .w(px(CONTENT_WIDTH + 24.))
+                        .max_w_full()
+                        .mx_auto()
+                        .flex()
+                        .flex_col()
+                        .children(changed_files)
+                        .child(composer),
+                ),
             )
     }
 }

@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use super::transcript::{
-    Answer, Ask, Choice, FileDiff, FilesSince, Question, Todo, TodoState, Tool, ToolKind, TurnEnd,
-    Update,
+    Answer, Ask, Choice, FileDiff, FilesSince, Model, Question, Todo, TodoState, Tool, ToolKind,
+    TurnEnd, Update,
 };
 
 /// The most of a chat log read to show its history.
@@ -98,6 +98,12 @@ pub struct Claude {
     files_preview: Option<(String, String)>,
     /// Going back to before a message, as far as it has got.
     rewind: Option<Rewind>,
+    /// The handshake, whose answer lists the models on offer.
+    initialize_request: Option<String>,
+    /// The question about settings, whose answer names the model running.
+    settings_request: Option<String>,
+    /// Switching to another model: the request, and the model.
+    model_request: Option<(String, String)>,
 }
 
 /// Going back to before one of the person's messages: first, if asked,
@@ -127,6 +133,9 @@ impl Claude {
             context: None,
             files_preview: None,
             rewind: None,
+            initialize_request: None,
+            settings_request: None,
+            model_request: None,
         }
     }
 
@@ -136,10 +145,11 @@ impl Claude {
     }
 
     /// The first thing to send: the handshake that lets Nexus answer
-    /// questions about tools.
-    pub fn start(&mut self) -> Vec<String> {
+    /// questions about tools, and `model` to run on, if one was picked.
+    pub fn start(&mut self, model: Option<&str>) -> Vec<String> {
         let id = self.request_id();
-        vec![
+        self.initialize_request = Some(id.clone());
+        let mut lines = vec![
             json!({
                 "type": "control_request",
                 "request_id": id,
@@ -147,7 +157,37 @@ impl Claude {
             })
             .to_string(),
             self.ask_context_usage(),
-        ]
+        ];
+        match model {
+            // Its answer asks which model runs.
+            Some(model) => lines.extend(self.set_model(model)),
+            None => lines.push(self.ask_settings()),
+        }
+        lines
+    }
+
+    /// Switches the chat to `model`, from the next reply on.
+    pub fn set_model(&mut self, model: &str) -> Vec<String> {
+        let id = self.request_id();
+        self.model_request = Some((id.clone(), model.to_string()));
+        vec![json!({
+            "type": "control_request",
+            "request_id": id,
+            "request": {"subtype": "set_model", "model": model},
+        })
+        .to_string()]
+    }
+
+    /// Asks for the settings in force, which name the model running.
+    fn ask_settings(&mut self) -> String {
+        let id = self.request_id();
+        self.settings_request = Some(id.clone());
+        json!({
+            "type": "control_request",
+            "request_id": id,
+            "request": {"subtype": "get_settings"},
+        })
+        .to_string()
     }
 
     /// Asks how full the context is and how much it holds. The summary is
@@ -374,6 +414,30 @@ impl Claude {
                         }
                         (None, false) => updates.push(Update::Rewound(Ok(()))),
                     }
+                }
+                if self.initialize_request.as_deref() == Some(request_id) {
+                    self.initialize_request = None;
+                    let models = models_offered(response.get("response").unwrap_or(&Value::Null));
+                    if !models.is_empty() {
+                        updates.push(Update::Models(models));
+                    }
+                }
+                if self.settings_request.as_deref() == Some(request_id) {
+                    self.settings_request = None;
+                    if let Some(model) = response.pointer("/response/applied/model").and_then(Value::as_str) {
+                        updates.push(Update::Model(model.to_string()));
+                    }
+                }
+                if self.model_request.as_ref().is_some_and(|(request, _)| request == request_id) {
+                    let (_, model) = self.model_request.take().expect("checked above");
+                    if str_at(response, "subtype") == "error" {
+                        updates.push(Update::Notice {
+                            error: true,
+                            text: format!("Couldn't switch to {model}: {}", refusal(response)),
+                        });
+                    }
+                    // Which model runs now, whether or not it switched.
+                    replies.push(self.ask_settings());
                 }
                 if self.usage_request.as_deref() == Some(request_id) {
                     self.usage_request = None;
@@ -945,6 +1009,64 @@ fn context_tokens(usage: &Value) -> u64 {
     .sum()
 }
 
+/// The request the handshake of [`models_request`] goes under.
+const MODELS_REQUEST: &str = "nexus-models";
+
+/// What to send Claude Code to hear only which models it offers: the
+/// handshake, whose answer lists them. No chat is started.
+pub fn models_request() -> String {
+    json!({
+        "type": "control_request",
+        "request_id": MODELS_REQUEST,
+        "request": {"subtype": "initialize"},
+    })
+    .to_string()
+}
+
+/// The models in the answer to [`models_request`], if `line` is that
+/// answer.
+pub fn models_answer(line: &str) -> Option<Vec<Model>> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    let response = value.get("response")?;
+    let answer = str_at(&value, "type") == "control_response"
+        && str_at(response, "request_id") == MODELS_REQUEST;
+    answer.then(|| models_offered(response.get("response").unwrap_or(&Value::Null)))
+}
+
+/// The models the handshake's answer offers, as Claude Code's own `/model`
+/// lists them. Its "Default" entry is another name for one of the others,
+/// so it is left out: the list marks the model that actually runs.
+fn models_offered(answer: &Value) -> Vec<Model> {
+    answer
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let id = model.get("value").and_then(Value::as_str)?;
+            if id == "default" {
+                return None;
+            }
+            let name = model
+                .get("displayName")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(id);
+            Some(Model {
+                id: id.to_string(),
+                resolved: model
+                    .get("resolvedModel")
+                    .and_then(Value::as_str)
+                    .unwrap_or(id)
+                    .to_string(),
+                name: name.to_string(),
+                description: str_at(model, "description").to_string(),
+                more: model.get("overflow").and_then(Value::as_bool).unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
 /// The largest context window among the models a turn used: the chat's own
 /// model has it, while smaller helpers may have had less.
 fn largest_window(result: &Value) -> Option<u64> {
@@ -1361,7 +1483,7 @@ mod tests {
     #[test]
     fn how_full_the_context_is_is_asked_at_the_start_and_after_each_turn() {
         let mut claude = Claude::new(PathBuf::from("/work"));
-        let sent = claude.start();
+        let sent = claude.start(None);
         let asked: Value = serde_json::from_str(&sent[1]).unwrap();
         assert_eq!(asked["request"]["subtype"], "get_context_usage");
         assert_eq!(asked["request"]["detail"], "summary");
@@ -1401,6 +1523,89 @@ mod tests {
         let asked: Value = serde_json::from_str(&replies[0]).unwrap();
         assert_eq!(asked["request"]["subtype"], "get_context_usage");
         assert_ne!(asked["request_id"].as_str().unwrap(), id);
+    }
+
+    #[test]
+    fn the_models_on_offer_and_the_one_running_are_asked_for_at_the_start() {
+        let mut claude = Claude::new(PathBuf::from("/work"));
+        let sent = claude.start(None);
+        let (initialize, initialize_id) = asked(&sent[0]);
+        assert_eq!(initialize["subtype"], "initialize");
+        let (settings, settings_id) = asked(sent.last().unwrap());
+        assert_eq!(settings["subtype"], "get_settings");
+
+        let (updates, _) = claude.read_line(&answer(
+            &initialize_id,
+            "success",
+            json!({"models": [
+                {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default (recommended)", "description": "Opus 5.5 · Best"},
+                {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5", "description": "For complex work"},
+                {"value": "claude-opus-4-8", "displayName": "Opus 4.8", "description": "Older", "overflow": true},
+            ]}),
+        ));
+        assert_eq!(
+            updates,
+            [Update::Models(vec![
+                Model {
+                    id: "opus".into(),
+                    resolved: "claude-opus-5-5".into(),
+                    name: "Opus 5.5".into(),
+                    description: "For complex work".into(),
+                    more: false,
+                },
+                Model {
+                    id: "claude-opus-4-8".into(),
+                    resolved: "claude-opus-4-8".into(),
+                    name: "Opus 4.8".into(),
+                    description: "Older".into(),
+                    more: true,
+                },
+            ])]
+        );
+        let (updates, _) = claude.read_line(&answer(
+            &settings_id,
+            "success",
+            json!({"effective": {"model": "opus"}, "applied": {"model": "claude-opus-5-5", "effort": "high"}}),
+        ));
+        assert_eq!(updates, [Update::Model("claude-opus-5-5".into())]);
+    }
+
+    #[test]
+    fn a_picked_model_is_switched_to_and_then_checked() {
+        let mut claude = Claude::new(PathBuf::from("/work"));
+        // Started with a model picked earlier: switched to before anything else.
+        let sent = claude.start(Some("sonnet"));
+        let (switch, switch_id) = asked(sent.last().unwrap());
+        assert_eq!(switch, json!({"subtype": "set_model", "model": "sonnet"}));
+        assert!(!sent.iter().any(|line| line.contains("get_settings")));
+
+        // Once switched, which model runs is asked.
+        let (updates, replies) = claude.read_line(&answer(&switch_id, "success", json!({})));
+        assert!(updates.is_empty());
+        let (settings, settings_id) = asked(&replies[0]);
+        assert_eq!(settings["subtype"], "get_settings");
+        let (updates, _) = claude.read_line(&answer(
+            &settings_id,
+            "success",
+            json!({"applied": {"model": "claude-sonnet-5-5"}}),
+        ));
+        assert_eq!(updates, [Update::Model("claude-sonnet-5-5".into())]);
+
+        // A refusal says why, and still asks what runs.
+        let (_, refused_id) = asked(&claude.set_model("nonsense")[0]);
+        let refused = json!({
+            "type": "control_response",
+            "response": {"subtype": "error", "request_id": refused_id, "error": "Unknown model"},
+        });
+        let (updates, replies) = claude.read_line(&refused.to_string());
+        assert_eq!(
+            updates,
+            [Update::Notice {
+                error: true,
+                text: "Couldn't switch to nonsense: Unknown model".into(),
+            }]
+        );
+        assert!(replies[0].contains("get_settings"));
     }
 
     /// The request a line Nexus sent asks, and its id.
@@ -1597,5 +1802,33 @@ mod tests {
     fn mcp_tools_get_readable_names() {
         assert_eq!(shown_name("mcp__github__get_issue"), "github: get_issue");
         assert_eq!(shown_name("Bash"), "Bash");
+    }
+
+    #[test]
+    fn the_models_alone_are_asked_for_with_the_handshake() {
+        let (request, id) = asked(&models_request());
+        assert_eq!(request, json!({"subtype": "initialize"}));
+        let listed = answer(
+            &id,
+            "success",
+            json!({"models": [
+                {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default"},
+                {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku 5.5", "description": "Fast"},
+            ]}),
+        );
+        assert_eq!(
+            models_answer(&listed),
+            Some(vec![Model {
+                id: "haiku".into(),
+                resolved: "claude-haiku-5-5".into(),
+                name: "Haiku 5.5".into(),
+                description: "Fast".into(),
+                more: false,
+            }])
+        );
+        // What else it prints on the way is passed over.
+        assert_eq!(models_answer(&answer("nexus-1", "success", json!({"models": []}))), None);
+        assert_eq!(models_answer(r#"{"type":"system","subtype":"commands_changed"}"#), None);
+        assert_eq!(models_answer("not json"), None);
     }
 }

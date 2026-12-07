@@ -18,7 +18,7 @@ use crate::links::home_dir;
 const HEAD_BYTES: u64 = 192 * 1024;
 const TAIL_BYTES: u64 = 128 * 1024;
 const CODEX_HEAD_BYTES: u64 = 768 * 1024;
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Agent {
@@ -403,9 +403,10 @@ fn parse_claude(head: &[u8], head_complete: bool, tail: &[u8]) -> Option<ClaudeP
         if value
             .get("entrypoint")
             .and_then(Value::as_str)
-            .is_some_and(|entry| entry.starts_with("sdk"))
+            .is_some_and(|entry| entry.starts_with("sdk") && entry != "sdk-cli")
         {
-            // Headless SDK runs are not conversations a person resumes.
+            // Programs built on the SDK are not conversations a person
+            // resumes. `sdk-cli` is `claude -p`, which a chat page runs.
             return true;
         }
         if cwd.is_none() {
@@ -669,11 +670,16 @@ mod tests {
     }
 
     #[test]
-    fn claude_skips_sdk_and_empty_sessions() {
+    fn claude_skips_sdk_programs_and_empty_sessions() {
         let sdk =
             br#"{"type":"user","entrypoint":"sdk-ts","message":{"role":"user","content":"run"}}
 "#;
         assert!(parse_claude(sdk, true, b"").is_none());
+        // A chat begun as a page runs `claude -p`, and is listed.
+        let page =
+            br#"{"type":"user","entrypoint":"sdk-cli","message":{"role":"user","content":"fix the tabs"}}
+"#;
+        assert_eq!(parse_claude(page, true, b"").unwrap().title, "fix the tabs");
         let empty = br#"{"type":"mode","mode":"normal"}
 "#;
         assert!(parse_claude(empty, true, b"").is_none());

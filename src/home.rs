@@ -450,6 +450,9 @@ mod tests {
                 files_share: 0.5,
                 tree: SavedNode::Pane { tabs, active: 0 },
                 active_pane: 0,
+                files: Vec::new(),
+                active_file: 0,
+                viewer_share: 1. / 3.,
             }),
         }
     }
@@ -459,6 +462,7 @@ mod tests {
             cwd: "/x".into(),
             chat: None,
             view: None,
+            model: None,
             width: None,
             zoom: None,
         }

@@ -1,5 +1,5 @@
-//! The window's root view: title bar, sidebar (terminals, files, chats) and
-//! the tiled panes.
+//! The window's root view: title bar, sidebar (terminals, files, chats),
+//! the tiled panes, and the file viewer beside them.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -29,8 +29,8 @@ use crate::pane::{
 };
 use crate::session_list::{SessionList, SessionListEvent};
 use crate::sessions::{self, Agent, Session};
-use crate::summary_panel::{SummaryPanel, SummaryPanelEvent, TabEntry};
-use crate::terminal::{SpawnOptions, TerminalView};
+use crate::summary_panel::{PaneEntry, SummaryPanel, SummaryPanelEvent, TabEntry};
+use crate::terminal::{SpawnOptions, Status, TerminalView};
 use crate::theme;
 use crate::theme_picker::ThemePicker;
 use crate::update::UpdateBadge;
@@ -40,8 +40,7 @@ actions!(
     nexus,
     [
         NewTerminal,
-        NewClaude,
-        NewCodex,
+        NewChat,
         CloseTab,
         SplitRight,
         SplitDown,
@@ -79,6 +78,11 @@ const SIDEBAR_MAX: f32 = 620.;
 const SECTION_HEADER: f32 = 28.;
 /// Shortest the file tree or the chat list may be dragged to.
 const SECTION_MIN: f32 = 72.;
+/// The share of the width beside the sidebar the file viewer takes until
+/// its edge is dragged.
+const VIEWER_SHARE: f32 = 1. / 3.;
+/// Narrowest the file viewer, or the panes beside it, may be dragged to.
+const VIEWER_MIN: f32 = 220.;
 
 const SECTION_TERMINALS: usize = 0;
 const SECTION_FILES: usize = 1;
@@ -97,8 +101,9 @@ enum MenuChoice {
     /// Pin the tab's chat to the top of the chat list, or unpin it.
     Pin(bool),
     BookmarkAndClose,
-    /// Open a new tab in the menu's pane running this agent, or a shell.
-    NewTab(Option<Agent>),
+    /// Open a new tab in the menu's pane: a chat, or a terminal.
+    NewChat,
+    NewTerminal,
     /// Show an agent's chat as a page instead of in a terminal, or the
     /// other way round.
     SwitchView,
@@ -120,15 +125,6 @@ enum MenuOrigin {
     NewTab,
 }
 
-/// Where a file that is not open yet gets its tab.
-pub enum FilePlacement<'a> {
-    /// In the focused pane: the file was picked in the sidebar.
-    ActivePane,
-    /// Out of the way of the terminal whose link was clicked: with the files
-    /// already open, or failing that in a new pane beside this one.
-    Beside(&'a Entity<Pane>),
-}
-
 /// Drag payload for the divider between two panes.
 struct SplitDrag {
     split_id: usize,
@@ -141,15 +137,25 @@ struct SidebarDrag;
 /// Drag payload for the boundary between the file tree and the chat list.
 struct SectionDrag;
 
+/// Drag payload for the file viewer's left edge.
+struct ViewerDrag;
+
 pub struct Workspace {
     root: PathBuf,
     focus_handle: FocusHandle,
     file_tree: Entity<FileTree>,
     sessions: Entity<SessionList>,
     center: Node<Entity<Pane>>,
+    /// The pane shortcuts act on: one of the tiled panes, or the file viewer.
     active_pane: Entity<Pane>,
-    /// The pane that most recently received a file, so files gather there.
-    file_pane: Option<WeakEntity<Pane>>,
+    /// The tiled pane that was active last, where new terminals and chats go
+    /// while the file viewer is active.
+    last_terminal_pane: Entity<Pane>,
+    /// Every file opens here, down the right of the window at full height,
+    /// rather than among the terminals. Shown while it has files.
+    viewer: Entity<Pane>,
+    /// The share of the width beside the sidebar the file viewer takes.
+    viewer_share: f32,
     sidebar_width: Pixels,
     sidebar_visible: bool,
     collapsed: [bool; 3],
@@ -208,7 +214,7 @@ impl Workspace {
             window,
             |this, _, event: &FileTreeEvent, window, cx| match event {
                 FileTreeEvent::OpenFile(path, line) => {
-                    this.open_file(path.clone(), *line, FilePlacement::ActivePane, window, cx)
+                    this.open_file(path.clone(), *line, window, cx)
                 }
                 FileTreeEvent::Dismissed => this.focus_active_pane(window, cx),
                 FileTreeEvent::Menu { position, path } => {
@@ -256,6 +262,8 @@ impl Workspace {
             pane
         });
         Self::observe_pane(&pane, window, cx);
+        let viewer = cx.new(|cx| Pane::file_viewer(window, cx));
+        Self::observe_pane(&viewer, window, cx);
         window.set_window_title(&window_title(&root));
 
         let mut this = Self {
@@ -265,7 +273,9 @@ impl Workspace {
             sessions,
             center: Node::Leaf(pane.clone()),
             active_pane: pane.clone(),
-            file_pane: None,
+            last_terminal_pane: pane.clone(),
+            viewer,
+            viewer_share: VIEWER_SHARE,
             sidebar_width: px(280.),
             sidebar_visible: true,
             collapsed: [false; 3],
@@ -318,6 +328,12 @@ impl Workspace {
     fn snapshot(&self, cx: &App) -> SavedLayout {
         let chats = self.running_chats(cx);
         let tree = self.snapshot_node(&self.center, &chats, cx);
+        let (files, active_file) =
+            match self.snapshot_node(&Node::Leaf(self.viewer.clone()), &chats, cx) {
+                SavedNode::Pane { tabs, active } => (tabs, active),
+                SavedNode::Split { .. } => (Vec::new(), 0),
+            };
+        let terminal_pane = self.terminal_pane();
         SavedLayout {
             sidebar_width: f32::from(self.sidebar_width),
             sidebar_visible: self.sidebar_visible,
@@ -327,8 +343,11 @@ impl Workspace {
             active_pane: self
                 .panes()
                 .iter()
-                .position(|pane| *pane == self.active_pane)
+                .position(|pane| *pane == terminal_pane)
                 .unwrap_or(0),
+            files,
+            active_file,
+            viewer_share: self.viewer_share,
         }
     }
 
@@ -425,6 +444,7 @@ impl Workspace {
                                 cwd: terminal.read(cx).cwd(),
                                 chat: chats.get(&terminal.entity_id()).cloned(),
                                 view: None,
+                                model: None,
                                 width,
                                 zoom,
                             },
@@ -432,6 +452,7 @@ impl Workspace {
                                 cwd: view.read(cx).cwd(),
                                 chat: chats.get(&view.entity_id()).cloned(),
                                 view: Some(view.read(cx).agent),
+                                model: view.read(cx).picked_model().map(str::to_owned),
                                 width,
                                 zoom,
                             },
@@ -491,22 +512,81 @@ impl Workspace {
         if layout.files_share.is_finite() {
             self.files_share = layout.files_share.clamp(0.05, 0.95);
         }
+        if layout.viewer_share.is_finite() {
+            self.viewer_share = layout.viewer_share.clamp(0.1, 0.9);
+        }
         self.center = self.restore_node(&layout.tree, window, cx);
+        // The files in the viewer, showing the one that was.
+        let mut showing = None;
+        for (index, tab) in layout.files.iter().enumerate() {
+            let restored = self.restore_file(tab, window, cx);
+            if index == layout.active_file {
+                showing = restored;
+            }
+        }
+        if let Some(index) = showing.and_then(|item| self.viewer.read(cx).index_of(item)) {
+            self.viewer
+                .update(cx, |pane, cx| pane.activate(index, window, cx));
+        }
 
+        let saved_active = self.panes().get(layout.active_pane).cloned();
+        // A layout from before the file viewer may have had panes of files,
+        // which went to the viewer and left those panes empty.
+        for pane in self.panes() {
+            if pane.read(cx).is_empty() {
+                self.center.remove(&pane);
+            }
+        }
         let panes = self.panes();
-        let active = panes
-            .get(layout.active_pane)
-            .or_else(|| panes.first())
-            .cloned()
+        let active = saved_active
+            .clone()
+            .filter(|pane| self.center.contains(pane))
+            .or_else(|| panes.first().cloned())
             .expect("a layout always has a pane");
         self.active_pane = active.clone();
+        self.last_terminal_pane = active.clone();
         active.update(cx, |pane, cx| pane.set_active(true, cx));
+        let no_files = self.viewer.read(cx).is_empty();
         // A workspace with nothing in it would be a dead end.
-        if panes.iter().all(|pane| pane.read(cx).is_empty()) {
+        if no_files && panes.iter().all(|pane| pane.read(cx).is_empty()) {
             self.spawn_terminal(&active, None, window, cx);
         }
+        // Where a pane of files was active, the viewer they went to is.
+        if !no_files && saved_active.is_some_and(|pane| !self.center.contains(&pane)) {
+            let viewer = self.viewer.clone();
+            self.set_active_pane(&viewer, cx);
+        }
         self.sync_open_sessions(cx);
-        active.read(cx).focus_active(window, cx);
+        self.focus_active_pane(window, cx);
+    }
+
+    /// Reopens a file the layout had open, in the file viewer, if it can
+    /// still be shown here. Gives back its tab.
+    fn restore_file(
+        &mut self,
+        tab: &SavedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<EntityId> {
+        let SavedTab::File { path, .. } = tab else {
+            return None;
+        };
+        // Coming back must not start other programs.
+        if !path.is_file() || file_view::opening_for(path) != Opening::Here {
+            return None;
+        }
+        let viewer = self.viewer.clone();
+        if viewer.read(cx).index_of_file(path, cx).is_some() {
+            return None;
+        }
+        let opened = viewer.read(cx).items().len();
+        let view = self.new_file_view(path.clone(), None, window, cx);
+        let id = view.entity_id();
+        viewer.update(cx, |pane, cx| {
+            pane.insert_item(usize::MAX, PaneItem::File(view), window, cx)
+        });
+        restore_look(&viewer, opened, tab, cx);
+        Some(id)
     }
 
     fn restore_node(
@@ -525,6 +605,7 @@ impl Workspace {
                             cwd,
                             chat,
                             view: Some(agent),
+                            model,
                             ..
                         } => {
                             let options = AgentOptions {
@@ -532,6 +613,7 @@ impl Workspace {
                                 cwd: cwd.clone(),
                                 resume: chat.as_ref().map(|chat| chat.id.clone()),
                                 title: chat.as_ref().map(|chat| chat.title.clone()),
+                                model: model.clone(),
                             };
                             self.add_agent_view(&pane, options, window, cx);
                         }
@@ -548,32 +630,12 @@ impl Workspace {
                             };
                             self.spawn_terminal(&pane, Some(options), window, cx);
                         }
-                        SavedTab::File { path, .. } => {
-                            // Coming back must not start other programs.
-                            if path.is_file() && file_view::opening_for(path) == Opening::Here {
-                                let view = self.new_file_view(path.clone(), None, window, cx);
-                                pane.update(cx, |pane, cx| {
-                                    pane.add_item(PaneItem::File(view), window, cx)
-                                });
-                            }
+                        // Saved before the file viewer: the file goes there.
+                        SavedTab::File { .. } => {
+                            self.restore_file(tab, window, cx);
                         }
                     }
-                    // A tab that came back (a file may have gone) is the one
-                    // just added, which is showing.
-                    pane.update(cx, |pane, cx| {
-                        if pane.items().len() <= opened {
-                            return;
-                        }
-                        let (width, zoom) = tab.look();
-                        if let Some(item) = pane.active_item().cloned() {
-                            if let Some(zoom) = zoom {
-                                item.set_zoom(zoom, cx);
-                            }
-                            if let Some(width) = width {
-                                pane.set_tab_width(item.entity_id(), Some(px(width)), cx);
-                            }
-                        }
-                    });
+                    restore_look(&pane, opened, tab, cx);
                 }
                 let active = *active;
                 pane.update(cx, |pane, cx| {
@@ -632,8 +694,29 @@ impl Workspace {
         pane
     }
 
+    /// The tiled panes, which hold the terminals and chats.
     fn panes(&self) -> Vec<Entity<Pane>> {
         self.center.leaves()
+    }
+
+    /// Whether `pane` is one of this window's: a tiled pane or the viewer.
+    fn has_pane(&self, pane: &Entity<Pane>) -> bool {
+        *pane == self.viewer || self.center.contains(pane)
+    }
+
+    /// The pane new terminals and chats go in: the active one, or while the
+    /// file viewer is active, the tiled pane that was active before it.
+    fn terminal_pane(&self) -> Entity<Pane> {
+        if self.center.contains(&self.active_pane) {
+            return self.active_pane.clone();
+        }
+        if self.center.contains(&self.last_terminal_pane) {
+            return self.last_terminal_pane.clone();
+        }
+        self.panes()
+            .into_iter()
+            .next()
+            .expect("there is always a pane")
     }
 
     fn set_active_pane(&mut self, pane: &Entity<Pane>, cx: &mut Context<Self>) {
@@ -641,6 +724,9 @@ impl Workspace {
             self.active_pane
                 .update(cx, |pane, cx| pane.set_active(false, cx));
             self.active_pane = pane.clone();
+        }
+        if self.center.contains(pane) {
+            self.last_terminal_pane = pane.clone();
         }
         pane.update(cx, |pane, cx| pane.set_active(true, cx));
     }
@@ -694,6 +780,10 @@ impl Workspace {
                 pane.update(cx, |_, cx| cx.notify());
             }
         }
+        // The file showing in the viewer keeps up with changes on disk.
+        if let Some(PaneItem::File(file)) = self.viewer.read(cx).active_item().cloned() {
+            file.update(cx, |file, cx| file.check_for_changes(cx));
+        }
         if any_changed {
             // An agent exiting frees its chat to be resumed again.
             self.sync_open_sessions(cx);
@@ -735,19 +825,32 @@ impl Workspace {
         }
     }
 
-    /// Starts a new chat with `agent`, shown as a page.
-    fn spawn_agent(
+    /// Starts a new chat, shown as a page, on `model` of the agent that
+    /// offers it, or else on the model last picked for a chat. The model
+    /// decides which agent runs it: Claude Code, unless one of Codex's was
+    /// picked.
+    fn spawn_chat(
         &mut self,
         pane: &Entity<Pane>,
-        agent: Agent,
+        model: Option<(Agent, String)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let model = model.or_else(|| {
+            cx.global::<Store>()
+                .chat_model()
+                .map(|(agent, model)| (agent, model.to_string()))
+        });
+        let (agent, model) = match model {
+            Some((agent, model)) => (agent, Some(model)),
+            None => (Agent::Claude, None),
+        };
         let options = AgentOptions {
             agent,
             cwd: self.root.clone(),
             resume: None,
             title: None,
+            model,
         };
         self.add_agent_view(pane, options, window, cx);
     }
@@ -809,6 +912,7 @@ impl Workspace {
                     cwd: terminal.read(cx).cwd(),
                     resume: chat.as_ref().map(|chat| chat.id.clone()),
                     title: chat.map(|chat| chat.title),
+                    model: None,
                 };
                 let view = cx.new(|cx| AgentView::new(options, window, cx));
                 self.replace_tab(pane, item, PaneItem::Agent(view), window, cx);
@@ -867,12 +971,13 @@ impl Workspace {
         } else {
             PathBuf::from(&session.cwd)
         };
-        let pane = self.active_pane.clone();
+        let pane = self.terminal_pane();
         let options = AgentOptions {
             agent: session.agent,
             cwd,
             resume: Some(session.id.clone()),
             title: Some(session.title.clone()),
+            model: None,
         };
         self.add_agent_view(&pane, options, window, cx);
         if self.pinned_chats.contains(&session.id) {
@@ -916,58 +1021,46 @@ impl Workspace {
 
     // ---- what each tab is about ---------------------------------------------
 
-    /// Every terminal and agent chat, in sidebar order, as the panel of
-    /// summaries lists them.
-    fn summary_entries(&self, cx: &App) -> Vec<TabEntry> {
+    /// Each tiled pane and the tab it shows, as the summaries over the
+    /// panes describe them.
+    fn summary_entries(&self, cx: &App) -> Vec<PaneEntry> {
         let chats = self.running_chats(cx);
         let sessions = self.sessions.read(cx);
-        let current = self
-            .active_pane
-            .read(cx)
-            .active_item()
-            .map(PaneItem::entity_id);
-        self.sidebar_items(cx)
+        let chat_of = |item: &PaneItem| {
+            chats
+                .get(&item.entity_id())
+                .and_then(|chat| sessions.session(&chat.id))
+        };
+        self.panes()
             .into_iter()
-            .filter_map(|(_, _, item)| {
-                let id = item.entity_id();
-                let chat = chats
-                    .get(&id)
-                    .and_then(|chat| sessions.session(&chat.id));
-                let current = current == Some(id);
-                Some(match &item {
-                    PaneItem::Terminal(terminal) => {
-                        let terminal = terminal.read(cx);
-                        TabEntry {
-                            item: id,
-                            agent: terminal.agent,
-                            title: terminal.title(),
-                            cwd: terminal.cwd(),
-                            process: terminal.process_label(),
-                            status: terminal.status(),
-                            chat,
-                            current,
-                        }
-                    }
-                    PaneItem::Agent(view) => {
-                        let view = view.read(cx);
-                        TabEntry {
-                            item: id,
-                            agent: Some(view.agent),
-                            title: view.title(),
-                            cwd: view.cwd(),
-                            process: String::new(),
-                            status: view.status(),
-                            chat,
-                            current,
-                        }
-                    }
-                    PaneItem::File(_) => return None,
-                })
+            .map(|pane| {
+                let id = pane.entity_id();
+                let current = pane == self.active_pane;
+                let pane = pane.read(cx);
+                let position = pane.active_index();
+                let shown = pane
+                    .active_item()
+                    .map(|item| summary_tab(item, chat_of(item), cx));
+                let hidden_chats = pane
+                    .items()
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| *index != position)
+                    .filter_map(|(_, item)| chat_of(item))
+                    .collect();
+                PaneEntry {
+                    pane: id,
+                    shown,
+                    position,
+                    tabs: pane.items().len(),
+                    hidden_chats,
+                    current,
+                }
             })
             .collect()
     }
 
-    /// Opens the panel saying what each tab is about, or closes it.
+    /// Shows what each tab is about on the panes themselves, or stops.
     fn toggle_tab_summaries(
         &mut self,
         _: &ShowTabSummaries,
@@ -985,19 +1078,22 @@ impl Workspace {
         let panel = cx.new(|cx| SummaryPanel::new(entries, window, cx));
         cx.subscribe_in(&panel, window, |this, _, event: &SummaryPanelEvent, window, cx| {
             match event {
-                SummaryPanelEvent::Show(item) => this.show_item(*item, window, cx),
+                SummaryPanelEvent::Show(pane) => this.show_pane(*pane, window, cx),
+                SummaryPanelEvent::Flip { pane, delta } => this.flip_tab(*pane, *delta, cx),
                 SummaryPanelEvent::Dismissed => this.close_summary_panel(true, window, cx),
                 SummaryPanelEvent::Left => this.close_summary_panel(false, window, cx),
             }
         })
         .detach();
+        // The cards over the panes are drawn here, from the panel's state.
+        cx.observe(&panel, |_, _, cx| cx.notify()).detach();
         window.focus(&panel.focus_handle(cx));
         self.summary_panel = Some(panel);
         cx.notify();
     }
 
-    /// Closes the panel of summaries; `refocus` puts focus back on the tab
-    /// that had it, for when the panel still has it.
+    /// Stops showing the summaries; `refocus` puts focus back on the tab
+    /// that had it, for when the summaries still have it.
     fn close_summary_panel(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.summary_panel.take().is_some() {
             if refocus {
@@ -1007,15 +1103,27 @@ impl Workspace {
         }
     }
 
-    /// Shows the tab holding `item`, closing the panel of summaries.
-    fn show_item(&mut self, item: EntityId, window: &mut Window, cx: &mut Context<Self>) {
-        let found = self.panes().into_iter().find_map(|pane| {
-            let index = pane.read(cx).index_of(item)?;
-            Some((pane, index))
-        });
+    /// Goes to the pane `pane`, as it is showing, closing the summaries.
+    fn show_pane(&mut self, pane: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self.panes().into_iter().find(|each| each.entity_id() == pane);
         self.close_summary_panel(found.is_none(), window, cx);
-        if let Some((pane, index)) = found {
-            pane.update(cx, |pane, cx| pane.activate(index, window, cx));
+        if let Some(pane) = found {
+            self.set_active_pane(&pane, cx);
+            pane.read(cx).focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Flips the pane `pane` to the tab `delta` places along, with the
+    /// summaries left open over it.
+    fn flip_tab(&mut self, pane: EntityId, delta: isize, cx: &mut Context<Self>) {
+        let Some(pane) = self.panes().into_iter().find(|each| each.entity_id() == pane) else {
+            return;
+        };
+        pane.update(cx, |pane, cx| pane.show_next(delta, cx));
+        if let Some(panel) = self.summary_panel.clone() {
+            let entries = self.summary_entries(cx);
+            panel.update(cx, |panel, cx| panel.set_entries(entries, cx));
         }
     }
 
@@ -1036,42 +1144,6 @@ impl Workspace {
     }
 
     // ---- files --------------------------------------------------------------
-
-    /// Picks the pane a newly opened file goes in.
-    fn file_target(
-        &mut self,
-        placement: FilePlacement,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<Pane> {
-        let source = match placement {
-            FilePlacement::ActivePane => return self.active_pane.clone(),
-            FilePlacement::Beside(source) => source,
-        };
-        if let Some(pane) = self.file_pane.as_ref().and_then(|pane| pane.upgrade()) {
-            if self.center.contains(&pane) {
-                return pane;
-            }
-        }
-        if let Some(pane) = self
-            .panes()
-            .into_iter()
-            .find(|pane| pane.read(cx).has_files())
-        {
-            return pane;
-        }
-        if source.read(cx).is_empty() {
-            return source.clone();
-        }
-        let pane = self.create_pane(window, cx);
-        self.center.split(
-            source,
-            pane.clone(),
-            Direction::Right,
-            &mut self.next_split_id,
-        );
-        pane
-    }
 
     /// A viewer for `path`, with the links in it wired up.
     fn new_file_view(
@@ -1094,9 +1166,7 @@ impl Workspace {
                     let path = view.read(cx).path().to_path_buf();
                     this.open_path_menu(*position, path, cx)
                 }
-                FileViewEvent::OpenPath(path) => {
-                    this.open_file(path.clone(), None, FilePlacement::ActivePane, window, cx)
-                }
+                FileViewEvent::OpenPath(path) => this.open_file(path.clone(), None, window, cx),
                 FileViewEvent::ReviewStep { path, last } => {
                     this.review_step(view.clone(), path.clone(), *last, window, cx)
                 }
@@ -1106,15 +1176,16 @@ impl Workspace {
         view
     }
 
+    /// Shows a file in the file viewer, at `line` if one is given: in its
+    /// tab if it has one, or else in a new tab there.
     pub fn open_file(
         &mut self,
         path: PathBuf,
         line: Option<u32>,
-        placement: FilePlacement,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_file(path, line, placement, window, cx);
+        self.show_file(path, line, window, cx);
     }
 
     /// Opens a file as [`Self::open_file`] does, and gives back its viewer
@@ -1124,7 +1195,6 @@ impl Workspace {
         &mut self,
         path: PathBuf,
         line: Option<u32>,
-        placement: FilePlacement,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(Entity<FileView>, bool)> {
@@ -1147,40 +1217,33 @@ impl Workspace {
             return Some((file, true));
         }
 
-        let target = self.file_target(placement, window, cx);
         let view = self.new_file_view(path.clone(), line, window, cx);
-        target.update(cx, |pane, cx| {
+        self.viewer.update(cx, |pane, cx| {
             pane.add_item(PaneItem::File(view.clone()), window, cx)
         });
-        self.file_pane = Some(target.downgrade());
         self.file_tree.update(cx, |tree, cx| tree.reveal(&path, cx));
         cx.notify();
         Some((view, false))
     }
 
-    /// Brings forward the tab already showing `path`, if there is one.
+    /// Brings forward the viewer's tab already showing `path`, if it has
+    /// one.
     fn go_to_open_file(
         &mut self,
         path: &Path,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<FileView>> {
-        for pane in self.panes() {
-            let Some(index) = pane.read(cx).index_of_file(path, cx) else {
-                continue;
-            };
-            let file = pane.update(cx, |pane, cx| {
-                pane.activate(index, window, cx);
-                match pane.active_item() {
-                    Some(PaneItem::File(file)) => Some(file.clone()),
-                    _ => None,
-                }
-            });
-            self.file_pane = Some(pane.downgrade());
-            self.file_tree.update(cx, |tree, cx| tree.reveal(path, cx));
-            return file;
-        }
-        None
+        let index = self.viewer.read(cx).index_of_file(path, cx)?;
+        let file = self.viewer.update(cx, |pane, cx| {
+            pane.activate(index, window, cx);
+            match pane.active_item() {
+                Some(PaneItem::File(file)) => Some(file.clone()),
+                _ => None,
+            }
+        });
+        self.file_tree.update(cx, |tree, cx| tree.reveal(path, cx));
+        file
     }
 
     /// Shows a file a chat changed with the chat's changes marked in it,
@@ -1190,12 +1253,10 @@ impl Workspace {
         path: PathBuf,
         line: Option<u32>,
         chat: WeakEntity<AgentView>,
-        source: &Entity<Pane>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let placement = FilePlacement::Beside(source);
-        let Some((view, was_open)) = self.show_file(path, line, placement, window, cx) else {
+        let Some((view, was_open)) = self.show_file(path, line, window, cx) else {
             return;
         };
         let start = line.is_none().then_some(ReviewStart::First);
@@ -1220,19 +1281,16 @@ impl Workspace {
         let path = links::normalize(&path);
         let start = Some(if last { ReviewStart::Last } else { ReviewStart::First });
         if file_view::opening_for(&path) != Opening::Here {
-            return self.open_file(path, None, FilePlacement::ActivePane, window, cx);
+            return self.open_file(path, None, window, cx);
         }
         if let Some(file) = self.go_to_open_file(&path, window, cx) {
             file.update(cx, |file, cx| file.review(chat, start, false, cx));
             return;
         }
-        let Some(pane) = self
-            .panes()
-            .into_iter()
-            .find(|pane| pane.read(cx).index_of(from.entity_id()).is_some())
-        else {
+        let pane = self.viewer.clone();
+        if pane.read(cx).index_of(from.entity_id()).is_none() {
             return;
-        };
+        }
         let view = self.new_file_view(path.clone(), None, window, cx);
         view.update(cx, |view, cx| view.review(chat, start, true, cx));
         if from.read(cx).reviews_in_own_tab() {
@@ -1243,18 +1301,11 @@ impl Workspace {
                 pane.insert_item(index, PaneItem::File(view), window, cx);
             });
         }
-        self.file_pane = Some(pane.downgrade());
         self.file_tree.update(cx, |tree, cx| tree.reveal(&path, cx));
         cx.notify();
     }
 
-    fn open_link(
-        &mut self,
-        target: &LinkTarget,
-        source: &Entity<Pane>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_link(&mut self, target: &LinkTarget, window: &mut Window, cx: &mut Context<Self>) {
         match target {
             LinkTarget::Url(url) => cx.open_url(url),
             LinkTarget::File { path, is_dir, .. } if *is_dir => {
@@ -1263,15 +1314,7 @@ impl Workspace {
                 self.file_tree.update(cx, |tree, cx| tree.reveal(path, cx));
                 cx.notify();
             }
-            LinkTarget::File { path, line, .. } => {
-                self.open_file(
-                    path.clone(),
-                    *line,
-                    FilePlacement::Beside(source),
-                    window,
-                    cx,
-                )
-            }
+            LinkTarget::File { path, line, .. } => self.open_file(path.clone(), *line, window, cx),
         }
     }
 
@@ -1290,6 +1333,7 @@ impl Workspace {
                 self.reveal_active_file(cx);
                 cx.notify();
             }
+            PaneEvent::Emptied if *pane == self.viewer => self.viewer_emptied(window, cx),
             PaneEvent::Emptied => self.remove_pane(pane, window, cx),
             PaneEvent::Changed => {
                 self.sync_open_sessions(cx);
@@ -1298,7 +1342,7 @@ impl Workspace {
                 }
                 cx.notify();
             }
-            PaneEvent::Open(target) => self.open_link(target, pane, window, cx),
+            PaneEvent::Open(target) => self.open_link(target, window, cx),
             PaneEvent::Split(direction) => self.split_pane(pane, *direction, window, cx),
             PaneEvent::ContextMenu {
                 position,
@@ -1338,8 +1382,11 @@ impl Workspace {
                 self.dismiss_item_menu(cx);
                 self.spawn_terminal(pane, None, window, cx)
             }
+            PaneEvent::NewChat { agent, model } => {
+                self.spawn_chat(pane, Some((*agent, model.clone())), window, cx)
+            }
             PaneEvent::Review { path, line, chat } => {
-                self.review_file(path.clone(), *line, chat.clone(), pane, window, cx)
+                self.review_file(path.clone(), *line, chat.clone(), window, cx)
             }
             PaneEvent::NewTabMenu { button } => {
                 // A second click on the `+` closes its menu.
@@ -1385,10 +1432,21 @@ impl Workspace {
         let Some(source) = self
             .panes()
             .into_iter()
+            .chain([self.viewer.clone()])
             .find(|pane| pane.entity_id() == from)
         else {
             return;
         };
+        // Files stay in the file viewer, and terminals and chats out of it.
+        let is_file = {
+            let source = source.read(cx);
+            source
+                .index_of(item)
+                .is_some_and(|index| matches!(source.items()[index], PaneItem::File(_)))
+        };
+        if is_file != (*target == self.viewer) {
+            return;
+        }
         let same_pane = source == *target;
         // A width the tab was dragged to goes with it.
         let width = source.read(cx).tab_width(item);
@@ -1586,7 +1644,7 @@ impl Workspace {
             }
             _ => {}
         }
-        if !self.center.contains(&menu.pane) {
+        if !self.has_pane(&menu.pane) {
             return;
         }
         let close = match choice {
@@ -1594,11 +1652,11 @@ impl Workspace {
                 self.split_pane(&menu.pane, direction, window, cx);
                 false
             }
-            MenuChoice::NewTab(Some(agent)) => {
-                self.spawn_agent(&menu.pane, agent, window, cx);
+            MenuChoice::NewChat => {
+                self.spawn_chat(&menu.pane, None, window, cx);
                 false
             }
-            MenuChoice::NewTab(None) => {
+            MenuChoice::NewTerminal => {
                 self.spawn_terminal(&menu.pane, None, window, cx);
                 false
             }
@@ -1628,9 +1686,9 @@ impl Workspace {
                    glyph: &'static str,
                    label: &'static str,
                    choice: Option<MenuChoice>| {
-            // An agent's row has the agent's color, as its tabs do.
+            // A new chat's row stands out from the rest.
             let tint = match choice {
-                Some(MenuChoice::NewTab(Some(agent))) => terminal_glyph(Some(agent)).1,
+                Some(MenuChoice::NewChat) => theme::accent(),
                 _ => theme::text_muted(),
             };
             let row = div()
@@ -1715,23 +1773,12 @@ impl Workspace {
         match menu.origin {
             MenuOrigin::Path => {}
             MenuOrigin::NewTab => rows.extend([
-                row(
-                    "menu-new-claude",
-                    "sparkle",
-                    "Claude Code",
-                    Some(MenuChoice::NewTab(Some(Agent::Claude))),
-                ),
-                row(
-                    "menu-new-codex",
-                    "sparkle",
-                    "Codex",
-                    Some(MenuChoice::NewTab(Some(Agent::Codex))),
-                ),
+                row("menu-new-chat", "sparkle", "Chat", Some(MenuChoice::NewChat)),
                 row(
                     "menu-new-terminal",
                     "terminal",
                     "Terminal",
-                    Some(MenuChoice::NewTab(None)),
+                    Some(MenuChoice::NewTerminal),
                 ),
             ]),
             MenuOrigin::TerminalText => {
@@ -1869,6 +1916,17 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The file viewer's last file closed. It hides, giving the terminals
+    /// the whole width again, and they get the focus if it had it.
+    fn viewer_emptied(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_pane == self.viewer {
+            let pane = self.terminal_pane();
+            self.set_active_pane(&pane, cx);
+            self.focus_active_pane(window, cx);
+        }
+        cx.notify();
+    }
+
     fn focus_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_pane.read(cx).focus_active(window, cx);
     }
@@ -1889,7 +1947,11 @@ impl Workspace {
     }
 
     fn cycle_pane(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let panes = self.panes();
+        let mut panes = self.panes();
+        // The file viewer comes after the tiled panes, while it is showing.
+        if !self.viewer.read(cx).is_empty() {
+            panes.push(self.viewer.clone());
+        }
         let Some(position) = panes.iter().position(|pane| *pane == self.active_pane) else {
             return;
         };
@@ -2119,7 +2181,7 @@ impl Workspace {
             .size(px(20.))
             .on_click(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
-                let pane = this.active_pane.clone();
+                let pane = this.terminal_pane();
                 this.spawn_terminal(&pane, None, window, cx);
             }))
             .into_any_element()];
@@ -2342,19 +2404,10 @@ impl Workspace {
             .child(div().flex_1())
             .child(self.update_badge.clone())
             .child(
-                self.render_launch_button("launch-claude", "sparkle", theme::claude(), "Claude")
+                self.render_launch_button("launch-chat", "sparkle", theme::accent(), "Chat")
                     .on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
-                        let pane = this.active_pane.clone();
-                        this.spawn_agent(&pane, Agent::Claude, window, cx);
-                    })),
-            )
-            .child(
-                self.render_launch_button("launch-codex", "sparkle", theme::codex(), "Codex")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
-                        let pane = this.active_pane.clone();
-                        this.spawn_agent(&pane, Agent::Codex, window, cx);
+                        this.new_chat(&NewChat, window, cx);
                     })),
             )
             .child(
@@ -2408,9 +2461,91 @@ impl Workspace {
         }
     }
 
+    /// The tiled panes, with the file viewer down their right at full height
+    /// while it has files open.
+    fn render_panes(&self, center: AnyElement, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let viewer_open = !self.viewer.read(cx).is_empty();
+        let share = if viewer_open { self.viewer_share } else { 0. };
+        div()
+            .id("panes")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .child(
+                div()
+                    .h_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .w(relative(1. - share))
+                    .child(center),
+            )
+            .when(viewer_open, |panes| {
+                panes
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .w(px(1.))
+                            .h_full()
+                            .bg(theme::border())
+                            .child(
+                                div()
+                                    .id("viewer-resize")
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(-3.))
+                                    .w(px(7.))
+                                    .cursor_col_resize()
+                                    .on_drag(ViewerDrag, |_, _, _, cx| cx.new(|_| EmptyView))
+                                    // A double-click gives it its usual third back.
+                                    .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                                        if event.click_count() == 2 {
+                                            this.viewer_share = VIEWER_SHARE;
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .w(relative(share))
+                            .child(self.viewer.clone()),
+                    )
+            })
+            .on_drag_move::<ViewerDrag>(cx.listener(
+                |this, event: &DragMoveEvent<ViewerDrag>, _, cx| {
+                    let extent = f32::from(event.bounds.size.width);
+                    let offset = f32::from(event.event.position.x - event.bounds.left());
+                    // The panes are the first of the two sections.
+                    let Some(panes) = boundary_share(offset, extent, VIEWER_MIN) else {
+                        return;
+                    };
+                    let share = 1. - panes;
+                    if (share - this.viewer_share).abs() > 0.0005 {
+                        this.viewer_share = share;
+                        cx.notify();
+                    }
+                },
+            ))
+    }
+
     fn render_node(&self, node: &Node<Entity<Pane>>, cx: &mut Context<Self>) -> AnyElement {
         match node {
-            Node::Leaf(pane) => pane.clone().into_any_element(),
+            Node::Leaf(pane) => match &self.summary_panel {
+                // While the summaries show, each pane has its own over it.
+                Some(panel) => div()
+                    .relative()
+                    .size_full()
+                    .child(pane.clone())
+                    .children(SummaryPanel::overlay(panel, pane.entity_id(), cx))
+                    .into_any_element(),
+                None => pane.clone().into_any_element(),
+            },
             Node::Split {
                 id,
                 axis,
@@ -2465,19 +2600,17 @@ impl Workspace {
 
     // ---- actions ------------------------------------------------------------
 
+    // New terminals and chats go among the tiled panes, never in the file
+    // viewer.
+
     fn new_terminal(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {
-        let pane = self.active_pane.clone();
+        let pane = self.terminal_pane();
         self.spawn_terminal(&pane, None, window, cx);
     }
 
-    fn new_claude(&mut self, _: &NewClaude, window: &mut Window, cx: &mut Context<Self>) {
-        let pane = self.active_pane.clone();
-        self.spawn_agent(&pane, Agent::Claude, window, cx);
-    }
-
-    fn new_codex(&mut self, _: &NewCodex, window: &mut Window, cx: &mut Context<Self>) {
-        let pane = self.active_pane.clone();
-        self.spawn_agent(&pane, Agent::Codex, window, cx);
+    fn new_chat(&mut self, _: &NewChat, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.terminal_pane();
+        self.spawn_chat(&pane, None, window, cx);
     }
 
     /// Zooms the tab that is showing in the focused pane.
@@ -2521,12 +2654,12 @@ impl Workspace {
     }
 
     fn split_right(&mut self, _: &SplitRight, window: &mut Window, cx: &mut Context<Self>) {
-        let pane = self.active_pane.clone();
+        let pane = self.terminal_pane();
         self.split_pane(&pane, Direction::Right, window, cx);
     }
 
     fn split_down(&mut self, _: &SplitDown, window: &mut Window, cx: &mut Context<Self>) {
-        let pane = self.active_pane.clone();
+        let pane = self.terminal_pane();
         self.split_pane(&pane, Direction::Down, window, cx);
     }
 
@@ -2595,8 +2728,7 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(Self::new_terminal))
-            .on_action(cx.listener(Self::new_claude))
-            .on_action(cx.listener(Self::new_codex))
+            .on_action(cx.listener(Self::new_chat))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(ZoomChange::In, cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(ZoomChange::Out, cx)))
             .on_action(cx.listener(|this, _: &ResetZoom, _, cx| this.zoom(ZoomChange::Reset, cx)))
@@ -2662,11 +2794,76 @@ impl Render for Workspace {
                     .when(self.sidebar_visible, |body| {
                         body.child(self.render_sidebar(cx))
                     })
-                    .child(div().flex_1().min_w_0().h_full().child(center))
+                    .child(self.render_panes(center, cx))
                     // Over the sidebar and panes, below the title bar.
                     .children(self.summary_panel.clone()),
             )
             .children(self.render_item_menu(cx))
+    }
+}
+
+/// Gives a tab just restored into `pane` the width and zoom it was left
+/// with. `opened` is how many tabs the pane had before, so a tab that did
+/// not come back (a file may have gone) changes nothing; one that did is
+/// the one showing.
+fn restore_look(pane: &Entity<Pane>, opened: usize, tab: &SavedTab, cx: &mut App) {
+    pane.update(cx, |pane, cx| {
+        if pane.items().len() <= opened {
+            return;
+        }
+        let (width, zoom) = tab.look();
+        if let Some(item) = pane.active_item().cloned() {
+            if let Some(zoom) = zoom {
+                item.set_zoom(zoom, cx);
+            }
+            if let Some(width) = width {
+                pane.set_tab_width(item.entity_id(), Some(px(width)), cx);
+            }
+        }
+    });
+}
+
+/// The tab `item` as the summary over its pane describes it, with the chat
+/// it shows or runs, if that is known.
+fn summary_tab(item: &PaneItem, chat: Option<Session>, cx: &App) -> TabEntry {
+    match item {
+        PaneItem::Terminal(terminal) => {
+            let terminal = terminal.read(cx);
+            TabEntry {
+                agent: terminal.agent,
+                title: terminal.title(),
+                cwd: terminal.cwd(),
+                process: terminal.process_label(),
+                status: terminal.status(),
+                chat,
+                file: None,
+            }
+        }
+        PaneItem::Agent(view) => {
+            let view = view.read(cx);
+            TabEntry {
+                agent: Some(view.agent),
+                title: view.title(),
+                cwd: view.cwd(),
+                process: String::new(),
+                status: view.status(),
+                chat,
+                file: None,
+            }
+        }
+        PaneItem::File(file) => {
+            let file = file.read(cx);
+            let path = file.path().to_path_buf();
+            TabEntry {
+                agent: None,
+                title: file.title().to_string(),
+                cwd: path.parent().map(Path::to_path_buf).unwrap_or_default(),
+                process: String::new(),
+                status: Status::Idle,
+                chat: None,
+                file: Some(path),
+            }
+        }
     }
 }
 

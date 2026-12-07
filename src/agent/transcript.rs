@@ -75,6 +75,42 @@ pub enum Update {
     },
     /// Whether the agent went back to before a message, or why not.
     Rewound(Result<(), String>),
+    /// The models the agent can run the chat with.
+    Models(Vec<Model>),
+    /// The model the chat runs on now, as the agent names it.
+    Model(String),
+}
+
+/// A model an agent offers to run a chat with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Model {
+    /// What the agent is told to switch to.
+    pub id: String,
+    /// What the agent calls it once running, as Claude Code turns an alias
+    /// such as `sonnet` into a full name.
+    pub resolved: String,
+    pub name: String,
+    pub description: String,
+    /// One of the older models, kept out of the way.
+    pub more: bool,
+}
+
+/// The model among `models` that `running` names: by the name it runs
+/// under, then by what it is asked for by, then either without a suffix
+/// such as `[1m]`.
+pub fn model_named<'a>(models: &'a [Model], running: &str) -> Option<&'a Model> {
+    fn bare(name: &str) -> &str {
+        name.split('[').next().unwrap_or(name)
+    }
+    models
+        .iter()
+        .find(|model| model.resolved == running)
+        .or_else(|| models.iter().find(|model| model.id == running))
+        .or_else(|| {
+            models
+                .iter()
+                .find(|model| bare(&model.resolved) == bare(running) || bare(&model.id) == bare(running))
+        })
 }
 
 /// The files changed since a message, and the lines added and taken out.
@@ -624,7 +660,9 @@ impl Transcript {
             | Update::Usage { .. }
             | Update::RetryLater
             | Update::FilesSince { .. }
-            | Update::Rewound(_) => {}
+            | Update::Rewound(_)
+            | Update::Models(_)
+            | Update::Model(_) => {}
             Update::UserId(id) => {
                 // The latest of the person's messages, if it has no id yet.
                 let latest = self
@@ -990,6 +1028,28 @@ fn push_capped(out: &mut String, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_running_model_is_found_by_any_of_its_names() {
+        let model = |id: &str, resolved: &str| Model {
+            id: id.into(),
+            resolved: resolved.into(),
+            name: id.to_uppercase(),
+            description: String::new(),
+            more: false,
+        };
+        let models = [
+            model("opus", "claude-opus-5-5"),
+            model("sonnet", "claude-sonnet-5-5"),
+            model("sonnet[1m]", "claude-sonnet-5-5[1m]"),
+        ];
+        let found = |running: &str| model_named(&models, running).map(|model| model.id.as_str());
+        assert_eq!(found("claude-sonnet-5-5"), Some("sonnet"));
+        assert_eq!(found("claude-sonnet-5-5[1m]"), Some("sonnet[1m]"));
+        assert_eq!(found("opus"), Some("opus"));
+        assert_eq!(found("claude-opus-5-5[1m]"), Some("opus"));
+        assert_eq!(found("claude-haiku-5-5"), None);
+    }
 
     fn texts(transcript: &Transcript) -> Vec<String> {
         transcript

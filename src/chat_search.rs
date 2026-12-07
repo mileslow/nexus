@@ -84,18 +84,68 @@ pub fn push_capped(out: &mut String, text: &str, max_chars: usize) {
     }
 }
 
+/// How Claude Code marks text pasted into a message:
+/// `<pasted_content id="23ef">…</pasted_content id="23ef">`.
+const PASTE_OPEN: &str = "<pasted_content";
+const PASTE_CLOSE: &str = "</pasted_content";
+
 fn push_message(out: &mut String, speaker: &str, text: &str) {
     let text = text.trim();
-    // Wrappers the harness adds around what the person typed.
-    let injected = speaker == USER
+    let user = speaker == USER;
+    // Wrappers the harness adds around what the person typed. A message
+    // that starts with a paste starts with a tag too, but it is their own.
+    let injected = user
+        && !text.starts_with(PASTE_OPEN)
         && (text.starts_with('<') || text.starts_with("# AGENTS.md") || text.starts_with("Caveat:"));
     if text.is_empty() || injected {
         return;
     }
+    let mut body = String::new();
+    if user && text.contains(PASTE_OPEN) {
+        push_unwrapped(&mut body, text);
+    } else {
+        push_capped(&mut body, text, MESSAGE_CHARS);
+    }
+    if body.is_empty() {
+        return;
+    }
     out.push_str(speaker);
     out.push_str(": ");
-    push_capped(out, text, MESSAGE_CHARS);
+    out.push_str(&body);
     out.push_str("\n\n");
+}
+
+/// Appends a message with the marks around its pastes taken off. Each
+/// paste and each stretch of typing goes on a line of its own and is
+/// capped on its own, so a long paste doesn't cut off what was typed after.
+fn push_unwrapped(out: &mut String, text: &str) {
+    let mut push_part = |part: &str| {
+        let part = part.trim();
+        if !part.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            push_capped(out, part, MESSAGE_CHARS);
+        }
+    };
+    let mut rest = text;
+    while let Some(start) = rest.find(PASTE_OPEN) {
+        let Some(open) = rest[start..].find('>') else {
+            break;
+        };
+        push_part(&rest[..start]);
+        let pasted = &rest[start + open + 1..];
+        let (inside, after) = match pasted.find(PASTE_CLOSE) {
+            Some(close) => {
+                let end = pasted[close..].find('>').map_or(pasted.len(), |i| close + i + 1);
+                (&pasted[..close], &pasted[end..])
+            }
+            None => (pasted, ""),
+        };
+        push_part(inside);
+        rest = after;
+    }
+    push_part(rest);
 }
 
 /// One line per tool use: enough to find a chat by a file or command.
@@ -305,7 +355,9 @@ fn text_file(session: &Session, texts: &Path) -> Option<PathBuf> {
 
 const INDEX_FILE: &str = "index.tsv";
 const CHATS_FOLDER: &str = "chats";
-const TEXTS_FOLDER: &str = "text-v1";
+/// Named for the version of `chat_text`, so a change to what is kept reads
+/// every chat again instead of trusting texts made the old way.
+const TEXTS_FOLDER: &str = "text-v2";
 
 const SCHEMA: &str = r#"{"type":"object","properties":{"matches":{"type":"array","items":{"type":"object","properties":{"key":{"type":"string"},"reason":{"type":"string"}},"required":["key","reason"],"additionalProperties":false}}},"required":["matches"],"additionalProperties":false}"#;
 
@@ -502,6 +554,36 @@ mod tests {
             text,
             "USER: page the export\n\nTOOL shell: bash -lc rg cursor\nTOOL apply_patch: *** Begin Patch *** Update File: jobs/export.py\nAGENT: Added a server-side cursor.\n\n"
         );
+    }
+
+    #[test]
+    fn pasted_text_is_kept_with_what_was_typed() {
+        let text = claude(&[
+            r#"{"type":"user","message":{"content":"<pasted_content id=\"23ef\">\nThe export times out\n</pasted_content id=\"23ef\">\ncan you fix this"}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"text","text":"look at <pasted_content id=\"9\">trace</pasted_content id=\"9\"> and <pasted_content id=\"a\">log</pasted_content id=\"a\">"}]}}"#,
+            // A harness note that quotes a paste is still left out.
+            r#"{"type":"user","message":{"content":"<task-notification><pasted_content id=\"1\">x</pasted_content id=\"1\"></task-notification>"}}"#,
+        ]);
+        assert_eq!(
+            text,
+            "USER: The export times out\ncan you fix this\n\nUSER: look at\ntrace\nand\nlog\n\n"
+        );
+    }
+
+    #[test]
+    fn a_long_paste_leaves_room_for_what_was_typed() {
+        let mut out = String::new();
+        let paste = "x".repeat(MESSAGE_CHARS + 10);
+        push_message(
+            &mut out,
+            USER,
+            &format!("<pasted_content id=\"a\">{paste}</pasted_content id=\"a\">\nfix this"),
+        );
+        assert!(out.ends_with("x […]\nfix this\n\n"));
+        // A paste that is never closed runs to the end of the message.
+        let mut out = String::new();
+        push_message(&mut out, USER, "<pasted_content id=\"b\">half a paste");
+        assert_eq!(out, "USER: half a paste\n\n");
     }
 
     #[test]

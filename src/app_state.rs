@@ -30,6 +30,9 @@ pub enum SavedTab {
         /// chat in a terminal.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         view: Option<Agent>,
+        /// The model picked for the chat shown as a page, if one was.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
         /// The width the tab was dragged to, in pixels, if it was.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         width: Option<f32>,
@@ -106,13 +109,28 @@ pub struct SavedLayout {
     /// The share of the height Files and Chats divide that goes to Files.
     #[serde(default = "even_share")]
     pub files_share: f32,
+    /// The terminals and chats. Layouts saved before the file viewer may
+    /// have files here too.
     pub tree: SavedNode,
     /// Index of the active pane, counting panes left to right, top to bottom.
     pub active_pane: usize,
+    /// The files open in the file viewer down the window's right side.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<SavedTab>,
+    /// Which of those files is showing.
+    #[serde(default)]
+    pub active_file: usize,
+    /// The share of the width beside the sidebar the file viewer takes.
+    #[serde(default = "third")]
+    pub viewer_share: f32,
 }
 
 fn even_share() -> f32 {
     0.5
+}
+
+fn third() -> f32 {
+    1. / 3.
 }
 
 impl SavedLayout {
@@ -120,7 +138,7 @@ impl SavedLayout {
     pub fn counts(&self) -> (usize, usize) {
         let (mut terminals, mut files) = (0, 0);
         self.tree.count(&mut terminals, &mut files);
-        (terminals, files)
+        (terminals, files + self.files.len())
     }
 }
 
@@ -164,10 +182,20 @@ impl ChatMarks {
     }
 }
 
+/// A model picked for chats, and the agent that runs it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChatModel {
+    pub agent: Agent,
+    pub model: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AppState {
     #[serde(default)]
     pub theme: Option<String>,
+    /// The model last picked for a chat, which new chats start on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_model: Option<ChatModel>,
     #[serde(default)]
     pub chats: ChatMarks,
     #[serde(default)]
@@ -311,6 +339,25 @@ impl Store {
         }
     }
 
+    /// The model new chats start on, and the agent that runs it: the one
+    /// last picked, if one was.
+    pub fn chat_model(&self) -> Option<(Agent, &str)> {
+        self.state
+            .chat_model
+            .as_ref()
+            .map(|chosen| (chosen.agent, chosen.model.as_str()))
+    }
+
+    pub fn set_chat_model(&mut self, agent: Agent, model: &str) {
+        if self.chat_model() != Some((agent, model)) {
+            self.state.chat_model = Some(ChatModel {
+                agent,
+                model: model.to_string(),
+            });
+            self.save();
+        }
+    }
+
     pub fn recent(&self) -> Vec<WorkspaceRecord> {
         self.state.recent()
     }
@@ -398,6 +445,7 @@ mod tests {
                                     title: "Fix login".into(),
                                 }),
                                 view: None,
+                                model: None,
                                 width: Some(320.),
                                 zoom: Some(1.25),
                             },
@@ -405,6 +453,7 @@ mod tests {
                                 cwd: "/work/app/web".into(),
                                 chat: None,
                                 view: None,
+                                model: None,
                                 width: None,
                                 zoom: None,
                             },
@@ -416,6 +465,7 @@ mod tests {
                                     title: "Speed up tests".into(),
                                 }),
                                 view: Some(Agent::Codex),
+                                model: Some("gpt-6.2-sol".into()),
                                 width: None,
                                 zoom: None,
                             },
@@ -433,6 +483,20 @@ mod tests {
                 ],
             },
             active_pane: 1,
+            files: vec![
+                SavedTab::File {
+                    path: "/work/app/README.md".into(),
+                    width: None,
+                    zoom: None,
+                },
+                SavedTab::File {
+                    path: "/work/app/src/lib.rs".into(),
+                    width: None,
+                    zoom: Some(1.1),
+                },
+            ],
+            active_file: 1,
+            viewer_share: 0.4,
         }
     }
 
@@ -446,6 +510,10 @@ mod tests {
             "unchanged"
         );
         state.theme = Some("Nord".into());
+        state.chat_model = Some(ChatModel {
+            agent: Agent::Codex,
+            model: "gpt-6.2-astra".into(),
+        });
         assert!(ChatMarks::set(&mut state.chats.pinned, "abc", true));
         assert!(ChatMarks::set(&mut state.chats.bookmarked, "abc", true));
         assert!(ChatMarks::set(&mut state.chats.bookmarked, "def", true));
@@ -459,7 +527,9 @@ mod tests {
         assert!(restored.chats.pinned.contains("abc"));
         assert_eq!(restored.chats.bookmarked.len(), 1);
         assert_eq!(restored.layout_for(Path::new("/work/app")), Some(layout()));
-        assert_eq!(layout().counts(), (3, 1));
+        // Files in the viewer count, as do those an older layout kept
+        // among the panes.
+        assert_eq!(layout().counts(), (3, 3));
     }
 
     #[test]
@@ -496,6 +566,11 @@ mod tests {
         );
         let layout = state.layout_for(Path::new("/a")).expect("layout");
         assert_eq!(layout.files_share, 0.5);
+        // ... and one saved before the file viewer: no files in it, and it
+        // takes its usual third.
+        assert!(layout.files.is_empty());
+        assert_eq!(layout.active_file, 0);
+        assert!((layout.viewer_share - 1. / 3.).abs() < 1e-6);
         // Unknown fields from a newer version are ignored.
         let state = AppState::parse(br#"{"theme": "Nord", "future": 1}"#);
         assert_eq!(state.theme.as_deref(), Some("Nord"));
@@ -510,13 +585,14 @@ mod tests {
                 cwd: "/a".into(),
                 chat: None,
                 view: None,
+                model: None,
                 width: None,
                 zoom: None,
             }
         );
         // A plain terminal is written as before, without the new fields.
         let written = serde_json::to_string(&tab).unwrap();
-        for field in ["view", "width", "zoom"] {
+        for field in ["view", "model", "width", "zoom"] {
             assert!(!written.contains(field), "{written}");
         }
     }

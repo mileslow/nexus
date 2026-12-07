@@ -1,4 +1,5 @@
-//! A pane: a strip of tabs over one visible terminal or file.
+//! A pane: a strip of tabs over one visible terminal or file. The file
+//! viewer is a pane too, one that holds only files.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -99,6 +100,9 @@ pub enum PaneEvent {
     Open(LinkTarget),
     Split(Direction),
     NewTerminal,
+    /// A chat in this pane picked a model of the other agent after it had
+    /// begun: start a new chat on that model beside it.
+    NewChat { agent: Agent, model: String },
     /// The `+` was clicked: offer a choice of what the new tab runs, in a
     /// menu dropped down from the button, which is at `button`.
     NewTabMenu { button: Bounds<Pixels> },
@@ -212,6 +216,8 @@ struct TabResize {
 pub struct DraggedTab {
     pane: EntityId,
     item: EntityId,
+    /// Whether the tab shows a file, which only the file viewer takes.
+    file: bool,
     title: SharedString,
     glyph: &'static str,
     color: Rgba,
@@ -293,6 +299,9 @@ pub struct Pane {
     /// workspace last worked out. They lead the strip, in the order they
     /// were pinned in.
     pinned: HashSet<EntityId>,
+    /// Whether this is the file viewer, which holds only files and the
+    /// panes beside it none.
+    holds_files: bool,
 }
 
 impl EventEmitter<PaneEvent> for Pane {}
@@ -357,7 +366,23 @@ impl Pane {
             new_tab_button: Rc::default(),
             tab_widths: HashMap::new(),
             pinned: HashSet::new(),
+            holds_files: false,
         }
+    }
+
+    /// The file viewer: a pane for files only, with no buttons for new
+    /// tabs or splits.
+    pub fn file_viewer(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self {
+            holds_files: true,
+            ..Self::new(window, cx)
+        }
+    }
+
+    /// Whether a dragged tab may be dropped here: files go only to the file
+    /// viewer, and terminals and chats only to the other panes.
+    fn takes(&self, tab: &DraggedTab) -> bool {
+        tab.file == self.holds_files
     }
 
     /// Says which tabs show a pinned chat, and moves this pane's to the
@@ -448,12 +473,6 @@ impl Pane {
         self.items.is_empty()
     }
 
-    pub fn has_files(&self) -> bool {
-        self.items
-            .iter()
-            .any(|item| matches!(item, PaneItem::File(_)))
-    }
-
     pub fn index_of_file(&self, path: &Path, cx: &App) -> Option<usize> {
         self.items.iter().position(|item| match item {
             PaneItem::File(file) => file.read(cx).path() == path,
@@ -531,6 +550,10 @@ impl Pane {
                     path: path.clone(),
                     line: *line,
                     chat: agent.downgrade(),
+                }),
+                AgentEvent::NewChat { agent, model } => cx.emit(PaneEvent::NewChat {
+                    agent: *agent,
+                    model: model.clone(),
                 }),
             });
             self.subscriptions.insert(agent.entity_id(), subscription);
@@ -711,6 +734,18 @@ impl Pane {
         }
     }
 
+    /// Shows the tab `delta` places along, going round at the ends, without
+    /// moving focus to it: for flipping through a pane's tabs while the
+    /// summaries over the panes have focus.
+    pub fn show_next(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let count = self.items.len() as isize;
+        if count > 1 {
+            self.active = (self.active as isize + delta).rem_euclid(count) as usize;
+            cx.emit(PaneEvent::Changed);
+            cx.notify();
+        }
+    }
+
     fn render_tab(
         &self,
         index: usize,
@@ -740,6 +775,7 @@ impl Pane {
         let dragged = DraggedTab {
             pane: cx.entity_id(),
             item: item.entity_id(),
+            file: matches!(item, PaneItem::File(_)),
             title: title.clone(),
             glyph: glyph_name,
             color: glyph_color,
@@ -909,6 +945,7 @@ impl Pane {
             // Tabs can be dragged to reorder them, onto another pane to move
             // them there, or onto a pane's edge to split it.
             .on_drag(dragged, |tab, _, _, cx| cx.new(|_| TabPreview(tab.clone())))
+            .can_drop(takes_tab(self.holds_files))
             .drag_over::<DraggedTab>(|style, _, _, _| style.bg(theme::bg_active()))
             .on_drop(cx.listener(move |this, tab: &DraggedTab, window, cx| {
                 this.drop_on_tabs(tab, Some(index), window, cx)
@@ -955,50 +992,54 @@ impl Pane {
                         }),
                     )
                     // The empty part of the strip takes drops at the end.
+                    .can_drop(takes_tab(self.holds_files))
                     .drag_over::<DraggedTab>(|style, _, _, _| style.bg(theme::bg_hover()))
                     .on_drop(cx.listener(|this, tab: &DraggedTab, window, cx| {
                         this.drop_on_tabs(tab, None, window, cx)
                     })),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(1.))
-                    .px(px(4.))
-                    .child(
-                        icon_button("new-terminal", "plus")
-                            .relative()
-                            .child(
-                                canvas(
-                                    move |bounds, _, _| new_tab_button.set(bounds),
-                                    |_, _, _, _| {},
+            // The file viewer only ever gets files opened into it.
+            .when(!self.holds_files, |bar| {
+                bar.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(1.))
+                        .px(px(4.))
+                        .child(
+                            icon_button("new-terminal", "plus")
+                                .relative()
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| new_tab_button.set(bounds),
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full(),
                                 )
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .size_full(),
-                            )
-                            // A click offers an agent or a shell; Shift-click
-                            // opens a shell straight away.
-                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                                if event.modifiers().shift {
-                                    cx.emit(PaneEvent::NewTerminal);
-                                } else {
-                                    cx.emit(PaneEvent::NewTabMenu {
-                                        button: this.new_tab_button.get(),
-                                    });
-                                }
-                            })),
-                    )
-                    .child(icon_button("split-right", "split-right").on_click(
-                        cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Split(Direction::Right))),
-                    ))
-                    .child(icon_button("split-down", "split-down").on_click(
-                        cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Split(Direction::Down))),
-                    )),
-            )
+                                // A click offers an agent or a shell; Shift-click
+                                // opens a shell straight away.
+                                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                    if event.modifiers().shift {
+                                        cx.emit(PaneEvent::NewTerminal);
+                                    } else {
+                                        cx.emit(PaneEvent::NewTabMenu {
+                                            button: this.new_tab_button.get(),
+                                        });
+                                    }
+                                })),
+                        )
+                        .child(icon_button("split-right", "split-right").on_click(
+                            cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Split(Direction::Right))),
+                        ))
+                        .child(icon_button("split-down", "split-down").on_click(
+                            cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Split(Direction::Down))),
+                        )),
+                )
+            })
     }
 }
 
@@ -1030,6 +1071,14 @@ impl Render for Pane {
             Some(PaneItem::Terminal(terminal)) => terminal.clone().into_any_element(),
             Some(PaneItem::File(file)) => file.clone().into_any_element(),
             Some(PaneItem::Agent(agent)) => agent.clone().into_any_element(),
+            None if self.holds_files => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme::text_faint())
+                .child("No open files")
+                .into_any_element(),
             None => div()
                 .size_full()
                 .flex()
@@ -1067,17 +1116,38 @@ impl Render for Pane {
                     .children(drop_overlay)
                     .on_drag_move::<DraggedTab>(cx.listener(
                         |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
-                            let zone = drop_zone(event.bounds, event.event.position);
+                            let zone = if this.takes(event.drag(cx)) {
+                                drop_zone(event.bounds, event.event.position)
+                            } else {
+                                None
+                            };
+                            // The file viewer is not split: a tab dropped
+                            // anywhere on it joins its tabs.
+                            let zone = match zone {
+                                Some(DropZone::Edge(_)) if this.holds_files => Some(DropZone::Center),
+                                zone => zone,
+                            };
                             if this.drop_zone != zone {
                                 this.drop_zone = zone;
                                 cx.notify();
                             }
                         },
                     ))
+                    .can_drop(takes_tab(self.holds_files))
                     .on_drop(cx.listener(|this, tab: &DraggedTab, window, cx| {
                         this.drop_on_body(tab, window, cx)
                     })),
             )
+    }
+}
+
+/// Lets through a dragged tab only where it may go: a file only onto the
+/// file viewer (`holds_files`), anything else only onto another pane.
+fn takes_tab(holds_files: bool) -> impl Fn(&dyn std::any::Any, &mut Window, &mut App) -> bool {
+    move |value, _, _| {
+        value
+            .downcast_ref::<DraggedTab>()
+            .is_none_or(|tab| tab.file == holds_files)
     }
 }
 

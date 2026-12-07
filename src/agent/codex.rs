@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use super::transcript::{
-    Answer, Ask, Choice, FileDiff, Todo, TodoState, Tool, ToolKind, TurnEnd, Update,
+    Answer, Ask, Choice, FileDiff, Model, Todo, TodoState, Tool, ToolKind, TurnEnd, Update,
 };
 
 /// How many past turns of a resumed thread are shown.
@@ -31,6 +31,8 @@ enum Sent {
     Turn,
     /// Going back to before one of the person's messages.
     Revert,
+    /// The models on offer.
+    Models,
     Other,
 }
 
@@ -58,6 +60,8 @@ pub struct Codex {
     open_attempts: u32,
     /// The past turn whose messages are being read, which names them.
     history_turn: Option<String>,
+    /// The model picked for the chat, which each turn is started with.
+    model: Option<String>,
 }
 
 /// How many times to ask for a thread that another program still has open,
@@ -77,6 +81,7 @@ impl Codex {
             waiting: HashMap::new(),
             open_attempts: 0,
             history_turn: None,
+            model: None,
         }
     }
 
@@ -84,13 +89,17 @@ impl Codex {
     fn open_thread(&mut self) -> String {
         self.open_attempts += 1;
         let cwd = self.cwd.to_string_lossy().into_owned();
+        let mut params = json!({"cwd": cwd});
+        if let Some(model) = &self.model {
+            params["model"] = json!(model);
+        }
         match self.resume.clone() {
-            Some(thread) => self.request(
-                "thread/resume",
-                json!({"threadId": thread, "cwd": cwd, "excludeTurns": true}),
-                Sent::Thread,
-            ),
-            None => self.request("thread/start", json!({"cwd": cwd}), Sent::Thread),
+            Some(thread) => {
+                params["threadId"] = json!(thread);
+                params["excludeTurns"] = json!(true);
+                self.request("thread/resume", params, Sent::Thread)
+            }
+            None => self.request("thread/start", params, Sent::Thread),
         }
     }
 
@@ -110,7 +119,10 @@ impl Codex {
             .to_string()
     }
 
-    pub fn start(&mut self) -> Vec<String> {
+    /// The first thing to send, with the `model` to run on, if one was
+    /// picked.
+    pub fn start(&mut self, model: Option<&str>) -> Vec<String> {
+        self.model = model.map(str::to_owned);
         let version = env!("CARGO_PKG_VERSION");
         vec![self.request(
             "initialize",
@@ -135,13 +147,21 @@ impl Codex {
                 json!({"threadId": thread, "expectedTurnId": turn, "input": input}),
                 Sent::Other,
             ),
-            None => self.request(
-                "turn/start",
-                json!({"threadId": thread, "input": input}),
-                Sent::Turn,
-            ),
+            None => {
+                let mut params = json!({"threadId": thread, "input": input});
+                if let Some(model) = &self.model {
+                    params["model"] = json!(model);
+                }
+                self.request("turn/start", params, Sent::Turn)
+            }
         };
         vec![line]
+    }
+
+    /// Runs the chat on `model` from the next turn on; a turn under way
+    /// keeps the model it started with.
+    pub fn set_model(&mut self, model: &str) {
+        self.model = Some(model.to_string());
     }
 
     /// Goes back to before the turn `turn` began, dropping it and every
@@ -221,6 +241,10 @@ impl Codex {
                 updates.push(Update::Rewound(Err(text.to_string())));
                 return;
             }
+            // An older Codex lists no models: the chat runs on as before.
+            if kind == Sent::Models {
+                return;
+            }
             updates.push(Update::Notice {
                 error: true,
                 text: match kind {
@@ -239,6 +263,12 @@ impl Codex {
                 replies.push(json!({"jsonrpc": "2.0", "method": "initialized"}).to_string());
                 let line = self.open_thread();
                 replies.push(line);
+            }
+            Sent::Models => {
+                let models = models_listed(result);
+                if !models.is_empty() {
+                    updates.push(Update::Models(models));
+                }
             }
             Sent::Thread => {
                 let thread = result.get("thread").unwrap_or(&Value::Null);
@@ -272,6 +302,8 @@ impl Codex {
                 } else {
                     replies.extend(self.flush_queued());
                 }
+                let line = self.request("model/list", json!({}), Sent::Models);
+                replies.push(line);
             }
             Sent::History => {
                 let turns = result.get("data").and_then(Value::as_array);
@@ -318,6 +350,12 @@ impl Codex {
         let item_id = || str_at(params, "itemId").to_string();
         let delta = || str_at(params, "delta").to_string();
         match method {
+            // The server ran a turn on another model than the one asked for.
+            "model/rerouted" => {
+                if let Some(model) = params.get("toModel").and_then(Value::as_str) {
+                    updates.push(Update::Model(model.to_string()));
+                }
+            }
             "turn/started" => {
                 self.turn = params
                     .pointer("/turn/id")
@@ -662,6 +700,66 @@ impl Codex {
     }
 }
 
+/// The models a `model/list` answer lists, leaving out those the server
+/// keeps out of its own picker.
+fn models_listed(result: &Value) -> Vec<Model> {
+    result
+        .get("data")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|model| model.get("hidden") != Some(&Value::Bool(true)))
+        .filter_map(|model| {
+            let id = model.get("model").or_else(|| model.get("id")).and_then(Value::as_str)?;
+            let name = model
+                .get("displayName")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(id);
+            Some(Model {
+                id: id.to_string(),
+                resolved: id.to_string(),
+                name: name.to_string(),
+                description: str_at(model, "description").to_string(),
+                more: false,
+            })
+        })
+        .collect()
+}
+
+/// The id the model list is asked for under by [`models_request`].
+const MODELS_REQUEST: u64 = 2;
+
+/// What to send the app server to hear only which models it offers: the
+/// handshake, then the list. No thread is opened.
+pub fn models_request() -> Vec<String> {
+    let version = env!("CARGO_PKG_VERSION");
+    vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {"name": "nexus", "title": "Nexus", "version": version},
+                "capabilities": null,
+            },
+        })
+        .to_string(),
+        json!({"jsonrpc": "2.0", "method": "initialized"}).to_string(),
+        json!({"jsonrpc": "2.0", "id": MODELS_REQUEST, "method": "model/list", "params": {}})
+            .to_string(),
+    ]
+}
+
+/// The models in the answer to [`models_request`], if `line` is that
+/// answer: none when the server could not list them.
+pub fn models_answer(line: &str) -> Option<Vec<Model>> {
+    let message: Value = serde_json::from_str(line).ok()?;
+    let answer = message.get("method").is_none()
+        && message.get("id").and_then(Value::as_u64) == Some(MODELS_REQUEST);
+    answer.then(|| message.get("result").map(models_listed).unwrap_or_default())
+}
+
 fn str_at<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
@@ -869,7 +967,7 @@ mod tests {
     #[test]
     fn the_handshake_starts_a_thread_then_sends_what_waited() {
         let mut codex = Codex::new(PathBuf::from("/work"), None);
-        let start = codex.start();
+        let start = codex.start(None);
         assert_eq!(sent(&start[0])["method"], "initialize");
         // Typed before the thread is ready: held back.
         assert!(codex.send("hello").is_empty());
@@ -893,12 +991,63 @@ mod tests {
         assert_eq!(turn["method"], "turn/start");
         assert_eq!(turn["params"]["threadId"], "th1");
         assert_eq!(turn["params"]["input"][0]["text"], "hello");
+        assert!(turn["params"].get("model").is_none());
+    }
+
+    #[test]
+    fn the_models_on_offer_are_asked_for_once_the_thread_is_open() {
+        let mut codex = Codex::new(PathBuf::from("/work"), None);
+        codex.start(None);
+        codex.read_line(r#"{"id":1,"result":{}}"#);
+        let (_, replies) = codex.read_line(r#"{"id":2,"result":{"thread":{"id":"th"},"model":"gpt-a"}}"#);
+        let list = sent(replies.last().unwrap());
+        assert_eq!(list["method"], "model/list");
+        let reply = json!({"id": list["id"], "result": {"data": [
+            {"id": "gpt-a", "model": "gpt-a", "displayName": "GPT-A", "description": "Fast", "hidden": false, "isDefault": true},
+            {"id": "gpt-h", "model": "gpt-h", "displayName": "GPT-H", "description": "", "hidden": true, "isDefault": false},
+        ], "nextCursor": null}});
+        let (updates, _) = codex.read_line(&reply.to_string());
+        assert_eq!(
+            updates,
+            [Update::Models(vec![Model {
+                id: "gpt-a".into(),
+                resolved: "gpt-a".into(),
+                name: "GPT-A".into(),
+                description: "Fast".into(),
+                more: false,
+            }])]
+        );
+        // An older Codex without the list says nothing about it.
+        let mut codex = with_thread();
+        let id = codex.request("model/list", json!({}), Sent::Models);
+        let refusal = json!({"id": sent(&id)["id"], "error": {"code": -32601, "message": "unknown method"}});
+        assert!(codex.read_line(&refusal.to_string()).0.is_empty());
+    }
+
+    #[test]
+    fn a_picked_model_opens_the_thread_and_starts_each_turn() {
+        let mut codex = Codex::new(PathBuf::from("/work"), Some("th".into()));
+        codex.start(Some("gpt-b"));
+        let (_, replies) = codex.read_line(r#"{"id":1,"result":{}}"#);
+        let resume = sent(&replies[1]);
+        assert_eq!(resume["method"], "thread/resume");
+        assert_eq!(resume["params"]["model"], "gpt-b");
+
+        let mut codex = with_thread();
+        codex.set_model("gpt-c");
+        let turn = sent(&codex.send("hi")[0]);
+        assert_eq!(turn["params"]["model"], "gpt-c");
+        // A model the server switched to instead is shown as the one running.
+        let (updates, _) = codex.read_line(
+            r#"{"method":"model/rerouted","params":{"threadId":"th","turnId":"t","fromModel":"gpt-c","toModel":"gpt-d","reason":"x"}}"#,
+        );
+        assert_eq!(updates, [Update::Model("gpt-d".into())]);
     }
 
     #[test]
     fn a_thread_still_held_elsewhere_is_asked_for_again() {
         let mut codex = Codex::new(PathBuf::from("/work"), Some("th".into()));
-        codex.start();
+        codex.start(None);
         let (_, replies) = codex.read_line(r#"{"id":1,"result":{}}"#);
         assert_eq!(sent(&replies[1])["method"], "thread/resume");
         let held = |id: u64| {
@@ -1021,7 +1170,7 @@ mod tests {
     #[test]
     fn a_resumed_thread_shows_its_history_in_order() {
         let mut codex = Codex::new(PathBuf::from("/work"), Some("th".into()));
-        codex.start();
+        codex.start(None);
         let (_, replies) = codex.read_line(r#"{"id":1,"result":{}}"#);
         let resume = sent(&replies[1]);
         assert_eq!(resume["method"], "thread/resume");
@@ -1051,5 +1200,26 @@ mod tests {
         assert_eq!(unwrap_shell(r#"/bin/zsh -lc 'echo "hi"'"#), r#"echo "hi""#);
         assert_eq!(unwrap_shell(r#"bash -lc "echo \"x\"""#), r#"echo "x""#);
         assert_eq!(unwrap_shell("cargo build"), "cargo build");
+    }
+
+    #[test]
+    fn the_models_alone_are_asked_for_without_opening_a_thread() {
+        let lines: Vec<Value> = models_request().iter().map(|line| sent(line)).collect();
+        let methods: Vec<&str> = lines.iter().map(|line| line["method"].as_str().unwrap()).collect();
+        assert_eq!(methods, ["initialize", "initialized", "model/list"]);
+        let id = &lines[2]["id"];
+        let listed = json!({"id": id, "result": {"data": [
+            {"id": "gpt-a", "model": "gpt-a", "displayName": "GPT-A", "description": "Fast", "hidden": false},
+            {"id": "gpt-h", "model": "gpt-h", "displayName": "GPT-H", "hidden": true},
+        ]}});
+        let models = models_answer(&listed.to_string()).unwrap();
+        assert_eq!(models.iter().map(|model| model.name.as_str()).collect::<Vec<_>>(), ["GPT-A"]);
+        // A refusal lists none; the handshake's answer and the server's own
+        // requests are passed over.
+        let refused = json!({"id": id, "error": {"code": -32601, "message": "unknown method"}});
+        assert_eq!(models_answer(&refused.to_string()), Some(Vec::new()));
+        assert_eq!(models_answer(&json!({"id": 1, "result": {}}).to_string()), None);
+        let asking = json!({"id": id, "method": "item/commandExecution/requestApproval", "params": {}});
+        assert_eq!(models_answer(&asking.to_string()), None);
     }
 }

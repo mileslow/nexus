@@ -26,6 +26,7 @@ mod platform;
 mod selection;
 mod session_list;
 mod scrollbar;
+mod search_log;
 mod sessions;
 mod summary_panel;
 mod tab_summary;
@@ -47,7 +48,7 @@ use platform::keys;
 use app_state::Store;
 use update::Updater;
 use workspace::{
-    CloseTab, NewClaude, NewCodex, NewTerminal, NewWindow, NextPane, NextTab, OpenFolder, PrevPane,
+    CloseTab, NewChat, NewTerminal, NewWindow, NextPane, NextTab, OpenFolder, PrevPane,
     PrevTab, Quit, SearchChats, SearchFiles, ShowTabSummaries, SelectTerminal1, SelectTerminal2, SelectTerminal3, SelectTerminal4,
     SelectTerminal5, SelectTerminal6, SelectTerminal7, SelectTerminal8, SelectTerminal9, SplitDown,
     SplitRight, ToggleSidebar, ZoomIn, ZoomOut, ResetZoom,
@@ -98,8 +99,7 @@ fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(keys("cmd-shift-n", "ctrl-shift-n"), NewWindow, None),
         KeyBinding::new(keys("cmd-t", "ctrl-shift-t"), NewTerminal, None),
-        KeyBinding::new(keys("cmd-shift-c", "alt-shift-c"), NewClaude, None),
-        KeyBinding::new(keys("cmd-shift-x", "alt-shift-x"), NewCodex, None),
+        KeyBinding::new(keys("cmd-shift-c", "alt-shift-c"), NewChat, None),
         KeyBinding::new(keys("cmd-w", "ctrl-shift-w"), CloseTab, None),
         KeyBinding::new(keys("cmd-d", "ctrl-shift-d"), SplitRight, None),
         KeyBinding::new(keys("cmd-shift-d", "ctrl-shift-e"), SplitDown, None),
@@ -163,8 +163,7 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Open Folder…", OpenFolder),
                 MenuItem::separator(),
                 MenuItem::action("New Terminal", NewTerminal),
-                MenuItem::action("New Claude Chat", NewClaude),
-                MenuItem::action("New Codex Chat", NewCodex),
+                MenuItem::action("New Chat", NewChat),
                 MenuItem::separator(),
                 MenuItem::action("Close Tab", CloseTab),
             ],

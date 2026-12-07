@@ -1,14 +1,16 @@
-//! The panel `⌘I` opens over a workspace: every terminal and chat tab, in
-//! sidebar order, with what each chat is about and where it was left.
+//! What each tab is about, shown on the panes themselves while `⌘I` has it
+//! open: every pane gets a card over its body saying what the tab it shows
+//! is about and where it was left, and a bar of keys sits at the bottom of
+//! the window. A pane's other tabs can be flipped through in place.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, relative, AnyElement, App, Context, EntityId, EventEmitter, FocusHandle,
-    Focusable, FontWeight, KeyDownEvent, MouseButton, ScrollHandle, Subscription,
-    Task, Window,
+    div, prelude::*, px, relative, AnyElement, App, Context, Entity, EntityId, EventEmitter,
+    FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Subscription, Task,
+    WeakEntity, Window,
 };
 
 use crate::assets::icon;
@@ -19,17 +21,10 @@ use crate::sessions::{self, Agent, Session};
 use crate::tab_summary::{Job, Summaries, Summary};
 use crate::terminal::Status;
 use crate::theme;
+use crate::workspace::{NextPane, NextTab, PrevPane, PrevTab};
 
-/// The shortcut that opens and closes the panel, as the hint spells it.
-const SHORTCUT: &str = if cfg!(target_os = "macos") {
-    "⌘I"
-} else {
-    "Ctrl+Shift+I"
-};
-
-/// One tab, as the panel lists it.
+/// The tab a pane shows, as its card describes it.
 pub struct TabEntry {
-    pub item: EntityId,
     pub agent: Option<Agent>,
     pub title: String,
     pub cwd: PathBuf,
@@ -38,26 +33,46 @@ pub struct TabEntry {
     pub status: Status,
     /// The chat the tab shows or runs, once it is known and on disk.
     pub chat: Option<Session>,
-    /// The tab being looked at when the panel opened.
+    /// The file the tab shows, when it is a file rather than a terminal or
+    /// a chat.
+    pub file: Option<PathBuf>,
+}
+
+/// One pane, as the card over it describes it.
+pub struct PaneEntry {
+    pub pane: EntityId,
+    /// The tab the pane shows, unless it has none.
+    pub shown: Option<TabEntry>,
+    /// Which of the pane's tabs is showing (zero-based), and how many it has.
+    pub position: usize,
+    pub tabs: usize,
+    /// The chats in the pane's other tabs, summarized ahead of being
+    /// flipped to.
+    pub hidden_chats: Vec<Session>,
+    /// The pane being worked in when the summaries were opened.
     pub current: bool,
 }
 
 pub enum SummaryPanelEvent {
-    /// Go to this tab.
+    /// Go to this pane, closing the summaries.
     Show(EntityId),
-    /// Closed from the panel: focus goes back where it was.
+    /// Show the tab `delta` places along in this pane, leaving the
+    /// summaries open.
+    Flip { pane: EntityId, delta: isize },
+    /// Closed from the summaries: focus goes back where it was.
     Dismissed,
-    /// Focus moved elsewhere, which closes the panel and leaves focus there.
+    /// Focus moved elsewhere, which closes the summaries and leaves focus
+    /// there.
     Left,
 }
 
 pub struct SummaryPanel {
     focus_handle: FocusHandle,
-    entries: Vec<TabEntry>,
+    entries: Vec<PaneEntry>,
+    /// The pane whose card Return goes to and `[` `]` flip.
     highlighted: usize,
-    scroll: ScrollHandle,
-    /// Chats summaries were asked for while the panel has been open, so each
-    /// is asked for once per opening.
+    /// Chats summaries were asked for while the summaries have been open,
+    /// so each is asked for once per opening.
     requested: HashSet<String>,
     /// Keeps the time spent on a summary moving.
     _tick: Task<()>,
@@ -73,14 +88,14 @@ impl Focusable for SummaryPanel {
 }
 
 impl SummaryPanel {
-    pub fn new(entries: Vec<TabEntry>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(entries: Vec<PaneEntry>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         cx.default_global::<Summaries>();
         let subscriptions = vec![
             cx.observe_global::<Summaries>(|_, cx| cx.notify()),
             cx.on_focus_out(&focus_handle, window, |_, _, window, cx| {
                 // Another app being brought forward takes focus from every
-                // window; the panel is still there on coming back.
+                // window; the summaries are still there on coming back.
                 if window.is_window_active() {
                     cx.emit(SummaryPanelEvent::Left);
                 }
@@ -97,30 +112,34 @@ impl SummaryPanel {
             focus_handle,
             entries: Vec::new(),
             highlighted,
-            scroll: ScrollHandle::new(),
             requested: HashSet::new(),
             _tick: tick,
             _subscriptions: subscriptions,
         };
         panel.set_entries(entries, cx);
-        panel.scroll.scroll_to_item(panel.highlighted);
         panel
     }
 
-    /// Brings the list up to date with the window's tabs, keeping the same
-    /// tab highlighted, and asks for summaries of chats newly found.
-    pub fn set_entries(&mut self, entries: Vec<TabEntry>, cx: &mut Context<Self>) {
-        let highlighted = self.entries.get(self.highlighted).map(|entry| entry.item);
+    /// Brings the cards up to date with the window's panes, keeping the
+    /// same pane highlighted, and asks for summaries of chats newly found:
+    /// the ones showing first, then those in tabs behind them.
+    pub fn set_entries(&mut self, entries: Vec<PaneEntry>, cx: &mut Context<Self>) {
+        let highlighted = self.entries.get(self.highlighted).map(|entry| entry.pane);
         self.entries = entries;
-        if let Some(item) = highlighted {
+        if let Some(pane) = highlighted {
             self.highlighted = self
                 .entries
                 .iter()
-                .position(|entry| entry.item == item)
+                .position(|entry| entry.pane == pane)
                 .unwrap_or(self.highlighted);
         }
         self.highlighted = self.highlighted.min(self.entries.len().saturating_sub(1));
-        for chat in self.entries.iter().filter_map(|entry| entry.chat.as_ref()) {
+        let showing = self
+            .entries
+            .iter()
+            .filter_map(|entry| entry.shown.as_ref()?.chat.as_ref());
+        let behind = self.entries.iter().flat_map(|entry| &entry.hidden_chats);
+        for chat in showing.chain(behind) {
             if self.requested.insert(chat.id.clone()) {
                 Summaries::request(chat, cx);
             }
@@ -128,37 +147,53 @@ impl SummaryPanel {
         cx.notify();
     }
 
+    /// Moves the highlight `delta` panes along, going round at the ends.
     fn move_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
         if self.entries.is_empty() {
             return;
         }
-        let last = self.entries.len() as isize - 1;
-        self.highlighted = (self.highlighted as isize + delta).clamp(0, last) as usize;
-        self.scroll.scroll_to_item(self.highlighted);
+        let count = self.entries.len() as isize;
+        self.highlighted = (self.highlighted as isize + delta).rem_euclid(count) as usize;
         cx.notify();
     }
 
     fn show(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(entry) = self.entries.get(index) {
-            cx.emit(SummaryPanelEvent::Show(entry.item));
+            cx.emit(SummaryPanelEvent::Show(entry.pane));
+        }
+    }
+
+    /// Flips the pane at `index` to the tab `delta` places along, and
+    /// highlights it.
+    fn flip(&mut self, index: usize, delta: isize, cx: &mut Context<Self>) {
+        let Some(entry) = self.entries.get(index) else {
+            return;
+        };
+        if entry.tabs > 1 {
+            let pane = entry.pane;
+            self.highlighted = index;
+            cx.emit(SummaryPanelEvent::Flip { pane, delta });
+            cx.notify();
         }
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
-        if keystroke.modifiers.modified() {
+        let modifiers = keystroke.modifiers;
+        // Shortcuts with these go on to the window, ⌘I among them.
+        if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
             return;
         }
-        match keystroke.key.as_str() {
-            "up" => self.move_highlight(-1, cx),
-            "down" => self.move_highlight(1, cx),
-            "pageup" => self.move_highlight(-5, cx),
-            "pagedown" => self.move_highlight(5, cx),
-            "home" => self.move_highlight(isize::MIN / 2, cx),
-            "end" => self.move_highlight(isize::MAX / 2, cx),
-            "enter" => self.show(self.highlighted, cx),
-            "escape" => cx.emit(SummaryPanelEvent::Dismissed),
-            key => match key.parse::<usize>() {
+        match (keystroke.key.as_str(), modifiers.shift) {
+            ("tab", true) => self.move_highlight(-1, cx),
+            (_, true) => return,
+            ("tab" | "right" | "down", _) => self.move_highlight(1, cx),
+            ("left" | "up", _) => self.move_highlight(-1, cx),
+            ("[", _) => self.flip(self.highlighted, -1, cx),
+            ("]", _) => self.flip(self.highlighted, 1, cx),
+            ("enter", _) => self.show(self.highlighted, cx),
+            ("escape", _) => cx.emit(SummaryPanelEvent::Dismissed),
+            (key, _) => match key.parse::<usize>() {
                 Ok(number @ 1..=9) => self.show(number - 1, cx),
                 _ => return,
             },
@@ -166,222 +201,306 @@ impl SummaryPanel {
         cx.stop_propagation();
     }
 
+    /// What goes over `pane` while the summaries are open: its body dimmed,
+    /// under a card saying what the tab it shows is about. Clicking it goes
+    /// to the pane. `None` for a pane the summaries don't know of.
+    pub fn overlay(panel: &Entity<Self>, pane: EntityId, cx: &App) -> Option<AnyElement> {
+        let this = panel.read(cx);
+        let index = this.entries.iter().position(|entry| entry.pane == pane)?;
+        let entry = &this.entries[index];
+        let chat = entry.shown.as_ref().and_then(|tab| tab.chat.as_ref());
+        // Read without `default_global`, which would tell observers (the
+        // panel among them) that the summaries changed, and draw again.
+        let standing = Standing::of(chat, cx.try_global::<Summaries>());
+        let card = this.render_card(index, standing, sessions::now_secs(), panel.downgrade());
+        let weak = panel.downgrade();
+        Some(
+            div()
+                .id(("pane-summary", index))
+                .absolute()
+                .top(theme::TAB_HEIGHT)
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(16.))
+                .bg(gpui::hsla(0., 0., 0., 0.35))
+                .cursor_pointer()
+                // Focus stays with the summaries until the click lands.
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |this, cx| this.show(index, cx));
+                })
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
     // ---- drawing ------------------------------------------------------------
 
-    fn render_header(&self) -> impl IntoElement + use<> {
-        let chats = self.entries.iter().filter(|entry| entry.chat.is_some()).count();
-        let count = match (self.entries.len(), chats) {
-            (1, _) => "1 tab".to_string(),
-            (tabs, 0) => format!("{tabs} tabs"),
-            (tabs, 1) => format!("{tabs} tabs, 1 chat"),
-            (tabs, chats) => format!("{tabs} tabs, {chats} chats"),
-        };
-        div()
-            .flex_none()
-            .h(px(40.))
-            .px(px(14.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .border_b_1()
-            .border_color(theme::border())
-            .child(icon("sparkle", px(13.), theme::accent()))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text())
-                    .child("What each tab is about"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(11.))
-                    .text_color(theme::text_faint())
-                    .child(count),
-            )
-            .child(key_hint(SHORTCUT))
-    }
-
-    fn render_footer(&self) -> impl IntoElement + use<> {
-        div()
-            .flex_none()
-            .h(px(30.))
-            .px(px(14.))
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .border_t_1()
-            .border_color(theme::border())
-            .text_size(px(11.))
-            .text_color(theme::text_faint())
-            .child(hint("↑↓", "move"))
-            .child(hint("Return", "go to the tab"))
-            .child(hint("1–9", "jump"))
-            .child(hint("Esc", "close"))
-            .child(div().flex_1())
-            .child(format!("Summaries by {MODEL_NAME}"))
-    }
-
-    fn render_entry(
+    fn render_card(
         &self,
         index: usize,
         standing: Standing,
         now: u64,
-        cx: &mut Context<Self>,
+        this: WeakEntity<Self>,
     ) -> AnyElement {
         let entry = &self.entries[index];
         let highlighted = index == self.highlighted;
-        let (glyph, tint) = terminal_glyph(entry.agent);
-        let folder = entry
-            .cwd
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| display_path(&entry.cwd));
-        let place = match &entry.chat {
-            Some(chat) => match sessions::format_age(chat.modified, now).as_str() {
-                "now" => format!("{folder} · active now"),
-                age => format!("{folder} · {age} ago"),
-            },
-            None => folder,
-        };
-        let Standing { made, job } = standing;
-        let updating = made.is_some() && matches!(job, Some(JobState::Running(_)));
-
-        let header = div()
+        let number = div()
+            .flex_none()
+            .min_w(px(18.))
             .flex()
-            .items_center()
-            .gap(px(7.))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(14.))
-                    .text_size(px(11.))
-                    .text_color(theme::text_faint())
-                    .child(if index < 9 {
-                        format!("{}", index + 1)
-                    } else {
-                        String::new()
-                    }),
-            )
-            .child(icon(glyph, px(13.), tint))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(if highlighted {
-                        theme::text()
-                    } else {
-                        theme::text_muted()
-                    })
-                    .child(entry.title.clone()),
-            )
-            .when_some(status_color(entry.status), |row, color| {
-                row.child(div().flex_none().size(px(7.)).rounded_full().bg(color))
+            .justify_center()
+            .px(px(4.))
+            .py(px(1.))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(if highlighted {
+                theme::accent()
+            } else {
+                theme::border_strong()
             })
-            .when(updating, |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(11.))
-                        .text_color(theme::text_faint())
-                        .child("updating…"),
-                )
+            .text_size(px(10.5))
+            .text_color(if highlighted {
+                theme::text()
+            } else {
+                theme::text_muted()
             })
-            .child(
-                div()
-                    .flex_none()
-                    .max_w(px(220.))
-                    .truncate()
-                    .text_size(px(11.))
-                    .text_color(theme::text_faint())
-                    .child(place),
-            );
+            .child(if index < 9 {
+                format!("{}", index + 1)
+            } else {
+                "·".to_string()
+            });
 
-        let faint = |text: String| {
-            div()
-                .text_size(px(12.))
-                .text_color(theme::text_faint())
-                .child(text)
-                .into_any_element()
-        };
+        let mut header = div().flex().items_center().gap(px(8.)).child(number);
         let mut body: Vec<AnyElement> = Vec::new();
-        if let Some(summary) = &made {
-            body.push(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text())
-                    .child(summary.topic.clone())
-                    .into_any_element(),
-            );
-            if !summary.summary.is_empty() {
-                body.push(
-                    div()
-                        .text_color(theme::text_muted())
-                        .child(summary.summary.clone())
-                        .into_any_element(),
-                );
-            }
-            if !summary.status.is_empty() {
+        match &entry.shown {
+            None => body.push(faint("Nothing open in this pane.".into())),
+            Some(tab) => {
+                let (glyph, tint) = match tab.file {
+                    Some(_) => ("file", theme::text_muted()),
+                    None => terminal_glyph(tab.agent),
+                };
+                let Standing { made, job } = standing;
+                let updating = made.is_some() && matches!(job, Some(JobState::Running(_)));
+                header = header
+                    .child(icon(glyph, px(14.), tint))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(tab.title.clone()),
+                    )
+                    .when_some(status_color(tab.status), |row, color| {
+                        row.child(div().flex_none().size(px(7.)).rounded_full().bg(color))
+                    })
+                    .when(updating, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.))
+                                .text_color(theme::text_faint())
+                                .child("updating…"),
+                        )
+                    });
+                // The flipper sits here rather than by the title, which
+                // needs the room more in a narrow pane.
                 body.push(
                     div()
                         .flex()
-                        .gap(px(6.))
-                        .text_color(theme::text_muted())
-                        .child(div().flex_none().text_color(theme::accent()).child("Left off"))
-                        .child(div().flex_1().min_w_0().child(summary.status.clone()))
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(theme::text_faint())
+                                .child(place(tab, now)),
+                        )
+                        .when(entry.tabs > 1, |row| {
+                            row.child(flipper(index, entry, highlighted, this))
+                        })
                         .into_any_element(),
                 );
+                body.extend(describe(tab, made, job));
             }
-        }
-        match (&entry.chat, job) {
-            (None, _) => body.push(faint(match entry.agent {
-                Some(_) => "No chat to summarize yet.".to_string(),
-                None if entry.process.is_empty() => {
-                    format!("A terminal in {}.", display_path(&entry.cwd))
-                }
-                None => format!(
-                    "A terminal in {}, running {}.",
-                    display_path(&entry.cwd),
-                    entry.process
-                ),
-            })),
-            (Some(_), Some(JobState::Running(secs))) if made.is_none() => body.push(faint(
-                format!("{MODEL_NAME} is reading the chat… {secs}s"),
-            )),
-            (Some(_), Some(JobState::Empty)) if made.is_none() => {
-                body.push(faint("Nothing in this chat yet.".into()))
-            }
-            (Some(_), Some(JobState::Failed(message))) => body.push(
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme::red())
-                    .child(message)
-                    .into_any_element(),
-            ),
-            _ => {}
         }
 
-        div()
-            .id(("tab-summary", index))
+        // A card taller than its pane scrolls; its lines keep their height.
+        let content = div()
             .flex_none()
-            .px(px(14.))
-            .py(px(9.))
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .border_b_1()
-            .border_color(theme::border())
-            .cursor_pointer()
-            .when(highlighted, |card| card.bg(theme::bg_active()))
-            .when(!highlighted, |card| card.hover(|style| style.bg(theme::bg_hover())))
+            .gap(px(6.))
             .child(header)
-            .child(div().pl(px(21.)).flex().flex_col().gap(px(3.)).children(body))
-            .on_click(cx.listener(move |this, _, _, cx| this.show(index, cx)))
+            .children(body);
+        div()
+            .id(("pane-summary-card", index))
+            .w_full()
+            .max_w(px(560.))
+            .max_h_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .px(px(16.))
+            .py(px(14.))
+            .bg(theme::bg_sidebar())
+            .border_1()
+            .border_color(if highlighted {
+                theme::accent()
+            } else {
+                theme::border_strong()
+            })
+            .rounded(px(10.))
+            .shadow_lg()
+            .text_color(theme::text())
+            .child(content)
             .into_any_element()
     }
+}
+
+/// Where a tab is and how lately its chat moved, for under its title.
+fn place(tab: &TabEntry, now: u64) -> String {
+    if let Some(file) = &tab.file {
+        return display_path(file);
+    }
+    let folder = tab
+        .cwd
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| display_path(&tab.cwd));
+    match &tab.chat {
+        Some(chat) => match sessions::format_age(chat.modified, now).as_str() {
+            "now" => format!("{folder} · active now"),
+            age => format!("{folder} · {age} ago"),
+        },
+        None => folder,
+    }
+}
+
+/// What a tab is about: its chat's summary and where the chat was left,
+/// how the summary is coming along, or for a terminal or file, what it is.
+fn describe(tab: &TabEntry, made: Option<Summary>, job: Option<JobState>) -> Vec<AnyElement> {
+    let mut body: Vec<AnyElement> = Vec::new();
+    if let Some(summary) = &made {
+        body.push(
+            div()
+                .pt(px(4.))
+                .text_size(px(16.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text())
+                .child(summary.topic.clone())
+                .into_any_element(),
+        );
+        if !summary.summary.is_empty() {
+            body.push(
+                div()
+                    .text_color(theme::text_muted())
+                    .child(summary.summary.clone())
+                    .into_any_element(),
+            );
+        }
+        if !summary.status.is_empty() {
+            body.push(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .text_color(theme::text_muted())
+                    .child(div().flex_none().text_color(theme::accent()).child("Left off"))
+                    .child(div().flex_1().min_w_0().child(summary.status.clone()))
+                    .into_any_element(),
+            );
+        }
+    }
+    match (&tab.chat, job) {
+        (None, _) => body.push(faint(match (&tab.file, tab.agent) {
+            (Some(_), _) => "A file.".to_string(),
+            (None, Some(_)) => "No chat to summarize yet.".to_string(),
+            (None, None) if tab.process.is_empty() => {
+                format!("A terminal in {}.", display_path(&tab.cwd))
+            }
+            (None, None) => format!(
+                "A terminal in {}, running {}.",
+                display_path(&tab.cwd),
+                tab.process
+            ),
+        })),
+        (Some(_), Some(JobState::Running(secs))) if made.is_none() => {
+            body.push(faint(format!("{MODEL_NAME} is reading the chat… {secs}s")))
+        }
+        (Some(_), Some(JobState::Empty)) if made.is_none() => {
+            body.push(faint("Nothing in this chat yet.".into()))
+        }
+        (Some(_), Some(JobState::Failed(message))) => body.push(
+            div()
+                .text_size(px(12.))
+                .text_color(theme::red())
+                .child(message)
+                .into_any_element(),
+        ),
+        _ => {}
+    }
+    body
+}
+
+fn faint(text: String) -> AnyElement {
+    div()
+        .text_size(px(12.))
+        .text_color(theme::text_faint())
+        .child(text)
+        .into_any_element()
+}
+
+/// The arrows for flipping a pane through its tabs, around which of them
+/// is showing.
+fn flipper(
+    index: usize,
+    entry: &PaneEntry,
+    highlighted: bool,
+    this: WeakEntity<SummaryPanel>,
+) -> impl IntoElement {
+    let arrow = |id: &'static str, glyph: &'static str, delta: isize| {
+        let this = this.clone();
+        div()
+            .id((id, index))
+            .flex_none()
+            .p(px(3.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::bg_hover()))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let _ = this.update(cx, |this, cx| this.flip(index, delta, cx));
+            })
+            .child(icon(glyph, px(12.), theme::text_muted()))
+    };
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .text_size(px(11.))
+        .text_color(theme::text_faint())
+        .child(arrow("pane-summary-back", "chevron-left", -1))
+        .child(format!("{} of {}", entry.position + 1, entry.tabs))
+        .child(arrow("pane-summary-on", "chevron-right", 1))
+        .when(highlighted, |row| row.child(key_hint("[ ]")))
 }
 
 /// Where a tab's summary stands, read out of `Summaries` for drawing.
@@ -431,6 +550,7 @@ fn key_hint(key: &'static str) -> impl IntoElement {
 /// A key and what it does.
 fn hint(key: &'static str, action: &'static str) -> impl IntoElement {
     div()
+        .flex_none()
         .flex()
         .items_center()
         .gap(px(5.))
@@ -439,75 +559,72 @@ fn hint(key: &'static str, action: &'static str) -> impl IntoElement {
 }
 
 impl Render for SummaryPanel {
+    /// The bar of keys along the bottom of the window. It holds focus while
+    /// the summaries are open, so the keys come here; the cards themselves
+    /// are drawn over the panes, through `overlay`.
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = sessions::now_secs();
-        // Read without `default_global`, which would tell observers (this
-        // panel among them) that the summaries changed, and draw again.
-        let standings: Vec<Standing> = self
-            .entries
-            .iter()
-            .map(|entry| Standing::of(entry.chat.as_ref(), cx.try_global::<Summaries>()))
-            .collect();
-        let cards: Vec<AnyElement> = standings
-            .into_iter()
-            .enumerate()
-            .map(|(index, standing)| self.render_entry(index, standing, now, cx))
-            .collect();
-        let empty = cards.is_empty();
-
         div()
-            .id("summary-backdrop")
             .absolute()
-            .inset_0()
+            .left_0()
+            .right_0()
+            .bottom(px(16.))
             .flex()
-            .flex_col()
-            .items_center()
-            .pt(px(48.))
-            .pb(px(24.))
-            .bg(gpui::hsla(0., 0., 0., 0.35))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_, _, _, cx| cx.emit(SummaryPanelEvent::Dismissed)),
-            )
+            .justify_center()
             .child(
                 div()
-                    .id("summary-panel")
+                    .id("summary-keys")
                     .key_context("SummaryPanel")
                     .track_focus(&self.focus_handle)
                     .on_key_down(cx.listener(Self::key_down))
+                    .on_action(cx.listener(|this, _: &NextTab, _, cx| {
+                        this.flip(this.highlighted, 1, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
+                        this.flip(this.highlighted, -1, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &NextPane, _, cx| this.move_highlight(1, cx)))
+                    .on_action(cx.listener(|this, _: &PrevPane, _, cx| {
+                        this.move_highlight(-1, cx)
+                    }))
                     .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .w(px(680.))
                     .max_w(relative(0.92))
-                    .max_h_full()
+                    .h(px(34.))
+                    .px(px(12.))
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .gap(px(12.))
+                    .overflow_hidden()
                     .bg(theme::bg_sidebar())
                     .border_1()
                     .border_color(theme::border_strong())
-                    .rounded(px(10.))
+                    .rounded(px(8.))
                     .shadow_lg()
-                    .overflow_hidden()
-                    .text_color(theme::text())
-                    .child(self.render_header())
+                    .text_size(px(11.))
+                    .text_color(theme::text_faint())
                     .child(
                         div()
-                            .id("summary-list")
-                            .flex_initial()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .when(empty, |list| {
-                                list.child(
-                                    div()
-                                        .p(px(14.))
-                                        .text_color(theme::text_faint())
-                                        .child("No terminals or chats open in this window."),
-                                )
-                            })
-                            .children(cards),
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(icon("sparkle", px(12.), theme::accent()))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .child("What each tab is about"),
+                            ),
                     )
-                    .child(self.render_footer()),
+                    .child(hint("←→", "pane"))
+                    .child(hint("[ ]", "other tabs"))
+                    .child(hint("Return", "go"))
+                    .child(hint("Esc", "close"))
+                    .child(
+                        div()
+                            .flex_none()
+                            .truncate()
+                            .child(format!("Summaries by {MODEL_NAME}")),
+                    ),
             )
     }
 }
