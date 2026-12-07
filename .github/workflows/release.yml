@@ -1,6 +1,11 @@
 # Builds Nexus for the Mac and for Windows and publishes both as a GitHub
 # release whenever a version tag is pushed. `scripts/release.sh` pushes
 # that tag.
+#
+# The tests and the two builds run side by side, and each starts from
+# compiled dependencies a tag can borrow from main: the tests from the CI
+# workflow's cache, the builds from the one `release-cache.yml` keeps. A
+# release that finds no cache still works, it only takes longer.
 name: Release
 
 on:
@@ -11,6 +16,21 @@ permissions:
   contents: write
 
 jobs:
+  # The same job as in ci.yml, named alike so it restores CI's cache.
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: Test
+        run: cargo test --locked
+
   mac:
     runs-on: macos-latest
     steps:
@@ -24,8 +44,10 @@ jobs:
             exit 1
           fi
 
-      - name: Test
-        run: cargo test --release --target aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          save-if: false
 
       - name: Build and package
         run: scripts/bundle.sh --universal --package
@@ -44,8 +66,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Test
-        run: cargo test --release --locked
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          save-if: false
 
       - name: Install Inno Setup
         run: choco install innosetup --yes --no-progress
@@ -65,7 +89,7 @@ jobs:
   # Both systems publish together, so a release never has one without the
   # other and no copy of the app is offered an update it cannot download.
   publish:
-    needs: [mac, windows]
+    needs: [test, mac, windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

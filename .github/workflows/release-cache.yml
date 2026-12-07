@@ -1,0 +1,64 @@
+# Keeps the dependencies of a release build compiled and cached, so the
+# release workflow only has to compile Nexus itself. A tag's workflow can
+# only restore caches saved on the default branch, which is why they are
+# made here on main rather than by the releases themselves.
+#
+# It runs when something that decides those dependencies changes. Every
+# release changes Cargo.lock, so this also brings the cache back after
+# GitHub drops it for going unused for a week.
+name: Release cache
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
+      - .cargo/**
+      - build.rs
+      - scripts/bundle.sh
+      - scripts/bundle.ps1
+      - .github/workflows/release-cache.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push waits rather than cancelling a build that may take minutes.
+concurrency:
+  group: release-cache-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Named apart from release.yml's jobs; the shared key is what matches.
+  warm:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            build: scripts/bundle.sh --universal
+          - os: windows-latest
+            build: scripts\bundle.ps1
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Only looks, so an unchanged cache costs seconds, not a download.
+      - uses: Swatinem/rust-cache@v2
+        id: lookup
+        with:
+          shared-key: release
+          lookup-only: true
+          save-if: false
+
+      - if: steps.lookup.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+
+      # The same build the release does, so it needs nothing else.
+      - name: Build
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: ${{ matrix.build }}

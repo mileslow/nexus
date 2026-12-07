@@ -244,6 +244,12 @@ builds on both systems, and publishes one GitHub release: `Nexus.dmg` and
 it on their next update check. Every push is also built and tested on both
 systems by the [CI workflow](.github/workflows/ci.yml).
 
+A release takes about three minutes because it only compiles Nexus itself:
+its dependencies come compiled from CI's cache and from the one the
+[release cache workflow](.github/workflows/release-cache.yml) builds on main
+whenever they change. A release that finds no cache still works, in about
+fifteen minutes.
+
 To sign with a Developer ID certificate instead of ad hoc, set
 `NEXUS_SIGN_IDENTITY` when running `scripts/bundle.sh`. The icon is drawn in
 `assets/icon.svg` and the disk image's backdrop in `assets/dmg-background.svg`;
