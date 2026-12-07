@@ -2,6 +2,7 @@
 //! run headless, talking JSON on pipes; [`transcript`] turns what they say
 //! into one conversation, and [`view`] draws it.
 
+pub mod attachments;
 pub mod claude;
 pub mod codex;
 pub mod process;

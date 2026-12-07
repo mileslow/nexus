@@ -19,6 +19,7 @@ use gpui::{
     StyledText, Subscription, Task, WeakEntity, Window,
 };
 
+use super::attachments;
 use super::claude::{self, Claude};
 use super::codex::{self, Codex};
 use super::process::{self, Output, Process};
@@ -35,7 +36,7 @@ use crate::platform::keys;
 use crate::scrollbar::ListScrollbar;
 use crate::selection::{self, Place, Selection};
 use crate::sessions::Agent;
-use crate::terminal::{dropped_path_text, Status};
+use crate::terminal::Status;
 use crate::text_input::{self, TextInput, TextInputEvent};
 use crate::theme;
 
@@ -72,6 +73,9 @@ struct Editing {
     /// The agent's id for the message.
     message: String,
     input: Entity<TextInput>,
+    /// Files and pictures the message carries, shown as tiles above its
+    /// text.
+    attached: Vec<PathBuf>,
     /// What going back would undo in the files.
     files: Preview,
     /// Asking whether to put the files back before sending.
@@ -100,6 +104,17 @@ struct PendingEdit {
     /// Whether the agent has been asked yet; it is not while a turn it was
     /// told to stop is still ending.
     asked: bool,
+}
+
+/// Which message a row of attachment tiles belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TilesOf {
+    /// One already sent: its tiles open what it attached.
+    Sent,
+    /// The next, in the message box.
+    Next,
+    /// An earlier one being changed.
+    Changed,
 }
 
 /// A new id for a message, in the form Claude Code expects: a random
@@ -242,6 +257,9 @@ pub struct AgentView {
     /// The transcript's own focus, for copying what is selected in it.
     focus_handle: FocusHandle,
     composer: Entity<TextInput>,
+    /// Files and pictures dropped on the page for the next message, shown
+    /// as tiles in the message box.
+    attached: Vec<PathBuf>,
     list: ListState,
     scrollbar: ListScrollbar,
     transcript: Transcript,
@@ -326,6 +344,7 @@ impl AgentView {
             usage: None,
             focus_handle: cx.focus_handle(),
             composer,
+            attached: Vec::new(),
             list,
             scrollbar,
             transcript: Transcript::default(),
@@ -360,12 +379,13 @@ impl AgentView {
         if let Some(title) = self.title.as_deref().filter(|title| !title.trim().is_empty()) {
             return title.to_string();
         }
+        // What was attached is left out, unless it is all there is.
         let first = self.transcript.entries.iter().find_map(|entry| match entry {
-            Entry::User(text) => text.lines().map(str::trim).find(|line| !line.is_empty()),
+            Entry::User(text) => attachments::title_line(text, &self.cwd),
             _ => None,
         });
         match first {
-            Some(line) => truncate(line, 48),
+            Some(line) => truncate(&line, 48),
             None => self.agent.label().to_string(),
         }
     }
@@ -611,11 +631,12 @@ impl AgentView {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).text().trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() && self.attached.is_empty() {
             return;
         }
+        let message = attachments::compose(&std::mem::take(&mut self.attached), &text, &self.cwd);
         self.composer.update(cx, |composer, cx| composer.clear(cx));
-        self.send_message(text, cx);
+        self.send_message(message, cx);
         window.focus(&self.composer.focus_handle(cx));
     }
 
@@ -669,7 +690,9 @@ impl AgentView {
         ) else {
             return;
         };
-        let text = text.clone();
+        // What it attached stays as tiles above the text.
+        let (attached, text) = attachments::split(text, &self.cwd);
+        let text = text.to_string();
         let input = cx.new(|cx| {
             let mut input = TextInput::multiline("", cx);
             input.insert(&text, cx);
@@ -697,6 +720,7 @@ impl AgentView {
             entry,
             message,
             input,
+            attached,
             files,
             asking: false,
             submitted: false,
@@ -730,7 +754,8 @@ impl AgentView {
         let Some(editing) = self.editing.as_mut() else {
             return;
         };
-        if editing.input.read(cx).text().trim().is_empty() || editing.asking {
+        let empty = editing.input.read(cx).text().trim().is_empty() && editing.attached.is_empty();
+        if empty || editing.asking {
             return;
         }
         match &editing.files {
@@ -760,10 +785,11 @@ impl AgentView {
             return;
         };
         let text = editing.input.read(cx).text().trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() && editing.attached.is_empty() {
             self.editing = Some(editing);
             return;
         }
+        let text = attachments::compose(&editing.attached, &text, &self.cwd);
         self.refresh_entry(editing.entry);
         self.pending_edit = Some(PendingEdit {
             entry: editing.entry,
@@ -820,8 +846,10 @@ impl AgentView {
             error: true,
             text: format!("Couldn't go back to that message: {why}. Your changed message is in the box below."),
         });
-        if self.composer.read(cx).text().trim().is_empty() {
-            self.composer.update(cx, |composer, cx| composer.insert(&pending.text, cx));
+        if self.composer.read(cx).text().trim().is_empty() && self.attached.is_empty() {
+            let (attached, text) = attachments::split(&pending.text, &self.cwd);
+            self.attached = attached;
+            self.composer.update(cx, |composer, cx| composer.insert(text, cx));
         }
         self.refresh_entry(pending.entry);
         let dirty = self.transcript.take_dirty();
@@ -1035,8 +1063,11 @@ impl AgentView {
             };
             let local = within(selected.start, Place::default())..within(selected.end, Place::END);
             let text = match &self.transcript.entries[index] {
-                Entry::User(text) => selection::part(&selected, base, 0, text)
-                    .map(|part| text[part.range].to_string()),
+                // The text shown, after the tiles for what it attached.
+                Entry::User(text) => {
+                    let (_, text) = attachments::split(text, &self.cwd);
+                    selection::part(&selected, base, 0, text).map(|part| text[part.range].to_string())
+                }
                 Entry::Text(_) => self
                     .documents
                     .get(&index)
@@ -1067,10 +1098,78 @@ impl AgentView {
 
     // ---- dropping files ------------------------------------------------------
 
-    fn mention(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let text = dropped_path_text(path, &self.cwd, true);
-        self.composer.update(cx, |composer, cx| composer.insert(&text, cx));
-        window.focus(&self.composer.focus_handle(cx));
+    /// Attaches a dropped file or picture to the message being written: an
+    /// earlier one being changed, if one is open, or else the next.
+    fn attach(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editing) = self.editing.as_mut() {
+            if !editing.attached.iter().any(|attached| attached == path) {
+                editing.attached.push(path.to_path_buf());
+            }
+            let (entry, input) = (editing.entry, editing.input.clone());
+            self.refresh_entry(entry);
+            window.focus(&input.focus_handle(cx));
+        } else {
+            if !self.attached.iter().any(|attached| attached == path) {
+                self.attached.push(path.to_path_buf());
+            }
+            window.focus(&self.composer.focus_handle(cx));
+        }
+        cx.notify();
+    }
+
+    /// Takes the attachment at `index` off the next message, or off the
+    /// earlier one being changed.
+    fn detach(&mut self, of: TilesOf, index: usize, cx: &mut Context<Self>) {
+        match of {
+            TilesOf::Sent => return,
+            TilesOf::Next => {
+                if index < self.attached.len() {
+                    self.attached.remove(index);
+                }
+            }
+            TilesOf::Changed => {
+                if let Some(editing) = self.editing.as_mut().filter(|e| index < e.attached.len()) {
+                    editing.attached.remove(index);
+                    let entry = editing.entry;
+                    self.refresh_entry(entry);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Tiles for `paths`: a click opens one in the file viewer, and in a
+    /// message being written its × takes it off.
+    fn render_attachments(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        paths: &[PathBuf],
+        of: TilesOf,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chat = cx.entity().downgrade();
+        let open = |index: usize| -> attachments::Handler {
+            let chat = chat.clone();
+            let path = paths[index].clone();
+            Box::new(move |_, _, cx| {
+                let path = path.clone();
+                chat.update(cx, |this, cx| this.open_path(path, None, cx)).ok();
+            })
+        };
+        let remove = |index: usize| -> attachments::Handler {
+            let chat = chat.clone();
+            Box::new(move |_, _, cx| {
+                chat.update(cx, |this, cx| this.detach(of, index, cx)).ok();
+            })
+        };
+        // Sent pictures are big enough to make out, and stay that size while
+        // the message is changed.
+        let place = match of {
+            TilesOf::Next => attachments::Place::Composer,
+            TilesOf::Sent | TilesOf::Changed => attachments::Place::Message,
+        };
+        let remove: Option<&dyn Fn(usize) -> attachments::Handler> = (of != TilesOf::Sent).then_some(&remove);
+        attachments::tiles(id, paths, place, open, remove)
     }
 
     // ---- drawing ---------------------------------------------------------------
@@ -1131,8 +1230,16 @@ impl AgentView {
         }
         let editable = self.can_edit(index);
         let going_back = self.pending_edit.as_ref().is_some_and(|pending| pending.entry == index);
+        // What it attached shows as tiles, above the rest of the text.
+        let (attached, text) = attachments::split(text, &self.cwd);
+        let tiles = (!attached.is_empty()).then(|| {
+            div()
+                .when(!text.is_empty(), |row| row.pb(px(8.)))
+                .child(self.render_attachments(("sent-attachments", index), &attached, TilesOf::Sent, cx))
+        });
         let text: SharedString = text.to_string().into();
         let styled = StyledText::new(text.clone());
+        let shows_text = !text.is_empty() || tiles.is_none();
         div()
             .w_full()
             .pt(px(if index == 0 { 18. } else { 22. }))
@@ -1153,7 +1260,10 @@ impl AgentView {
                     .text_color(theme::text())
                     .when(going_back, |bubble| bubble.opacity(0.55))
                     .child(style::brushed_all(style::RADIUS - 1.))
-                    .child(self.selection.text(index * ROWS_PER_ENTRY, 0, text, styled))
+                    .children(tiles)
+                    .when(shows_text, |bubble| {
+                        bubble.child(self.selection.text(index * ROWS_PER_ENTRY, 0, text, styled))
+                    })
                     .when(editable, |bubble| {
                         bubble
                             .hover(|style| style.border_color(theme::border_strong()))
@@ -1259,6 +1369,14 @@ impl AgentView {
                     .border_color(style::mix(style::edge(), theme::accent(), 0.5))
                     .text_color(theme::text())
                     .child(style::brushed_all(style::RADIUS - 1.))
+                    .when(!editing.attached.is_empty(), |field| {
+                        field.child(div().pb(px(8.)).child(self.render_attachments(
+                            ("changed-attachments", index),
+                            &editing.attached,
+                            TilesOf::Changed,
+                            cx,
+                        )))
+                    })
                     .child(editing.input.clone()),
             )
             .child(below)
@@ -2229,6 +2347,23 @@ impl AgentView {
                         style::edge()
                     })
                     .child(style::brushed_all(style::COMPOSER_RADIUS - 1.))
+                    // Backspace in an empty box takes off the last thing
+                    // attached, as in a chat app.
+                    .capture_action(cx.listener(|this, _: &text_input::Backspace, _, cx| {
+                        if !this.attached.is_empty() && this.composer.read(cx).text().is_empty() {
+                            let last = this.attached.len() - 1;
+                            this.detach(TilesOf::Next, last, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .when(!self.attached.is_empty(), |field| {
+                        field.child(div().px(px(10.)).pt(px(10.)).child(self.render_attachments(
+                            "next-attachments",
+                            &self.attached,
+                            TilesOf::Next,
+                            cx,
+                        )))
+                    })
                     .child(
                         div()
                             .px(px(12.))
@@ -2294,11 +2429,11 @@ impl Render for AgentView {
             )
             .on_drop(cx.listener(|this, dragged: &DraggedPath, window, cx| {
                 let path = dragged.path.clone();
-                this.mention(&path, window, cx)
+                this.attach(&path, window, cx)
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 for path in paths.paths().to_vec() {
-                    this.mention(&path, window, cx);
+                    this.attach(&path, window, cx);
                 }
             }))
             .drag_over::<DraggedPath>(|style, _, _, _| style.bg(theme::bg_hover()))

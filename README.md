@@ -29,7 +29,13 @@ searchable list.
   their output, to-do lists, and permission questions you answer with a click.
   The files changed so far sit above the box you type in. Pages take their
   colors from the theme, on flat brushed-metal plates. `Return` sends and
-  `⇧Return` starts a new line. While the agent works, a stop button sits in
+  `⇧Return` starts a new line. Drop files or pictures on the page, from
+  Finder or the file explorer, to attach them, as in a chat app: each sits
+  in the box as a tile, a thumbnail for a picture and a card with its name
+  for anything else, and the message shows the same tiles once sent. Click
+  one to open it; its `×`, or `Backspace` in an empty box, takes it off.
+  The agent is still sent the `@` mention of each path, ahead of the text.
+  While the agent works, a stop button sits in
   the box's corner; it, `Esc` and `⌃C` stop the agent. Click one of your
   earlier messages to change it, as in Cursor: `Return` sends the new text in
   its place, and the agent goes back to before the original, forgetting it and

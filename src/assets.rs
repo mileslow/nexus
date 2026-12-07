@@ -70,6 +70,12 @@ const ICONS: &[(&str, &str)] = &[
         ),
     ),
     (
+        "image",
+        icon_svg!(
+            r#"<rect x="1.8" y="2.6" width="12.4" height="10.8" rx="1.6"/><circle cx="5.6" cy="6.2" r="1.1"/><path d="M2.2 12l3.6-3.2 2.4 2 2.4-2 3.4 3"/>"#
+        ),
+    ),
+    (
         "terminal",
         icon_svg!(
             r#"<rect x="1.6" y="2.6" width="12.8" height="10.8" rx="1.6"/><path d="M4.4 6.2 6.6 8l-2.2 1.8M8.4 10h3"/>"#
