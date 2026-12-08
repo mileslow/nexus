@@ -321,6 +321,7 @@ for Windows. The Windows installer is described in
 | `⇧PageUp` / `⇧PageDown` | same | Scroll back through terminal history |
 | `⇧Enter` | same | Insert a newline in an agent prompt |
 | `Esc` or `⌃C` | `Esc`, or `Ctrl+C` with nothing selected | In a chat page: stop the agent |
+| `⌘↑` / `⌘↓` | `Ctrl+↑` / `Ctrl+↓` | In a chat page: snap the message you sent before / after the top of the view to the top, to step through what you asked; `⌘↓` from the last goes back to the end |
 | `⌃⌫` or `⌥⌫` / `⌃⌦` or `⌥⌦` | `Ctrl+Backspace` / `Ctrl+Delete` | In a text box (a chat's message box, a search field): delete the word before / after the cursor |
 | `⌘⌫` or `⌃U` | `Ctrl+U` | In a text box: delete to the start of the line |
 | Right-click a terminal | same | Copy the selected text, split up / right / down / left, or close it; on a file path, show it in Finder (Explorer on Windows) or copy the path |

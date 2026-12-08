@@ -15,7 +15,7 @@ use gpui::{
     actions, anchored, canvas, deferred, div, point, prelude::*, pulsating_between, px,
     relative, Animation, AnimationExt as _, AnyElement, App, ClipboardItem, Context, Corner,
     Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding,
-    ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathBuilder, ScrollHandle, SharedString, StyledText, Subscription, Task, TextRun, WeakEntity,
     Window,
 };
@@ -42,14 +42,15 @@ use crate::terminal::Status;
 use crate::text_input::{self, TextInput, TextInputEvent};
 use crate::theme;
 
-actions!(agent_view, [CopySelection, Interrupt]);
+actions!(agent_view, [CopySelection, Interrupt, PreviousPrompt, NextPrompt]);
 
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(
-        keys("cmd-c", "ctrl-c"),
-        CopySelection,
-        Some("AgentTranscript"),
-    )]);
+    cx.bind_keys([
+        KeyBinding::new(keys("cmd-c", "ctrl-c"), CopySelection, Some("AgentTranscript")),
+        // As Terminal's ⌘↑ and ⌘↓ step from prompt to prompt.
+        KeyBinding::new(keys("cmd-up", "ctrl-up"), PreviousPrompt, Some("AgentView")),
+        KeyBinding::new(keys("cmd-down", "ctrl-down"), NextPrompt, Some("AgentView")),
+    ]);
     // Elsewhere `Ctrl-C` copies; there it stops the agent when nothing is
     // selected to copy.
     if cfg!(target_os = "macos") {
@@ -168,6 +169,22 @@ pub enum AgentEvent {
     /// other agent's models, picked once this chat had begun, which cannot
     /// carry the conversation over.
     NewChat { agent: Agent, model: String },
+}
+
+/// Which of the person's messages, the rows `prompts` in order, to bring to
+/// the top of the view, which starts at row `top` (`partway` down it): the
+/// nearest that starts above the view's top, going `up`, or below it, going
+/// down. None when there is none that way.
+fn prompt_to_jump_to(prompts: &[usize], top: usize, partway: bool, up: bool) -> Option<usize> {
+    if up {
+        prompts
+            .iter()
+            .rev()
+            .copied()
+            .find(|&row| row < top || (row == top && partway))
+    } else {
+        prompts.iter().copied().find(|&row| row > top)
+    }
 }
 
 /// A row of the list of models.
@@ -750,6 +767,45 @@ impl AgentView {
         let from = from.unwrap_or(count - 1).min(old.saturating_sub(1)).min(count - 1);
         self.list.splice(from..old, count - from);
         self.scrollbar.rows_changed();
+    }
+
+    /// Scrolls the person's message above the top of the view, `up`, or the
+    /// one below it to the top. Going down from the last goes to the end,
+    /// where the view follows the chat again as it grows.
+    fn jump_to_prompt(&mut self, up: bool, cx: &mut Context<Self>) {
+        let end = ListOffset {
+            item_ix: self.list.item_count(),
+            offset_in_item: px(0.),
+        };
+        let following = self.list.logical_scroll_top().item_ix >= end.item_ix;
+        if following && !up {
+            return;
+        }
+        if following {
+            // Kept to the end, the list names the end as its top; held
+            // where it is, it names the row at the top of the view.
+            self.list.scroll_by(-self.list.viewport_bounds().size.height);
+        }
+        let top = self.list.logical_scroll_top();
+        let prompts: Vec<usize> = self
+            .transcript
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| matches!(entry, Entry::User(_)))
+            .map(|(row, _)| row)
+            .collect();
+        let partway = top.offset_in_item > px(1.);
+        match prompt_to_jump_to(&prompts, top.item_ix, partway, up) {
+            Some(row) => self.list.scroll_to(ListOffset {
+                item_ix: row,
+                offset_in_item: px(0.),
+            }),
+            // Nothing above the end to go to: it stays at the end.
+            None if following || !up => self.list.scroll_to(end),
+            None => return,
+        }
+        cx.notify();
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3166,6 +3222,8 @@ impl Render for AgentView {
             .text_color(theme::text())
             .key_context("AgentView")
             .on_action(cx.listener(|this, _: &Interrupt, _, cx| this.stop(cx)))
+            .on_action(cx.listener(|this, _: &PreviousPrompt, _, cx| this.jump_to_prompt(true, cx)))
+            .on_action(cx.listener(|this, _: &NextPrompt, _, cx| this.jump_to_prompt(false, cx)))
             // `Ctrl-C` in a text box with nothing selected comes here.
             .on_action(cx.listener(|this, _: &text_input::Copy, _, cx| this.copy_nothing(cx)))
             // A click anywhere else in the page, round the message box or on
@@ -3857,6 +3915,25 @@ mod tests {
         assert_eq!(last_lines("1\n2\n3\n", 2), "2\n3");
         assert_eq!(one_line("cargo build\n--release"), "cargo build …");
         assert_eq!(truncate("abcdef", 3), "abc…");
+    }
+
+    #[test]
+    fn jumps_to_the_nearest_message_above_or_below_the_view() {
+        let prompts = [0, 4, 9];
+        // From the top of row 4, one of the messages: up to the one before,
+        // down to the one after.
+        assert_eq!(prompt_to_jump_to(&prompts, 4, false, true), Some(0));
+        assert_eq!(prompt_to_jump_to(&prompts, 4, false, false), Some(9));
+        // Partway down it, up brings its own top back into view.
+        assert_eq!(prompt_to_jump_to(&prompts, 4, true, true), Some(4));
+        assert_eq!(prompt_to_jump_to(&prompts, 4, true, false), Some(9));
+        // In a reply, the messages either side of it.
+        assert_eq!(prompt_to_jump_to(&prompts, 6, true, true), Some(4));
+        assert_eq!(prompt_to_jump_to(&prompts, 6, false, false), Some(9));
+        // Nothing beyond the first or the last.
+        assert_eq!(prompt_to_jump_to(&prompts, 0, false, true), None);
+        assert_eq!(prompt_to_jump_to(&prompts, 9, true, false), None);
+        assert_eq!(prompt_to_jump_to(&[], 3, true, true), None);
     }
 
     #[test]
