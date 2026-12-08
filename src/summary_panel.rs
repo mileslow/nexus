@@ -23,6 +23,9 @@ use crate::terminal::Status;
 use crate::theme;
 use crate::workspace::{NextPane, NextTab, PrevPane, PrevTab};
 
+/// The widest the text on a card runs, however wide its pane.
+const CARD_TEXT_WIDTH: f32 = 720.;
+
 /// The tab a pane shows, as its card describes it.
 pub struct TabEntry {
     pub agent: Option<Agent>,
@@ -223,11 +226,9 @@ impl SummaryPanel {
                 .right_0()
                 .bottom_0()
                 .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(16.))
-                .bg(gpui::hsla(0., 0., 0., 0.35))
+                .p(px(10.))
+                // Solid, as the card leaves only a rim of the pane showing.
+                .bg(theme::bg_app())
                 .cursor_pointer()
                 // Focus stays with the summaries until the click lands.
                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
@@ -297,6 +298,7 @@ impl SummaryPanel {
                             .flex_1()
                             .min_w_0()
                             .truncate()
+                            .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
                             .child(tab.title.clone()),
@@ -325,7 +327,7 @@ impl SummaryPanel {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(11.))
+                                .text_size(px(12.))
                                 .text_color(theme::text_faint())
                                 .child(place(tab, now)),
                         )
@@ -338,24 +340,24 @@ impl SummaryPanel {
             }
         }
 
-        // A card taller than its pane scrolls; its lines keep their height.
+        // The card takes the whole pane, so every pane reads alike whatever
+        // its shape; the text keeps to a column it can be read in, in the
+        // middle. Text taller than the pane scrolls, from its top.
         let content = div()
             .flex_none()
+            .w_full()
+            .max_w(px(CARD_TEXT_WIDTH))
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(8.))
             .child(header)
             .children(body);
         div()
             .id(("pane-summary-card", index))
-            .w_full()
-            .max_w(px(560.))
-            .max_h_full()
+            .size_full()
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .px(px(16.))
-            .py(px(14.))
             .bg(theme::bg_sidebar())
             .border_1()
             .border_color(if highlighted {
@@ -366,7 +368,18 @@ impl SummaryPanel {
             .rounded(px(10.))
             .shadow_lg()
             .text_color(theme::text())
-            .child(content)
+            .child(
+                div()
+                    .flex_none()
+                    .min_h_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .px(px(22.))
+                    .py(px(20.))
+                    .child(content),
+            )
             .into_any_element()
     }
 }
@@ -397,8 +410,8 @@ fn describe(tab: &TabEntry, made: Option<Summary>, job: Option<JobState>) -> Vec
     if let Some(summary) = &made {
         body.push(
             div()
-                .pt(px(4.))
-                .text_size(px(16.))
+                .pt(px(6.))
+                .text_size(px(20.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text())
                 .child(summary.topic.clone())
@@ -407,6 +420,7 @@ fn describe(tab: &TabEntry, made: Option<Summary>, job: Option<JobState>) -> Vec
         if !summary.summary.is_empty() {
             body.push(
                 div()
+                    .text_size(px(14.))
                     .text_color(theme::text_muted())
                     .child(summary.summary.clone())
                     .into_any_element(),
@@ -416,7 +430,8 @@ fn describe(tab: &TabEntry, made: Option<Summary>, job: Option<JobState>) -> Vec
             body.push(
                 div()
                     .flex()
-                    .gap(px(6.))
+                    .gap(px(8.))
+                    .text_size(px(14.))
                     .text_color(theme::text_muted())
                     .child(div().flex_none().text_color(theme::accent()).child("Left off"))
                     .child(div().flex_1().min_w_0().child(summary.status.clone()))
@@ -445,7 +460,7 @@ fn describe(tab: &TabEntry, made: Option<Summary>, job: Option<JobState>) -> Vec
         }
         (Some(_), Some(JobState::Failed(message))) => body.push(
             div()
-                .text_size(px(12.))
+                .text_size(px(13.))
                 .text_color(theme::red())
                 .child(message)
                 .into_any_element(),
@@ -457,7 +472,7 @@ fn describe(tab: &TabEntry, made: Option<Summary>, job: Option<JobState>) -> Vec
 
 fn faint(text: String) -> AnyElement {
     div()
-        .text_size(px(12.))
+        .text_size(px(13.))
         .text_color(theme::text_faint())
         .child(text)
         .into_any_element()

@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use super::transcript::{
-    Answer, Ask, Choice, FileDiff, FilesSince, Model, Question, Todo, TodoState, Tool, ToolKind,
-    TurnEnd, Update,
+    effort_name, Answer, Ask, Choice, FileDiff, FilesSince, Model, Question, Todo, TodoState, Tool,
+    ToolKind, TurnEnd, Update,
 };
 
 /// The most of a chat log read to show its history.
@@ -104,6 +104,8 @@ pub struct Claude {
     settings_request: Option<String>,
     /// Switching to another model: the request, and the model.
     model_request: Option<(String, String)>,
+    /// Changing how hard the model thinks: the request, and the level.
+    effort_request: Option<(String, Option<String>)>,
 }
 
 /// Going back to before one of the person's messages: first, if asked,
@@ -136,6 +138,7 @@ impl Claude {
             initialize_request: None,
             settings_request: None,
             model_request: None,
+            effort_request: None,
         }
     }
 
@@ -145,8 +148,9 @@ impl Claude {
     }
 
     /// The first thing to send: the handshake that lets Nexus answer
-    /// questions about tools, and `model` to run on, if one was picked.
-    pub fn start(&mut self, model: Option<&str>) -> Vec<String> {
+    /// questions about tools, then the `model` to run on and the `effort`
+    /// to think with, where they were picked.
+    pub fn start(&mut self, model: Option<&str>, effort: Option<&str>) -> Vec<String> {
         let id = self.request_id();
         self.initialize_request = Some(id.clone());
         let mut lines = vec![
@@ -158,12 +162,30 @@ impl Claude {
             .to_string(),
             self.ask_context_usage(),
         ];
-        match model {
-            // Its answer asks which model runs.
-            Some(model) => lines.extend(self.set_model(model)),
-            None => lines.push(self.ask_settings()),
+        if let Some(model) = model {
+            lines.extend(self.set_model(model));
+        }
+        if let Some(effort) = effort {
+            lines.extend(self.set_effort(Some(effort)));
+        }
+        // Either answer asks which model runs, and how hard it thinks.
+        if model.is_none() && effort.is_none() {
+            lines.push(self.ask_settings());
         }
         lines
+    }
+
+    /// Has the model think at `effort` from the next reply on, or at its
+    /// own default for none.
+    pub fn set_effort(&mut self, effort: Option<&str>) -> Vec<String> {
+        let id = self.request_id();
+        self.effort_request = Some((id.clone(), effort.map(str::to_owned)));
+        vec![json!({
+            "type": "control_request",
+            "request_id": id,
+            "request": {"subtype": "apply_flag_settings", "settings": {"effortLevel": effort}},
+        })
+        .to_string()]
     }
 
     /// Switches the chat to `model`, from the next reply on.
@@ -427,6 +449,21 @@ impl Claude {
                     if let Some(model) = response.pointer("/response/applied/model").and_then(Value::as_str) {
                         updates.push(Update::Model(model.to_string()));
                     }
+                    if let Some(effort) = response.pointer("/response/applied/effort").and_then(Value::as_str) {
+                        updates.push(Update::Effort(effort.to_string()));
+                    }
+                }
+                if self.effort_request.as_ref().is_some_and(|(request, _)| request == request_id) {
+                    let (_, effort) = self.effort_request.take().expect("checked above");
+                    if str_at(response, "subtype") == "error" {
+                        let level = effort.as_deref().map_or("the default".into(), effort_name);
+                        updates.push(Update::Notice {
+                            error: true,
+                            text: format!("Couldn't set thinking to {level}: {}", refusal(response)),
+                        });
+                    }
+                    // How hard it thinks now, whether or not that changed.
+                    replies.push(self.ask_settings());
                 }
                 if self.model_request.as_ref().is_some_and(|(request, _)| request == request_id) {
                     let (_, model) = self.model_request.take().expect("checked above");
@@ -1062,6 +1099,19 @@ fn models_offered(answer: &Value) -> Vec<Model> {
                 name: name.to_string(),
                 description: str_at(model, "description").to_string(),
                 more: model.get("overflow").and_then(Value::as_bool).unwrap_or(false),
+                efforts: if model.get("supportsEffort").and_then(Value::as_bool).unwrap_or(false) {
+                    model
+                        .get("supportedEffortLevels")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                default_effort: None,
             })
         })
         .collect()
@@ -1483,7 +1533,7 @@ mod tests {
     #[test]
     fn how_full_the_context_is_is_asked_at_the_start_and_after_each_turn() {
         let mut claude = Claude::new(PathBuf::from("/work"));
-        let sent = claude.start(None);
+        let sent = claude.start(None, None);
         let asked: Value = serde_json::from_str(&sent[1]).unwrap();
         assert_eq!(asked["request"]["subtype"], "get_context_usage");
         assert_eq!(asked["request"]["detail"], "summary");
@@ -1528,7 +1578,7 @@ mod tests {
     #[test]
     fn the_models_on_offer_and_the_one_running_are_asked_for_at_the_start() {
         let mut claude = Claude::new(PathBuf::from("/work"));
-        let sent = claude.start(None);
+        let sent = claude.start(None, None);
         let (initialize, initialize_id) = asked(&sent[0]);
         assert_eq!(initialize["subtype"], "initialize");
         let (settings, settings_id) = asked(sent.last().unwrap());
@@ -1552,6 +1602,7 @@ mod tests {
                     name: "Opus 5.5".into(),
                     description: "For complex work".into(),
                     more: false,
+                    ..Default::default()
                 },
                 Model {
                     id: "claude-opus-4-8".into(),
@@ -1559,6 +1610,7 @@ mod tests {
                     name: "Opus 4.8".into(),
                     description: "Older".into(),
                     more: true,
+                    ..Default::default()
                 },
             ])]
         );
@@ -1567,14 +1619,76 @@ mod tests {
             "success",
             json!({"effective": {"model": "opus"}, "applied": {"model": "claude-opus-5-5", "effort": "high"}}),
         ));
-        assert_eq!(updates, [Update::Model("claude-opus-5-5".into())]);
+        assert_eq!(
+            updates,
+            [Update::Model("claude-opus-5-5".into()), Update::Effort("high".into())]
+        );
+    }
+
+    #[test]
+    fn the_levels_a_model_thinks_at_come_with_it() {
+        let offered = models_offered(&json!({"models": [
+            {"value": "opus", "displayName": "Opus", "supportsEffort": true, "supportedEffortLevels": ["low", "high", "max"]},
+            {"value": "haiku", "displayName": "Haiku", "supportsEffort": false, "supportedEffortLevels": ["low"]},
+            {"value": "sonnet", "displayName": "Sonnet"},
+        ]}));
+        assert_eq!(offered[0].efforts, ["low", "high", "max"]);
+        assert!(offered[1].efforts.is_empty());
+        assert!(offered[2].efforts.is_empty());
+        // Claude Code doesn't say which level is a model's own.
+        assert!(offered.iter().all(|model| model.default_effort.is_none()));
+    }
+
+    #[test]
+    fn a_picked_level_is_set_and_then_checked() {
+        let mut claude = Claude::new(PathBuf::from("/work"));
+        // Started with a level picked earlier: set before anything is said.
+        let sent = claude.start(None, Some("xhigh"));
+        let (set, set_id) = asked(sent.last().unwrap());
+        assert_eq!(set, json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": "xhigh"}}));
+        assert!(!sent.iter().any(|line| line.contains("get_settings")));
+
+        // Once set, how hard it thinks is asked.
+        let (updates, replies) = claude.read_line(&answer(&set_id, "success", json!({})));
+        assert!(updates.is_empty());
+        let (settings, settings_id) = asked(&replies[0]);
+        assert_eq!(settings["subtype"], "get_settings");
+        let (updates, _) = claude.read_line(&answer(
+            &settings_id,
+            "success",
+            json!({"applied": {"model": "claude-opus-5-5", "effort": "xhigh"}}),
+        ));
+        assert_eq!(
+            updates,
+            [Update::Model("claude-opus-5-5".into()), Update::Effort("xhigh".into())]
+        );
+
+        // None goes back to the model's own level.
+        let (reset, _) = asked(&claude.set_effort(None)[0]);
+        assert_eq!(reset["settings"], json!({"effortLevel": null}));
+
+        // A refusal says why, and still asks how hard it thinks.
+        let (_, refused_id) = asked(&claude.set_effort(Some("max"))[0]);
+        let refused = json!({
+            "type": "control_response",
+            "response": {"subtype": "error", "request_id": refused_id, "error": "Not allowed"},
+        });
+        let (updates, replies) = claude.read_line(&refused.to_string());
+        assert_eq!(
+            updates,
+            [Update::Notice {
+                error: true,
+                text: "Couldn't set thinking to Max: Not allowed".into(),
+            }]
+        );
+        assert!(replies[0].contains("get_settings"));
     }
 
     #[test]
     fn a_picked_model_is_switched_to_and_then_checked() {
         let mut claude = Claude::new(PathBuf::from("/work"));
         // Started with a model picked earlier: switched to before anything else.
-        let sent = claude.start(Some("sonnet"));
+        let sent = claude.start(Some("sonnet"), None);
         let (switch, switch_id) = asked(sent.last().unwrap());
         assert_eq!(switch, json!({"subtype": "set_model", "model": "sonnet"}));
         assert!(!sent.iter().any(|line| line.contains("get_settings")));
@@ -1824,6 +1938,7 @@ mod tests {
                 name: "Haiku 5.5".into(),
                 description: "Fast".into(),
                 more: false,
+                ..Default::default()
             }])
         );
         // What else it prints on the way is passed over.

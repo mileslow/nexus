@@ -79,10 +79,12 @@ pub enum Update {
     Models(Vec<Model>),
     /// The model the chat runs on now, as the agent names it.
     Model(String),
+    /// How hard the model thinks now, as the agent names the level.
+    Effort(String),
 }
 
 /// A model an agent offers to run a chat with.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Model {
     /// What the agent is told to switch to.
     pub id: String,
@@ -93,6 +95,32 @@ pub struct Model {
     pub description: String,
     /// One of the older models, kept out of the way.
     pub more: bool,
+    /// How hard it can be asked to think, from least to most, as the agent
+    /// names the levels; none when it cannot be asked.
+    pub efforts: Vec<String>,
+    /// The level it thinks at unless asked otherwise, where the agent says.
+    pub default_effort: Option<String>,
+}
+
+/// What to call a level of thinking on screen.
+pub fn effort_name(effort: &str) -> String {
+    match effort {
+        "none" => "None".into(),
+        "minimal" => "Minimal".into(),
+        "low" => "Low".into(),
+        "medium" => "Medium".into(),
+        "high" => "High".into(),
+        "xhigh" => "Extra high".into(),
+        "max" => "Max".into(),
+        "ultra" => "Ultra".into(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        }
+    }
 }
 
 /// The model among `models` that `running` names: by the name it runs
@@ -662,7 +690,8 @@ impl Transcript {
             | Update::FilesSince { .. }
             | Update::Rewound(_)
             | Update::Models(_)
-            | Update::Model(_) => {}
+            | Update::Model(_)
+            | Update::Effort(_) => {}
             Update::UserId(id) => {
                 // The latest of the person's messages, if it has no id yet.
                 let latest = self
@@ -1030,6 +1059,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn levels_of_thinking_read_as_words() {
+        assert_eq!(effort_name("xhigh"), "Extra high");
+        assert_eq!(effort_name("medium"), "Medium");
+        // One neither agent named before is still readable.
+        assert_eq!(effort_name("extreme"), "Extreme");
+    }
+
+    #[test]
     fn the_running_model_is_found_by_any_of_its_names() {
         let model = |id: &str, resolved: &str| Model {
             id: id.into(),
@@ -1037,6 +1074,7 @@ mod tests {
             name: id.to_uppercase(),
             description: String::new(),
             more: false,
+            ..Default::default()
         };
         let models = [
             model("opus", "claude-opus-5-5"),

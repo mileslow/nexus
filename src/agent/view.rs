@@ -154,6 +154,9 @@ pub struct AgentOptions {
     /// The model picked for the chat, if one was; otherwise it runs on the
     /// agent's own default.
     pub model: Option<String>,
+    /// How hard the model was picked to think, if a level was; otherwise
+    /// it thinks at its own default.
+    pub effort: Option<String>,
 }
 
 pub enum AgentEvent {
@@ -198,11 +201,24 @@ impl Protocol {
         }
     }
 
-    /// The first lines to send, with the model picked for the chat.
-    fn start(&mut self, model: Option<&str>) -> Vec<String> {
+    /// The first lines to send, with the model and the level of thinking
+    /// picked for the chat.
+    fn start(&mut self, model: Option<&str>, effort: Option<&str>) -> Vec<String> {
         match self {
-            Protocol::Claude(claude) => claude.start(model),
-            Protocol::Codex(codex) => codex.start(model),
+            Protocol::Claude(claude) => claude.start(model, effort),
+            Protocol::Codex(codex) => codex.start(model, effort),
+        }
+    }
+
+    /// Has the model think at `effort` from the next reply on, or at its
+    /// own default for none.
+    fn set_effort(&mut self, effort: Option<&str>) -> Vec<String> {
+        match self {
+            Protocol::Claude(claude) => claude.set_effort(effort),
+            Protocol::Codex(codex) => {
+                codex.set_effort(effort);
+                Vec::new()
+            }
         }
     }
 
@@ -304,6 +320,10 @@ pub struct AgentView {
     model: Option<String>,
     /// The model picked for the chat, which it is started on again.
     picked: Option<String>,
+    /// How hard the model thinks, as the agent last said, and the level
+    /// picked for the chat, which it is started with again.
+    effort: Option<String>,
+    picked_effort: Option<String>,
     /// Whether the list of models is open, the agents whose older models it
     /// shows, the row chosen with the arrow keys, and how it is scrolled.
     model_menu: bool,
@@ -407,6 +427,8 @@ impl AgentView {
             usage: None,
             model: None,
             picked: options.model,
+            effort: None,
+            picked_effort: options.effort,
             model_menu: false,
             more_models: HashSet::new(),
             model_highlight: None,
@@ -473,6 +495,12 @@ impl AgentView {
     /// The model picked for the chat, to start it on again next time.
     pub fn picked_model(&self) -> Option<&str> {
         self.picked.as_deref()
+    }
+
+    /// The level of thinking picked for the chat, to start it with again
+    /// next time.
+    pub fn picked_effort(&self) -> Option<&str> {
+        self.picked_effort.as_deref()
     }
 
     pub fn status(&self) -> Status {
@@ -549,7 +577,7 @@ impl AgentView {
                 self.transcript.take_dirty();
             }
         }
-        for line in self.protocol.start(self.picked.as_deref()) {
+        for line in self.protocol.start(self.picked.as_deref(), self.picked_effort.as_deref()) {
             process.send(line);
         }
         self.heard = false;
@@ -676,6 +704,10 @@ impl AgentView {
             }
             Update::Model(model) => {
                 self.model = Some(model.clone());
+                cx.notify();
+            }
+            Update::Effort(effort) => {
+                self.effort = Some(effort.clone());
                 cx.notify();
             }
             Update::Title(title) => {
@@ -1008,6 +1040,42 @@ impl AgentView {
         transcript::model_named(catalog.models(self.agent), running)
     }
 
+    /// How hard the model the chat runs on thinks: the level the agent
+    /// last named, if the model has it, otherwise the model's own default.
+    fn current_effort(&self, cx: &App) -> Option<String> {
+        let model = self.current_model(cx);
+        let offered = |effort: &str| model.is_none_or(|model| model.efforts.iter().any(|level| level == effort));
+        self.effort
+            .clone()
+            .filter(|effort| offered(effort))
+            .or_else(|| model.and_then(|model| model.default_effort.clone()))
+    }
+
+    /// The level picked for the chat, if `model` has it: what carries over
+    /// to that model.
+    fn effort_for(&self, model: &Model) -> Option<String> {
+        self.picked_effort
+            .clone()
+            .filter(|effort| model.efforts.iter().any(|level| level == effort))
+    }
+
+    /// Has the model think at `effort` from the next reply on, and on every
+    /// start after. The list of models stays open.
+    fn pick_effort(&mut self, effort: String, cx: &mut Context<Self>) {
+        self.picked_effort = Some(effort.clone());
+        // Shown at once; Claude Code says soon after what it took.
+        self.effort = Some(effort.clone());
+        if self.state == State::Running {
+            let lines = self.protocol.set_effort(Some(&effort));
+            self.send_lines(lines);
+        }
+        // New chats start on it from now on, with this model.
+        if let Some(model) = self.current_model(cx).map(|model| model.id.clone()) {
+            models::remember(self.agent, &model, Some(&effort), cx);
+        }
+        cx.notify();
+    }
+
     /// Whether anything has been said in the chat, or it carries on an
     /// earlier one: then it can no longer move to the other agent.
     fn begun(&self) -> bool {
@@ -1027,8 +1095,10 @@ impl AgentView {
     fn pick_model(&mut self, agent: Agent, model: Model, cx: &mut Context<Self>) {
         self.model_menu = false;
         self.refocus = true;
+        // The level of thinking picked carries over where the model has it.
+        let effort = self.effort_for(&model);
         // New chats start on it from now on.
-        models::remember(agent, &model.id, cx);
+        models::remember(agent, &model.id, effort.as_deref(), cx);
         if agent != self.agent {
             if self.begun() {
                 cx.emit(AgentEvent::NewChat {
@@ -1042,12 +1112,22 @@ impl AgentView {
             return;
         }
         let changed = self.current_model(cx).is_none_or(|current| current.id != model.id);
+        let dropped = self.picked_effort.is_some() && effort.is_none();
         self.picked = Some(model.id.clone());
+        self.picked_effort = effort.clone();
         // Shown at once; the agent says soon after what it runs.
         self.model = Some(model.resolved.clone());
-        // Not yet running: the pick is sent when it starts.
+        if effort.is_some() {
+            self.effort = effort.clone();
+        }
+        // Not yet running: the pick is sent when it starts. The level of
+        // thinking goes again with the model, or back to the model's own
+        // if it does not have the one picked.
         if self.state == State::Running {
-            let lines = self.protocol.set_model(&model.id);
+            let mut lines = self.protocol.set_model(&model.id);
+            if effort.is_some() || dropped {
+                lines.extend(self.protocol.set_effort(effort.as_deref()));
+            }
             self.send_lines(lines);
         }
         // Where the conversation changed hands is kept in it.
@@ -1074,6 +1154,8 @@ impl AgentView {
         self.agent = agent;
         self.session_id = None;
         self.usage = None;
+        self.picked_effort = self.effort_for(&model);
+        self.effort = None;
         self.picked = Some(model.id.clone());
         self.model = Some(model.resolved);
         self.heard = false;
@@ -2747,16 +2829,23 @@ impl AgentView {
             (None, Some(running)) => running.clone().into(),
             (None, None) => "Model".into(),
         };
+        // How hard it thinks follows the name, fainter.
+        let effort: Option<SharedString> = self
+            .current_effort(cx)
+            .map(|effort| transcript::effort_name(&effort).into());
         let text_size = px(style::SMALL_TEXT);
-        let run = TextRun {
-            len: label.len(),
-            font: gpui::font(theme::UI_FONT),
-            color: theme::text_muted().into(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
+        let measure = |text: &SharedString| {
+            let run = TextRun {
+                len: text.len(),
+                font: gpui::font(theme::UI_FONT),
+                color: theme::text_muted().into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            f32::from(window.text_system().shape_line(text.clone(), text_size, &[run], None).width)
         };
-        let text_width = f32::from(window.text_system().shape_line(label.clone(), text_size, &[run], None).width);
+        let text_width = measure(&label) + effort.as_ref().map_or(0., |effort| measure(effort) + 5.);
         // Padding, the gap and the arrow either side of the name.
         let width = (text_width + 25.).ceil();
         let button = div()
@@ -2776,6 +2865,14 @@ impl AgentView {
             .when(self.model_menu, |button| button.bg(theme::bg_active()))
             .hover(|style| style.bg(theme::bg_hover()).text_color(theme::text()))
             .child(div().flex_none().whitespace_nowrap().child(label))
+            .children(effort.map(|effort| {
+                div()
+                    .flex_none()
+                    .ml(px(2.))
+                    .whitespace_nowrap()
+                    .text_color(theme::text_faint())
+                    .child(effort)
+            }))
             .child(icon("chevron-down", px(10.), theme::text_faint()))
             .on_hover(cx.listener(|this, hovered: &bool, _, _| this.model_button_hovered = *hovered))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -2915,7 +3012,8 @@ impl AgentView {
                 }
             })
             .collect();
-        // A list longer than the window scrolls instead of running off it.
+        // A list longer than the window scrolls instead of running off it;
+        // how hard the model thinks stays in sight below it.
         let max_height = (window.viewport_size().height - px(120.)).max(px(160.));
         div()
             .absolute()
@@ -2929,13 +3027,9 @@ impl AgentView {
                         .snap_to_window_with_margin(px(8.))
                         .child(
                             div()
-                                .id("model-menu")
                                 .occlude()
                                 .w(px(300.))
                                 .max_h(max_height)
-                                .overflow_y_scroll()
-                                .track_scroll(&self.model_scroll)
-                                .p(px(4.))
                                 .flex()
                                 .flex_col()
                                 .bg(theme::bg_sidebar())
@@ -2957,12 +3051,98 @@ impl AgentView {
                                         this.close_model_menu(cx);
                                     }
                                 }))
-                                .children(rows),
+                                .child(
+                                    div()
+                                        .id("model-menu")
+                                        .flex_shrink()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.model_scroll)
+                                        .p(px(4.))
+                                        .flex()
+                                        .flex_col()
+                                        .children(rows),
+                                )
+                                .children(self.render_effort_picker(cx)),
                         ),
                 )
                 .with_priority(1),
             )
             .into_any_element()
+    }
+
+    /// How hard the model the chat runs on thinks, as a row of the levels
+    /// it has, at the foot of the list of models. Picking one leaves the
+    /// list open. Nothing for a model with no levels.
+    fn render_effort_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let levels = self.current_model(cx)?.efforts.clone();
+        if levels.is_empty() {
+            return None;
+        }
+        let current = self.current_effort(cx);
+        let segments = levels.into_iter().enumerate().map(|(index, level)| {
+            let selected = current.as_deref() == Some(level.as_str());
+            div()
+                .id(("thinking", index))
+                .flex_grow()
+                .h(px(22.))
+                .px(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .map(|segment| {
+                    if selected {
+                        segment.bg(style::alpha(theme::accent(), 0.14)).text_color(theme::accent())
+                    } else {
+                        segment
+                            .text_color(theme::text_muted())
+                            .hover(|style| style.bg(theme::bg_hover()).text_color(theme::text()))
+                    }
+                })
+                .child(SharedString::from(transcript::effort_name(&level)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.pick_effort(level.clone(), cx);
+                }))
+        });
+        Some(
+            div()
+                .flex_none()
+                .px(px(8.))
+                .pt(px(6.))
+                .pb(px(8.))
+                .border_t_1()
+                .border_color(theme::border())
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .text_size(px(style::SMALL_TEXT - 0.5))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_muted())
+                        .child("Thinking"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(2.))
+                        .p(px(2.))
+                        .rounded(px(6.))
+                        .bg(style::surface())
+                        .border_1()
+                        .border_color(style::edge())
+                        .text_size(px(style::SMALL_TEXT))
+                        .line_height(px(16.))
+                        .children(segments),
+                )
+                .into_any_element(),
+        )
     }
 }
 

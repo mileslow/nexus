@@ -116,15 +116,19 @@ searchable list.
   indentation, `Tab` indents, and pasted text keeps its line breaks and
   indentation; `↑`/`↓` move through the rows before they move through the
   list.
-- **What each tab is about.** `⌘I` puts a card over every pane, on the pane
-  itself, saying what the tab it shows is about: for a chat, a few words on
-  its topic, what has been done, and where it was left: still working,
-  waiting on you, or finished. A Codex agent (GPT-6-Luna, low effort) writes
-  them from the start and the most recent part of each chat, several at a
-  time, read-only and without leaving a chat of its own behind. A summary
-  is kept until its chat moves on, so a tab left alone is summarized once
-  and shows at once from then on; a chat that has moved on shows its last
-  summary until the new one is ready. Plain terminals are not sent
+- **What each tab is about.** `⌘I` covers every pane with a card saying
+  what the tab it shows is about: for a chat, a few words on its topic,
+  what has been done, and where it was left: still working, waiting on
+  you, or finished. A Codex agent (GPT-6-Luna, low effort) writes them from
+  the start and the most recent part of each chat, several at a time,
+  read-only and without leaving a chat of its own behind. Each takes about
+  five seconds, so they are made ahead of time: a chat open in a tab is
+  summarized again whenever it settles after moving on (its turn over and
+  its log still for ten seconds, at most once a minute), and `⌘I` finds the
+  summary ready. Until `⌘I` is first opened, only chats it has summarized
+  before are kept up to date. A summary is kept until its chat moves on, so
+  a tab left alone is summarized once; a chat still at work shows its last
+  summary, marked as updating, until the new one is ready. Plain terminals are not sent
   anywhere: they show their folder and what they run. A pane's other tabs
   can be flipped through in place with `[`/`]` (or the card's arrows), and
   are summarized ahead of time. The arrow keys or `Tab` pick a pane and
@@ -154,17 +158,17 @@ searchable list.
   the top or bottom scrolls. `⌘C` copies it, lists and tables included, and
   `⌘A` selects everything.
 - **A file viewer of its own.** Every file opens as a tab in the file
-  viewer, down the right of the window at full height and a third of the
-  width beside the sidebar, never among the terminals: one picked in the
-  sidebar or found by search, a path `⌘`-clicked in a terminal or a chat,
-  or a file a chat changed. A file already open there comes forward
-  instead. Drag the viewer's left edge to make it wider or narrower, and
+  viewer, between the sidebar and the terminals at full height and a third
+  of the width beside the sidebar, never among the terminals: one picked in
+  the sidebar or found by search, a path `⌘`-clicked in a terminal or a
+  chat, or a file a chat changed. A file already open there comes forward
+  instead. Drag the viewer's right edge to make it wider or narrower, and
   double-click the edge to give it a third again; it hides when its last
   file closes. New terminals, chats and splits go among the terminals even
   while a file has the focus, and `⌘]` / `⌘[` step into and out of the
-  viewer. A file Nexus cannot show (a PDF, an archive, a spreadsheet)
-  opens in the program your computer uses for it instead; a compiled
-  program is shown in the file manager rather than run.
+  viewer. A file Nexus cannot show (a PDF, an archive, a spreadsheet) opens
+  in the program your computer uses for it instead; a compiled program is
+  shown in the file manager rather than run.
 - **Workspaces that remember.** Each folder you open is a workspace with its
   own window. Nexus saves its panes, splits, tabs, open files, sidebar and the
   chats running in its terminals and pages, and rebuilds them when you come
@@ -300,7 +304,7 @@ for Windows. The Windows installer is described in
 | Drag a tab's right edge | same | Make the tab wider or narrower; double-click the edge to let it fit its title |
 | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split right / down |
 | `⌘W` | `Ctrl+Shift+W` | Close tab (closes the pane with its last tab) |
-| `⌘]` / `⌘[` | `Alt+→` / `Alt+←` | Next / previous pane, the file viewer last |
+| `⌘]` / `⌘[` | `Alt+→` / `Alt+←` | Next / previous pane, the file viewer first |
 | `⌃Tab` / `⌃⇧Tab` | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `⌘1`–`⌘9` | `Alt+1`–`Alt+9` | Jump to the nth terminal in the sidebar |
 | `⌘P` | `Ctrl+Shift+P` | Search chats (`↑`/`↓` to move, `Enter` to open, `Esc` to leave) |
@@ -325,7 +329,7 @@ for Windows. The Windows installer is described in
 | Drag a tab | same | Reorder it, move it to another pane, or drop on a pane's edge to split |
 | Drag a file from the sidebar | same | Type its path into the terminal or chat it is dropped on |
 | Drag the line between Files and Chats | same | Give one list more of the sidebar's height |
-| Drag the file viewer's left edge | same | Make the viewer wider or narrower; double-click the edge for its usual third |
+| Drag the file viewer's right edge | same | Make the viewer wider or narrower; double-click the edge for its usual third |
 
 On Windows the plain `Ctrl` keys (`Ctrl+C`, `Ctrl+D`, `Ctrl+R`…) go to the
 shell or agent in the terminal, which is why the app's own shortcuts add

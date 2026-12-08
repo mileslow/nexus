@@ -30,6 +30,7 @@ use crate::pane::{
 use crate::session_list::{SessionList, SessionListEvent};
 use crate::sessions::{self, Agent, Session};
 use crate::summary_panel::{PaneEntry, SummaryPanel, SummaryPanelEvent, TabEntry};
+use crate::tab_summary::Summaries;
 use crate::terminal::{SpawnOptions, Status, TerminalView};
 use crate::theme;
 use crate::theme_picker::ThemePicker;
@@ -73,6 +74,9 @@ actions!(
 const TICK: Duration = Duration::from_millis(700);
 /// Save the layout every this many ticks (about two seconds).
 const SAVE_EVERY: usize = 3;
+/// How many ticks apart the window's chats are checked for a summary
+/// gone stale (about every five seconds).
+const FRESHEN_EVERY: usize = 7;
 const SIDEBAR_MIN: f32 = 190.;
 const SIDEBAR_MAX: f32 = 620.;
 const SECTION_HEADER: f32 = 28.;
@@ -137,7 +141,7 @@ struct SidebarDrag;
 /// Drag payload for the boundary between the file tree and the chat list.
 struct SectionDrag;
 
-/// Drag payload for the file viewer's left edge.
+/// Drag payload for the file viewer's right edge.
 struct ViewerDrag;
 
 pub struct Workspace {
@@ -151,8 +155,9 @@ pub struct Workspace {
     /// The tiled pane that was active last, where new terminals and chats go
     /// while the file viewer is active.
     last_terminal_pane: Entity<Pane>,
-    /// Every file opens here, down the right of the window at full height,
-    /// rather than among the terminals. Shown while it has files.
+    /// Every file opens here, between the sidebar and the tiled panes at
+    /// full height, rather than among the terminals. Shown while it has
+    /// files.
     viewer: Entity<Pane>,
     /// The share of the width beside the sidebar the file viewer takes.
     viewer_share: f32,
@@ -445,6 +450,7 @@ impl Workspace {
                                 chat: chats.get(&terminal.entity_id()).cloned(),
                                 view: None,
                                 model: None,
+                                effort: None,
                                 width,
                                 zoom,
                             },
@@ -453,6 +459,7 @@ impl Workspace {
                                 chat: chats.get(&view.entity_id()).cloned(),
                                 view: Some(view.read(cx).agent),
                                 model: view.read(cx).picked_model().map(str::to_owned),
+                                effort: view.read(cx).picked_effort().map(str::to_owned),
                                 width,
                                 zoom,
                             },
@@ -606,6 +613,7 @@ impl Workspace {
                             chat,
                             view: Some(agent),
                             model,
+                            effort,
                             ..
                         } => {
                             let options = AgentOptions {
@@ -614,6 +622,7 @@ impl Workspace {
                                 resume: chat.as_ref().map(|chat| chat.id.clone()),
                                 title: chat.as_ref().map(|chat| chat.title.clone()),
                                 model: model.clone(),
+                                effort: effort.clone(),
                             };
                             self.add_agent_view(&pane, options, window, cx);
                         }
@@ -746,6 +755,9 @@ impl Workspace {
                 panel.update(cx, |panel, cx| panel.set_entries(entries, cx));
             }
         }
+        if self.ticks % FRESHEN_EVERY == 0 {
+            self.keep_summaries_fresh(cx);
+        }
         let mut any_changed = false;
         for pane in self.panes() {
             let (items, active) = {
@@ -836,11 +848,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let store = cx.global::<Store>();
         let model = model.or_else(|| {
-            cx.global::<Store>()
+            store
                 .chat_model()
                 .map(|(agent, model)| (agent, model.to_string()))
         });
+        // The level of thinking last picked goes with the model it was
+        // picked for.
+        let effort = model
+            .as_ref()
+            .filter(|(agent, model)| store.chat_model() == Some((*agent, model.as_str())))
+            .and_then(|_| store.chat_effort().map(str::to_owned));
         let (agent, model) = match model {
             Some((agent, model)) => (agent, Some(model)),
             None => (Agent::Claude, None),
@@ -851,6 +870,7 @@ impl Workspace {
             resume: None,
             title: None,
             model,
+            effort,
         };
         self.add_agent_view(pane, options, window, cx);
     }
@@ -913,6 +933,7 @@ impl Workspace {
                     resume: chat.as_ref().map(|chat| chat.id.clone()),
                     title: chat.map(|chat| chat.title),
                     model: None,
+                    effort: None,
                 };
                 let view = cx.new(|cx| AgentView::new(options, window, cx));
                 self.replace_tab(pane, item, PaneItem::Agent(view), window, cx);
@@ -978,6 +999,7 @@ impl Workspace {
             resume: Some(session.id.clone()),
             title: Some(session.title.clone()),
             model: None,
+            effort: None,
         };
         self.add_agent_view(&pane, options, window, cx);
         if self.pinned_chats.contains(&session.id) {
@@ -1060,6 +1082,37 @@ impl Workspace {
             .collect()
     }
 
+    /// Has the summary of each chat open in the window made again once the
+    /// chat settles after moving on, so `⌘I` finds them ready.
+    fn keep_summaries_fresh(&self, cx: &mut Context<Self>) {
+        let chats = self.running_chats(cx);
+        if chats.is_empty() {
+            return;
+        }
+        let mut open = Vec::new();
+        {
+            let sessions = self.sessions.read(cx);
+            for pane in self.panes() {
+                for item in pane.read(cx).items() {
+                    let Some(chat) = chats.get(&item.entity_id()) else {
+                        continue;
+                    };
+                    let status = match item {
+                        PaneItem::Terminal(terminal) => terminal.read(cx).status(),
+                        PaneItem::Agent(view) => view.read(cx).status(),
+                        PaneItem::File(_) => continue,
+                    };
+                    if let Some(session) = sessions.session(&chat.id) {
+                        open.push((session, status == Status::Working));
+                    }
+                }
+            }
+        }
+        for (session, working) in open {
+            Summaries::keep_fresh(&session, working, cx);
+        }
+    }
+
     /// Shows what each tab is about on the panes themselves, or stops.
     fn toggle_tab_summaries(
         &mut self,
@@ -1072,6 +1125,7 @@ impl Workspace {
             return;
         }
         self.dismiss_item_menu(cx);
+        Summaries::follow(cx);
         // A chat started moments ago may not be listed yet.
         self.sessions.update(cx, |sessions, cx| sessions.rescan(cx));
         let entries = self.summary_entries(cx);
@@ -1948,9 +2002,10 @@ impl Workspace {
 
     fn cycle_pane(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         let mut panes = self.panes();
-        // The file viewer comes after the tiled panes, while it is showing.
+        // The file viewer comes first, as it sits left of the tiled panes,
+        // while it is showing.
         if !self.viewer.read(cx).is_empty() {
-            panes.push(self.viewer.clone());
+            panes.insert(0, self.viewer.clone());
         }
         let Some(position) = panes.iter().position(|pane| *pane == self.active_pane) else {
             return;
@@ -2461,8 +2516,8 @@ impl Workspace {
         }
     }
 
-    /// The tiled panes, with the file viewer down their right at full height
-    /// while it has files open.
+    /// The tiled panes, with the file viewer down their left at full height,
+    /// between them and the sidebar, while it has files open.
     fn render_panes(&self, center: AnyElement, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let viewer_open = !self.viewer.read(cx).is_empty();
         let share = if viewer_open { self.viewer_share } else { 0. };
@@ -2472,16 +2527,16 @@ impl Workspace {
             .min_w_0()
             .h_full()
             .flex()
-            .child(
-                div()
-                    .h_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .w(relative(1. - share))
-                    .child(center),
-            )
             .when(viewer_open, |panes| {
                 panes
+                    .child(
+                        div()
+                            .h_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .w(relative(share))
+                            .child(self.viewer.clone()),
+                    )
                     .child(
                         div()
                             .relative()
@@ -2508,24 +2563,23 @@ impl Workspace {
                                     })),
                             ),
                     )
-                    .child(
-                        div()
-                            .h_full()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .w(relative(share))
-                            .child(self.viewer.clone()),
-                    )
             })
+            .child(
+                div()
+                    .h_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .w(relative(1. - share))
+                    .child(center),
+            )
             .on_drag_move::<ViewerDrag>(cx.listener(
                 |this, event: &DragMoveEvent<ViewerDrag>, _, cx| {
                     let extent = f32::from(event.bounds.size.width);
                     let offset = f32::from(event.event.position.x - event.bounds.left());
-                    // The panes are the first of the two sections.
-                    let Some(panes) = boundary_share(offset, extent, VIEWER_MIN) else {
+                    // The viewer is the first of the two sections.
+                    let Some(share) = boundary_share(offset, extent, VIEWER_MIN) else {
                         return;
                     };
-                    let share = 1. - panes;
                     if (share - this.viewer_share).abs() > 0.0005 {
                         this.viewer_share = share;
                         cx.notify();

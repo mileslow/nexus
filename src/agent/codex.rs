@@ -62,6 +62,8 @@ pub struct Codex {
     history_turn: Option<String>,
     /// The model picked for the chat, which each turn is started with.
     model: Option<String>,
+    /// How hard it was asked to think, which each turn is started with too.
+    effort: Option<String>,
 }
 
 /// How many times to ask for a thread that another program still has open,
@@ -82,6 +84,7 @@ impl Codex {
             open_attempts: 0,
             history_turn: None,
             model: None,
+            effort: None,
         }
     }
 
@@ -119,10 +122,11 @@ impl Codex {
             .to_string()
     }
 
-    /// The first thing to send, with the `model` to run on, if one was
-    /// picked.
-    pub fn start(&mut self, model: Option<&str>) -> Vec<String> {
+    /// The first thing to send, with the `model` to run on and the
+    /// `effort` to think with, where they were picked.
+    pub fn start(&mut self, model: Option<&str>, effort: Option<&str>) -> Vec<String> {
         self.model = model.map(str::to_owned);
+        self.effort = effort.map(str::to_owned);
         let version = env!("CARGO_PKG_VERSION");
         vec![self.request(
             "initialize",
@@ -152,6 +156,9 @@ impl Codex {
                 if let Some(model) = &self.model {
                     params["model"] = json!(model);
                 }
+                if let Some(effort) = &self.effort {
+                    params["effort"] = json!(effort);
+                }
                 self.request("turn/start", params, Sent::Turn)
             }
         };
@@ -162,6 +169,12 @@ impl Codex {
     /// keeps the model it started with.
     pub fn set_model(&mut self, model: &str) {
         self.model = Some(model.to_string());
+    }
+
+    /// Has the model think at `effort` from the next turn on, or at its
+    /// own default for none.
+    pub fn set_effort(&mut self, effort: Option<&str>) {
+        self.effort = effort.map(str::to_owned);
     }
 
     /// Goes back to before the turn `turn` began, dropping it and every
@@ -284,6 +297,14 @@ impl Codex {
                         .and_then(Value::as_str)
                         .map(str::to_owned),
                 });
+                // A level picked here is what the next turn starts with.
+                let effort = self
+                    .effort
+                    .clone()
+                    .or_else(|| result.get("reasoningEffort").and_then(Value::as_str).map(str::to_owned));
+                if let Some(effort) = effort {
+                    updates.push(Update::Effort(effort));
+                }
                 if let Some(name) = thread.get("name").and_then(Value::as_str) {
                     updates.push(Update::Title(name.to_string()));
                 }
@@ -716,12 +737,25 @@ fn models_listed(result: &Value) -> Vec<Model> {
                 .and_then(Value::as_str)
                 .filter(|name| !name.is_empty())
                 .unwrap_or(id);
+            let efforts = model
+                .get("supportedReasoningEfforts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|option| option.get("reasoningEffort").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect();
             Some(Model {
                 id: id.to_string(),
                 resolved: id.to_string(),
                 name: name.to_string(),
                 description: str_at(model, "description").to_string(),
                 more: false,
+                efforts,
+                default_effort: model
+                    .get("defaultReasoningEffort")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
             })
         })
         .collect()
@@ -967,7 +1001,7 @@ mod tests {
     #[test]
     fn the_handshake_starts_a_thread_then_sends_what_waited() {
         let mut codex = Codex::new(PathBuf::from("/work"), None);
-        let start = codex.start(None);
+        let start = codex.start(None, None);
         assert_eq!(sent(&start[0])["method"], "initialize");
         // Typed before the thread is ready: held back.
         assert!(codex.send("hello").is_empty());
@@ -997,7 +1031,7 @@ mod tests {
     #[test]
     fn the_models_on_offer_are_asked_for_once_the_thread_is_open() {
         let mut codex = Codex::new(PathBuf::from("/work"), None);
-        codex.start(None);
+        codex.start(None, None);
         codex.read_line(r#"{"id":1,"result":{}}"#);
         let (_, replies) = codex.read_line(r#"{"id":2,"result":{"thread":{"id":"th"},"model":"gpt-a"}}"#);
         let list = sent(replies.last().unwrap());
@@ -1015,6 +1049,7 @@ mod tests {
                 name: "GPT-A".into(),
                 description: "Fast".into(),
                 more: false,
+                ..Default::default()
             }])]
         );
         // An older Codex without the list says nothing about it.
@@ -1027,7 +1062,7 @@ mod tests {
     #[test]
     fn a_picked_model_opens_the_thread_and_starts_each_turn() {
         let mut codex = Codex::new(PathBuf::from("/work"), Some("th".into()));
-        codex.start(Some("gpt-b"));
+        codex.start(Some("gpt-b"), None);
         let (_, replies) = codex.read_line(r#"{"id":1,"result":{}}"#);
         let resume = sent(&replies[1]);
         assert_eq!(resume["method"], "thread/resume");
@@ -1045,9 +1080,58 @@ mod tests {
     }
 
     #[test]
+    fn how_hard_it_thinks_is_heard_from_the_thread_and_sent_with_each_turn() {
+        // Nothing picked: the level the thread opened with.
+        let mut codex = Codex::new(PathBuf::from("/work"), None);
+        codex.start(None, None);
+        codex.read_line(r#"{"id":1,"result":{}}"#);
+        let (updates, _) =
+            codex.read_line(r#"{"id":2,"result":{"thread":{"id":"th"},"model":"gpt-a","reasoningEffort":"medium"}}"#);
+        assert!(updates.contains(&Update::Effort("medium".into())));
+        let turn = sent(&codex.send("hi")[0]);
+        assert!(turn["params"].get("effort").is_none());
+
+        // Picked before the thread opened: that level, from the first turn.
+        let mut codex = Codex::new(PathBuf::from("/work"), None);
+        codex.start(None, Some("high"));
+        codex.read_line(r#"{"id":1,"result":{}}"#);
+        let (updates, _) =
+            codex.read_line(r#"{"id":2,"result":{"thread":{"id":"th"},"model":"gpt-a","reasoningEffort":"medium"}}"#);
+        assert!(updates.contains(&Update::Effort("high".into())));
+        assert!(!updates.contains(&Update::Effort("medium".into())));
+        let turn = sent(&codex.send("hi")[0]);
+        assert_eq!(turn["params"]["effort"], "high");
+
+        // Picked later: from the next turn on, and none goes back to the default.
+        let mut codex = with_thread();
+        codex.set_effort(Some("low"));
+        assert_eq!(sent(&codex.send("hi")[0])["params"]["effort"], "low");
+        let mut codex = with_thread();
+        codex.set_effort(None);
+        assert!(sent(&codex.send("hi")[0])["params"].get("effort").is_none());
+    }
+
+    #[test]
+    fn each_model_lists_the_levels_it_thinks_at() {
+        let listed = models_listed(&json!({"data": [
+            {"model": "gpt-a", "displayName": "GPT-A", "description": "", "defaultReasoningEffort": "medium",
+             "supportedReasoningEfforts": [
+                {"reasoningEffort": "low", "description": "Fast"},
+                {"reasoningEffort": "medium", "description": "Balanced"},
+                {"reasoningEffort": "xhigh", "description": "Deep"},
+             ]},
+            {"model": "gpt-b", "displayName": "GPT-B", "description": ""},
+        ]}));
+        assert_eq!(listed[0].efforts, ["low", "medium", "xhigh"]);
+        assert_eq!(listed[0].default_effort.as_deref(), Some("medium"));
+        assert!(listed[1].efforts.is_empty());
+        assert_eq!(listed[1].default_effort, None);
+    }
+
+    #[test]
     fn a_thread_still_held_elsewhere_is_asked_for_again() {
         let mut codex = Codex::new(PathBuf::from("/work"), Some("th".into()));
-        codex.start(None);
+        codex.start(None, None);
         let (_, replies) = codex.read_line(r#"{"id":1,"result":{}}"#);
         assert_eq!(sent(&replies[1])["method"], "thread/resume");
         let held = |id: u64| {
@@ -1170,7 +1254,7 @@ mod tests {
     #[test]
     fn a_resumed_thread_shows_its_history_in_order() {
         let mut codex = Codex::new(PathBuf::from("/work"), Some("th".into()));
-        codex.start(None);
+        codex.start(None, None);
         let (_, replies) = codex.read_line(r#"{"id":1,"result":{}}"#);
         let resume = sent(&replies[1]);
         assert_eq!(resume["method"], "thread/resume");

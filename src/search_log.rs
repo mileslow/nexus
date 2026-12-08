@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use crate::chat_search::{self, Match};
+use crate::chat_search::{self, Found};
 use crate::sessions::{Agent, Session};
 
 const FILE_NAME: &str = "search-log.jsonl";
@@ -21,6 +21,8 @@ const MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// A search by description, from when it was started.
 pub struct Ask {
     pub query: String,
+    /// Whether it searched the chats' full text rather than their cards.
+    pub deep: bool,
     /// The folder the chats were limited to, when they were.
     pub folder: Option<String>,
     pub agent: Option<Agent>,
@@ -33,17 +35,17 @@ pub struct Ask {
 
 /// How a search by description ended.
 pub enum Outcome<'a> {
-    Found(&'a [Match]),
+    Found(&'a Found),
     Failed(&'a str),
     Stopped,
 }
 
 impl Ask {
     pub fn finished(&self, outcome: Outcome, sessions: &[Session]) {
-        let (result, error, matches) = match outcome {
-            Outcome::Found(matches) => ("found", None, matches),
-            Outcome::Failed(message) => ("failed", Some(message), &[][..]),
-            Outcome::Stopped => ("stopped", None, &[][..]),
+        let (result, error, matches, carded) = match outcome {
+            Outcome::Found(found) => ("found", None, &found.matches[..], found.carded),
+            Outcome::Failed(message) => ("failed", Some(message), &[][..], None),
+            Outcome::Stopped => ("stopped", None, &[][..], None),
         };
         let matches: Vec<Value> = matches
             .iter()
@@ -60,7 +62,9 @@ impl Ask {
             "agent_filter": self.agent.map(Agent::label),
             "bookmarks_only": self.bookmarks_only,
             "searched_by": chat_search::AGENT_NAME,
+            "method": if self.deep { "full text" } else { "summaries" },
             "chats_read": self.reading,
+            "chats_with_summaries": carded,
             "left_out": self.left_out,
             "seconds": (self.started.elapsed().as_secs_f64() * 10.).round() / 10.,
             "outcome": result,

@@ -33,6 +33,9 @@ pub enum SavedTab {
         /// The model picked for the chat shown as a page, if one was.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// How hard that model was picked to think, if a level was.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
         /// The width the tab was dragged to, in pixels, if it was.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         width: Option<f32>,
@@ -114,7 +117,7 @@ pub struct SavedLayout {
     pub tree: SavedNode,
     /// Index of the active pane, counting panes left to right, top to bottom.
     pub active_pane: usize,
-    /// The files open in the file viewer down the window's right side.
+    /// The files open in the file viewer, between the sidebar and the panes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<SavedTab>,
     /// Which of those files is showing.
@@ -187,6 +190,9 @@ impl ChatMarks {
 pub struct ChatModel {
     pub agent: Agent,
     pub model: String,
+    /// How hard it was picked to think, if a level was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -348,11 +354,18 @@ impl Store {
             .map(|chosen| (chosen.agent, chosen.model.as_str()))
     }
 
-    pub fn set_chat_model(&mut self, agent: Agent, model: &str) {
-        if self.chat_model() != Some((agent, model)) {
+    /// How hard new chats' model thinks: the level last picked with it,
+    /// if one was.
+    pub fn chat_effort(&self) -> Option<&str> {
+        self.state.chat_model.as_ref().and_then(|chosen| chosen.effort.as_deref())
+    }
+
+    pub fn set_chat_model(&mut self, agent: Agent, model: &str, effort: Option<&str>) {
+        if self.chat_model() != Some((agent, model)) || self.chat_effort() != effort {
             self.state.chat_model = Some(ChatModel {
                 agent,
                 model: model.to_string(),
+                effort: effort.map(str::to_owned),
             });
             self.save();
         }
@@ -446,6 +459,7 @@ mod tests {
                                 }),
                                 view: None,
                                 model: None,
+                                effort: None,
                                 width: Some(320.),
                                 zoom: Some(1.25),
                             },
@@ -454,6 +468,7 @@ mod tests {
                                 chat: None,
                                 view: None,
                                 model: None,
+                                effort: None,
                                 width: None,
                                 zoom: None,
                             },
@@ -466,6 +481,7 @@ mod tests {
                                 }),
                                 view: Some(Agent::Codex),
                                 model: Some("gpt-6.2-sol".into()),
+                                effort: Some("max".into()),
                                 width: None,
                                 zoom: None,
                             },
@@ -513,6 +529,7 @@ mod tests {
         state.chat_model = Some(ChatModel {
             agent: Agent::Codex,
             model: "gpt-6.2-astra".into(),
+            effort: Some("high".into()),
         });
         assert!(ChatMarks::set(&mut state.chats.pinned, "abc", true));
         assert!(ChatMarks::set(&mut state.chats.bookmarked, "abc", true));
@@ -586,13 +603,14 @@ mod tests {
                 chat: None,
                 view: None,
                 model: None,
+                effort: None,
                 width: None,
                 zoom: None,
             }
         );
         // A plain terminal is written as before, without the new fields.
         let written = serde_json::to_string(&tab).unwrap();
-        for field in ["view", "model", "width", "zoom"] {
+        for field in ["view", "model", "effort", "width", "zoom"] {
             assert!(!written.contains(field), "{written}");
         }
     }

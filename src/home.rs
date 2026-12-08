@@ -463,6 +463,7 @@ mod tests {
             chat: None,
             view: None,
             model: None,
+            effort: None,
             width: None,
             zoom: None,
         }

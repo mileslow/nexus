@@ -12,7 +12,8 @@ use gpui::{
 
 use crate::app_state::{ChatMarks, SavedChat, Store};
 use crate::assets::icon;
-use crate::chat_search::{self, Match};
+use crate::chat_cards;
+use crate::chat_search::{self, Found, Match};
 use crate::codex_exec;
 use crate::platform::{folder_key, is_within};
 use crate::search_log;
@@ -36,6 +37,14 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// The button at the end of the line saying how a search stands.
+#[derive(Clone, Copy)]
+enum StatusAction {
+    Stop,
+    /// Search the full text of the chats, past their summaries.
+    Deeper,
+}
+
 /// Where a search by description stands.
 enum AgentSearch {
     Idle,
@@ -49,7 +58,9 @@ enum AgentSearch {
     },
     Found {
         query: String,
-        matches: Vec<Match>,
+        found: Found,
+        /// Whether it searched the chats' full text, not their cards.
+        deep: bool,
     },
     Failed(String),
 }
@@ -77,8 +88,6 @@ pub struct SessionList {
     /// chats by, instead of words to filter titles with.
     ask: bool,
     agent_search: AgentSearch,
-    /// What "This folder" was set to before asking turned it on.
-    scope_before_ask: bool,
     highlighted: usize,
     open_ids: HashSet<String>,
     loaded: bool,
@@ -200,7 +209,7 @@ impl SessionList {
             }
             TextInputEvent::Submit => {
                 if this.ask && !this.shows_answer_to(this.search.read(cx).text()) {
-                    this.start_agent_search(cx);
+                    this.start_agent_search(false, cx);
                 } else if let Some(session) = this.session_at(this.highlighted).cloned() {
                     this.open_chat(session, this.highlighted, cx);
                 }
@@ -253,7 +262,6 @@ impl SessionList {
             marks: cx.global::<Store>().chat_marks().clone(),
             ask: false,
             agent_search: AgentSearch::Idle,
-            scope_before_ask: false,
             highlighted: 0,
             open_ids: HashSet::new(),
             loaded: false,
@@ -329,7 +337,14 @@ impl SessionList {
         }
         self.scanning = true;
         cx.spawn(async move |this, cx| {
-            let sessions = cx.background_spawn(async move { sessions::scan() }).await;
+            let sessions = cx
+                .background_spawn(async move {
+                    let sessions = sessions::scan();
+                    // Chats left alone a while get their cards for the search.
+                    chat_cards::refresh(&sessions);
+                    sessions
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.scanning = false;
                 this.loaded = true;
@@ -352,7 +367,7 @@ impl SessionList {
         };
         let matching = self.listed(words);
         self.filtered = match &self.agent_search {
-            AgentSearch::Found { matches, .. } => found_rows(&self.sessions, &matching, matches),
+            AgentSearch::Found { found, .. } => found_rows(&self.sessions, &matching, &found.matches),
             _ => pinned_first(&self.sessions, matching, &self.marks.pinned),
         };
         self.highlighted = self.highlighted.min(self.filtered.len().saturating_sub(1));
@@ -380,7 +395,7 @@ impl SessionList {
         let before = std::mem::replace(&mut self.agent_search, search);
         if let AgentSearch::Running { asked, .. } = &before {
             let outcome = match &self.agent_search {
-                AgentSearch::Found { matches, .. } => search_log::Outcome::Found(matches),
+                AgentSearch::Found { found, .. } => search_log::Outcome::Found(found),
                 AgentSearch::Failed(message) => search_log::Outcome::Failed(message),
                 _ => search_log::Outcome::Stopped,
             };
@@ -397,14 +412,6 @@ impl SessionList {
     /// chat for an agent to find.
     fn toggle_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ask = !self.ask;
-        if self.ask {
-            // The chats of this folder are the ones worth an agent's time;
-            // "This folder" can still be turned off to search them all.
-            self.scope_before_ask = self.scope_to_root;
-            self.scope_to_root = true;
-        } else {
-            self.scope_to_root = self.scope_before_ask;
-        }
         let placeholder = if self.ask {
             ASK_PLACEHOLDER
         } else {
@@ -416,24 +423,40 @@ impl SessionList {
         self.set_agent_search(AgentSearch::Idle, cx);
     }
 
+    /// The chats now listed that a search by description reads, the most
+    /// recent first, and how many older ones are left out. Chats run by
+    /// automations are no one's conversation, and are never read.
+    fn chats_to_search(&self) -> (Vec<Session>, usize) {
+        let mut chats: Vec<Session> = self
+            .listed("")
+            .into_iter()
+            .map(|index| &self.sessions[index])
+            .filter(|session| !chat_cards::is_automation(session))
+            .cloned()
+            .collect();
+        let left_out = chats.len().saturating_sub(chat_search::MAX_CHATS);
+        chats.truncate(chat_search::MAX_CHATS);
+        (chats, left_out)
+    }
+
     /// Hands the description in the search box, and the chats now listed,
-    /// to an agent.
-    fn start_agent_search(&mut self, cx: &mut Context<Self>) {
-        let query = self.search.read(cx).text().trim().to_string();
+    /// to an agent: to weigh against each chat's card, or with `deep`, to
+    /// search their full text.
+    fn start_agent_search(&mut self, deep: bool, cx: &mut Context<Self>) {
+        let query = match &self.agent_search {
+            // Searching deeper goes on from what was asked.
+            AgentSearch::Found { query, .. } if deep => query.clone(),
+            _ => self.search.read(cx).text().trim().to_string(),
+        };
         if query.is_empty() {
             return;
         }
-        let listed = self.listed("");
-        let left_out = listed.len().saturating_sub(chat_search::MAX_CHATS);
-        let chats: Vec<Session> = listed
-            .iter()
-            .take(chat_search::MAX_CHATS)
-            .map(|&index| self.sessions[index].clone())
-            .collect();
+        let (chats, left_out) = self.chats_to_search();
         if chats.is_empty() {
             let nothing = AgentSearch::Found {
                 query,
-                matches: Vec::new(),
+                found: Found::default(),
+                deep,
             };
             return self.set_agent_search(nothing, cx);
         }
@@ -442,7 +465,8 @@ impl SessionList {
         let root = self.root.to_string_lossy().into_owned();
         let asked = search_log::Ask {
             query: query.clone(),
-            folder: self.scope_to_root.then_some(root),
+            deep,
+            folder: self.scope_to_root.then_some(root.clone()),
             agent: self.agent_filter,
             bookmarks_only: self.bookmarks_only,
             reading: chats.len(),
@@ -455,7 +479,13 @@ impl SessionList {
                 let outcome = cx
                     .background_spawn({
                         let (handle, query) = (handle.clone(), query.clone());
-                        async move { chat_search::run(&query, &chats, &handle) }
+                        async move {
+                            if deep {
+                                chat_search::deep(&query, &chats, &handle)
+                            } else {
+                                chat_search::find(&query, &root, &chats, &handle)
+                            }
+                        }
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
@@ -466,7 +496,7 @@ impl SessionList {
                     );
                     if current {
                         let search = match outcome {
-                            Ok(matches) => AgentSearch::Found { query, matches },
+                            Ok(found) => AgentSearch::Found { query, found, deep },
                             Err(message) => AgentSearch::Failed(message),
                         };
                         this.set_agent_search(search, cx);
@@ -494,9 +524,9 @@ impl SessionList {
     fn open_chat(&mut self, session: Session, row: usize, cx: &mut Context<Self>) {
         let typed = self.search.read(cx).text().trim().to_string();
         let (query, found_rank) = match &self.agent_search {
-            AgentSearch::Found { query, matches } if self.ask => (
+            AgentSearch::Found { query, found, .. } if self.ask => (
                 query.clone(),
-                matches.iter().position(|found| found.id == session.id),
+                found.matches.iter().position(|found| found.id == session.id),
             ),
             _ => (typed, None),
         };
@@ -547,7 +577,8 @@ impl SessionList {
     /// Why the agent picked this chat, when the list shows what it found.
     fn reason_for(&self, id: &str) -> Option<&str> {
         match &self.agent_search {
-            AgentSearch::Found { matches, .. } => matches
+            AgentSearch::Found { found, .. } => found
+                .matches
                 .iter()
                 .find(|found| found.id == id)
                 .map(|found| found.reason.as_str()),
@@ -602,42 +633,63 @@ impl SessionList {
         if !self.ask {
             return None;
         }
-        let (text, color, stoppable) = match &self.agent_search {
-            AgentSearch::Idle => (
-                format!(
-                    "Say what the chat was about. {} reads the chats listed here and picks out the ones that match.",
+        let (text, color, action) = match &self.agent_search {
+            AgentSearch::Idle => {
+                let listed = self.listed("");
+                let (described, total) =
+                    chat_cards::progress(listed.iter().map(|&index| &self.sessions[index]));
+                let mut text = format!(
+                    "Say what the chat was about. {} weighs it against a summary of each chat listed here.",
                     chat_search::AGENT_NAME
-                ),
-                theme::text_faint(),
-                false,
-            ),
+                );
+                if described < total {
+                    text.push_str(&format!(
+                        " Summaries are still being written: {described} of {total} so far."
+                    ));
+                }
+                (text, theme::text_faint(), None)
+            }
             AgentSearch::Running { asked, .. } => {
                 let chats = match (asked.reading, asked.left_out) {
                     (1, 0) => "1 chat".to_string(),
                     (count, 0) => format!("{count} chats"),
                     (count, _) => format!("the {count} most recent chats"),
                 };
+                let doing = if asked.deep {
+                    format!("is reading {chats} in full")
+                } else {
+                    format!("is weighing {chats}")
+                };
                 (
                     format!(
-                        "{} is reading {chats}… {}s",
+                        "{} {doing}… {}s",
                         chat_search::AGENT_NAME,
                         asked.started.elapsed().as_secs()
                     ),
                     theme::text_muted(),
-                    true,
+                    Some(StatusAction::Stop),
                 )
             }
-            AgentSearch::Found { .. } => match self.filtered.len() {
-                // The empty list says so itself.
-                0 => return None,
-                1 => ("1 chat found".to_string(), theme::text_faint(), false),
-                count => (
-                    format!("{count} chats found, best match first"),
-                    theme::text_faint(),
-                    false,
-                ),
-            },
-            AgentSearch::Failed(message) => (message.clone(), theme::red(), false),
+            AgentSearch::Found { deep, .. } => {
+                // Past the summaries, the full text may hold what they left out.
+                let deeper = (!deep).then_some(StatusAction::Deeper);
+                match self.filtered.len() {
+                    0 if *deep => return None,
+                    // The empty list says nothing matched.
+                    0 => (
+                        "The chats' full text may hold what their summaries leave out.".to_string(),
+                        theme::text_faint(),
+                        deeper,
+                    ),
+                    1 => ("1 chat found".to_string(), theme::text_faint(), deeper),
+                    count => (
+                        format!("{count} chats found, best match first"),
+                        theme::text_faint(),
+                        deeper,
+                    ),
+                }
+            }
+            AgentSearch::Failed(message) => (message.clone(), theme::red(), None),
         };
         Some(
             div()
@@ -649,10 +701,14 @@ impl SessionList {
                 .gap(px(6.))
                 .text_size(px(11.))
                 .child(div().flex_1().min_w_0().text_color(color).child(text))
-                .when(stoppable, |line| {
+                .when_some(action, |line, action| {
+                    let (id, label) = match action {
+                        StatusAction::Stop => ("ask-stop", "Stop"),
+                        StatusAction::Deeper => ("ask-deeper", "Search deeper"),
+                    };
                     line.child(
                         div()
-                            .id("ask-stop")
+                            .id(id)
                             .flex_none()
                             .px(px(6.))
                             .rounded(px(4.))
@@ -660,9 +716,10 @@ impl SessionList {
                             .text_color(theme::text_muted())
                             .bg(theme::bg_hover())
                             .hover(|style| style.bg(theme::bg_active()).text_color(theme::text()))
-                            .child("Stop")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_agent_search(AgentSearch::Idle, cx)
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| match action {
+                                StatusAction::Stop => this.set_agent_search(AgentSearch::Idle, cx),
+                                StatusAction::Deeper => this.start_agent_search(true, cx),
                             })),
                     )
                 })

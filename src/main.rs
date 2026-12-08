@@ -6,6 +6,7 @@
 mod agent;
 mod app_state;
 mod assets;
+mod chat_cards;
 mod chat_search;
 mod chrome;
 mod codex_exec;
@@ -325,6 +326,7 @@ fn main() {
             if let Some(summaries) = cx.try_global::<tab_summary::Summaries>() {
                 summaries.cancel_all();
             }
+            chat_cards::stop_all();
             async { terminal::finish_hang_ups() }
         })
         .detach();

@@ -364,6 +364,22 @@ fn parse_file(candidate: &Candidate) -> Option<Session> {
     }
 }
 
+/// Whether a chat was started on a schedule by a Codex automation rather
+/// than by a person. Codex says so in the first line of the log, early on.
+pub fn is_automation(session: &Session) -> bool {
+    if session.agent != Agent::Codex {
+        return false;
+    }
+    let Some(head) = File::open(&session.path)
+        .ok()
+        .and_then(|mut file| read_chunk(&mut file, 0, 4096))
+    else {
+        return false;
+    };
+    let first = head.split(|&byte| byte == b'\n').next().unwrap_or(&head);
+    contains(first, br#""thread_source":"automation""#)
+}
+
 fn read_chunk(file: &mut File, offset: u64, len: u64) -> Option<Vec<u8>> {
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut buf = Vec::with_capacity(len as usize);
@@ -683,6 +699,35 @@ mod tests {
         let empty = br#"{"type":"mode","mode":"normal"}
 "#;
         assert!(parse_claude(empty, true, b"").is_none());
+    }
+
+    #[test]
+    fn codex_automation_runs_are_told_apart() {
+        let dir = std::env::temp_dir().join(format!("nexus-automation-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let chat = |name: &str, agent: Agent, first_line: &str| {
+            let path = dir.join(name);
+            fs::write(&path, format!("{first_line}\n{{\"type\":\"response_item\"}}\n")).unwrap();
+            Session {
+                agent,
+                id: name.into(),
+                title: "t".into(),
+                cwd: "/w".into(),
+                modified: 0,
+                path,
+                haystack: String::new(),
+            }
+        };
+        let run = chat("a", Agent::Codex, r#"{"type":"session_meta","payload":{"id":"a","thread_source":"automation"}}"#);
+        let person = chat("b", Agent::Codex, r#"{"type":"session_meta","payload":{"id":"b","thread_source":"user"}}"#);
+        let older = chat("c", Agent::Codex, r#"{"type":"session_meta","payload":{"id":"c"}}"#);
+        let claude = chat("d", Agent::Claude, r#"{"thread_source":"automation"}"#);
+        assert!(is_automation(&run));
+        assert!(!is_automation(&person));
+        assert!(!is_automation(&older));
+        assert!(!is_automation(&claude));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

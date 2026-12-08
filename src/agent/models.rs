@@ -206,13 +206,16 @@ fn ask_agent(agent: Agent, cwd: &Path) -> Option<Vec<Model>> {
     None
 }
 
-/// Remembers `model` of `agent` as the one new chats start on.
-pub fn remember(agent: Agent, model: &str, cx: &mut App) {
+/// Remembers `model` of `agent`, thinking at `effort`, as what new chats
+/// start on.
+pub fn remember(agent: Agent, model: &str, effort: Option<&str>, cx: &mut App) {
     if let Some(store) = cx.try_global::<crate::app_state::Store>() {
-        if store.chat_model() == Some((agent, model)) {
+        if store.chat_model() == Some((agent, model)) && store.chat_effort() == effort {
             return;
         }
-        cx.update_global::<crate::app_state::Store, _>(|store, _| store.set_chat_model(agent, model));
+        cx.update_global::<crate::app_state::Store, _>(|store, _| {
+            store.set_chat_model(agent, model, effort)
+        });
     }
 }
 
@@ -227,6 +230,7 @@ mod tests {
             name: name.into(),
             description: String::new(),
             more,
+            ..Default::default()
         }
     }
 

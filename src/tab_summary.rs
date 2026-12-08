@@ -6,13 +6,18 @@
 //! task was set, and its most recent part. Each summary is kept in the cache
 //! folder with the modification time of the log it was made from, so a chat
 //! that has not moved on since is never summarized twice.
+//!
+//! Making one takes GPT-6-Luna about five seconds, nearly all of it Codex
+//! starting up, so summaries are made ahead of time: a chat open in a tab
+//! is summarized again whenever it settles after moving on (see
+//! `keep_fresh`), and `⌘I` finds it ready.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::channel::oneshot;
 use gpui::{App, BorrowAppContext as _, Global};
@@ -32,6 +37,13 @@ const HEAD_BYTES: usize = 6_000;
 const TAIL_BYTES: usize = 30_000;
 /// The most summaries made at once; the rest wait their turn.
 const AT_ONCE: usize = 6;
+
+/// How long a chat's log must have been still before it counts as settled,
+/// when its tab says it is done working, and when its tab says nothing.
+const SETTLE: Duration = Duration::from_secs(10);
+const SETTLE_ANYWAY: Duration = Duration::from_secs(60);
+/// The least time between two summaries of the same chat made ahead of time.
+const MIN_GAP: Duration = Duration::from_secs(60);
 
 const TOPIC_CHARS: usize = 80;
 const SUMMARY_CHARS: usize = 500;
@@ -68,6 +80,13 @@ pub enum Job {
 pub struct Summaries {
     made: HashMap<String, Summary>,
     jobs: HashMap<String, Job>,
+    /// When each chat's latest summary was started.
+    started: HashMap<String, Instant>,
+    /// Chats whose summary kept from an earlier run has been looked for.
+    looked_for_kept: HashSet<String>,
+    /// Whether `⌘I` has been opened since the app started, after which
+    /// every chat in a tab is kept summarized, not only those that were.
+    following: bool,
 }
 
 impl Global for Summaries {}
@@ -80,6 +99,44 @@ impl Summaries {
 
     pub fn job(&self, chat: &str) -> Option<&Job> {
         self.jobs.get(chat)
+    }
+
+    /// Notes that summaries are being looked at, so that from now on every
+    /// chat open in a tab is kept summarized as it settles.
+    pub fn follow(cx: &mut App) {
+        cx.default_global::<Summaries>().following = true;
+    }
+
+    /// Summarizes a chat open in a tab again once it has moved on and then
+    /// settled, so its summary is ready before it is asked for. `working`
+    /// is whether its tab shows it at work. A chat never summarized waits
+    /// for `⌘I` to have been opened once.
+    pub fn keep_fresh(session: &Session, working: bool, cx: &mut App) {
+        let Some(stamp) = log_stamp(&session.path) else {
+            return;
+        };
+        let this = cx.default_global::<Summaries>();
+        if !this.made.contains_key(&session.id) && this.looked_for_kept.insert(session.id.clone()) {
+            if let Some(kept) = base_dir().and_then(|base| read_kept(&kept_file(&base, session))) {
+                this.made.insert(session.id.clone(), kept);
+            }
+        }
+        let summary = this.made.get(&session.id);
+        if summary.is_none() && !this.following {
+            return;
+        }
+        let current = summary.is_some_and(|summary| summary.log_stamp == stamp);
+        let running = matches!(this.jobs.get(&session.id), Some(Job::Running { .. }));
+        let lately = this
+            .started
+            .get(&session.id)
+            .is_some_and(|at| at.elapsed() < MIN_GAP);
+        if current || running || lately {
+            return;
+        }
+        if settled(stamp, now_millis(), working) {
+            Self::request(session, cx);
+        }
     }
 
     /// Has a chat summarized unless its summary is current or already
@@ -105,6 +162,7 @@ impl Summaries {
         }
 
         let handle = Arc::new(Handle::default());
+        this.started.insert(session.id.clone(), Instant::now());
         this.jobs.insert(
             session.id.clone(),
             Job::Running {
@@ -165,19 +223,40 @@ fn log_stamp(path: &Path) -> Option<u64> {
     Some(modified.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
 }
 
+/// Whether a chat whose log last changed at `stamp` has been still long
+/// enough by `now` (both in milliseconds) to count as settled.
+fn settled(stamp: u64, now: u64, working: bool) -> bool {
+    let still = Duration::from_millis(now.saturating_sub(stamp));
+    still >= if working { SETTLE_ANYWAY } else { SETTLE }
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
 // ---------------------------------------------------------------------------
 // Making a summary
 // ---------------------------------------------------------------------------
 
 /// Takes turns at running agents, so a window full of tabs doesn't start
-/// them all at once.
+/// them all at once, in the order they were asked for: the panes `⌘I`
+/// shows ask before the tabs behind them.
 struct Turns {
-    busy: Mutex<usize>,
+    queue: Mutex<Queue>,
     freed: Condvar,
 }
 
+/// Tickets handed out, and turns over: ticket `n` may go once fewer than
+/// `AT_ONCE` of those before it are still going.
+struct Queue {
+    issued: usize,
+    over: usize,
+}
+
 static TURNS: Turns = Turns {
-    busy: Mutex::new(0),
+    queue: Mutex::new(Queue { issued: 0, over: 0 }),
     freed: Condvar::new(),
 };
 
@@ -185,19 +264,20 @@ struct Turn;
 
 impl Turn {
     fn wait() -> Turn {
-        let mut busy = TURNS.busy.lock().unwrap_or_else(|e| e.into_inner());
-        while *busy >= AT_ONCE {
-            busy = TURNS.freed.wait(busy).unwrap_or_else(|e| e.into_inner());
+        let mut queue = TURNS.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = queue.issued;
+        queue.issued += 1;
+        while ticket >= queue.over + AT_ONCE {
+            queue = TURNS.freed.wait(queue).unwrap_or_else(|e| e.into_inner());
         }
-        *busy += 1;
         Turn
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        *TURNS.busy.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        TURNS.freed.notify_one();
+        TURNS.queue.lock().unwrap_or_else(|e| e.into_inner()).over += 1;
+        TURNS.freed.notify_all();
     }
 }
 
@@ -366,6 +446,19 @@ mod tests {
             path,
             haystack: String::new(),
         }
+    }
+
+    #[test]
+    fn a_chat_settles_once_its_log_is_still() {
+        let at = 1_000_000;
+        let secs = |n: u64| at + n * 1000;
+        assert!(!settled(at, secs(3), false));
+        assert!(settled(at, secs(10), false));
+        // A tab still at work gets longer, in case it is only thinking.
+        assert!(!settled(at, secs(30), true));
+        assert!(settled(at, secs(60), true));
+        // A log stamped after the clock is not settled.
+        assert!(!settled(secs(5), at, false));
     }
 
     #[test]
