@@ -78,6 +78,42 @@ impl SshTarget {
     pub fn is_bare(&self) -> bool {
         self.args.len() == 1
     }
+
+    /// The words that reach the machine and no more: its options and the
+    /// destination, without a command typed after them to run there.
+    /// Something else can then be run there in that command's place.
+    pub fn connection_args(&self) -> Vec<String> {
+        let Some(destination) = destination_index(&self.args) else {
+            return self.args.clone();
+        };
+        let (reach, rest) = self.args.split_at(destination + 1);
+        // Options may follow the destination too; the first word after it
+        // that is not one starts the command.
+        let options = destination_index(rest).unwrap_or(rest.len());
+        // A `--` only marks where the options stop, and more follow here.
+        reach
+            .iter()
+            .chain(&rest[..options])
+            .filter(|word| *word != "--")
+            .cloned()
+            .collect()
+    }
+
+    /// The words for `ssh` that run `command` on the machine in a terminal
+    /// of its own, with the PATH a terminal there has, rather than leaving
+    /// a shell open there.
+    pub fn running(&self, command: &str) -> Vec<String> {
+        let mut args = self.connection_args();
+        args.push("-t".into());
+        // Read by the shell the machine signs the person in to: a login
+        // shell, started as a terminal starts it, knows where their
+        // commands are kept.
+        args.push(format!(
+            "exec \"$SHELL\" -l -i -c {}",
+            quote(command, Kind::Posix)
+        ));
+        args
+    }
 }
 
 /// Whether `text` can only be meant as a machine to connect to, rather than
@@ -109,7 +145,13 @@ fn destination_index(args: &[String]) -> Option<usize> {
     while index < args.len() {
         let word = args[index].as_str();
         if word == "--" {
-            return (index + 1 < args.len()).then_some(index + 1);
+            // What follows it is the destination, which `ssh` refuses if
+            // it reads as an option; so is it here, as other words may be
+            // put in the `--`'s place.
+            return args
+                .get(index + 1)
+                .is_some_and(|word| !word.is_empty() && !word.starts_with('-'))
+                .then_some(index + 1);
         }
         let Some(flags) = word.strip_prefix('-').filter(|flags| !flags.is_empty()) else {
             return (!word.is_empty() && word != "-").then_some(index);
@@ -453,12 +495,35 @@ mod tests {
     }
 
     #[test]
+    fn a_command_typed_after_the_machine_can_be_replaced() {
+        let reach = |text: &str| target(text).connection_args().join(" ");
+        assert_eq!(reach("render-dev"), "render-dev");
+        assert_eq!(reach("-p 2222 me@box"), "-p 2222 me@box");
+        // What was to run there is left off, and only that.
+        assert_eq!(reach("ssh -t box tmux attach -t main"), "-t box");
+        assert_eq!(reach("me@box -p 2222 -A"), "me@box -p 2222 -A");
+        assert_eq!(reach("me@box -p 2222 htop -d 5"), "me@box -p 2222");
+        assert_eq!(reach("-J jump box -- ls -la"), "-J jump box");
+        assert_eq!(reach("-- box uptime"), "box");
+
+        // Run in a terminal there, by the shell the machine signs in to.
+        assert_eq!(
+            target("-p 2222 me@box top").running("claude auth login"),
+            ["-p", "2222", "me@box", "-t", r#"exec "$SHELL" -l -i -c 'claude auth login'"#]
+        );
+        let quoted = target("box").running("cd 'my code' && claude");
+        assert_eq!(quoted[2], r#"exec "$SHELL" -l -i -c 'cd '\''my code'\'' && claude'"#);
+    }
+
+    #[test]
     fn text_without_a_destination_names_no_machine() {
         for text in ["", "   ", "ssh", "-p 2222", "ssh -v", "-i", "--", "-", "'unclosed"] {
             assert_eq!(SshTarget::parse(text), None, "{text:?}");
         }
         assert_eq!(SshTarget::host(""), None);
         assert_eq!(SshTarget::host("-oProxyCommand=x"), None);
+        assert_eq!(SshTarget::parse("-- -oProxyCommand=x"), None);
+        assert_eq!(SshTarget::parse("ssh -p 22 -- -oProxyCommand=x box"), None);
         // One read back from a saved file is checked the same way.
         let saved: SshTarget = serde_json::from_str(r#"["-p", "22"]"#).unwrap();
         assert!(!saved.is_valid());

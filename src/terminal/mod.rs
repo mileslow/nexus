@@ -145,7 +145,8 @@ pub struct SpawnOptions {
     pub session_id: Option<String>,
     pub workspace_root: PathBuf,
     /// Connect to this machine instead of starting a shell on this one. The
-    /// tab closes when that machine is left.
+    /// tab closes when that machine is left. With a `command`, that is run
+    /// there and no shell is left open.
     pub ssh: Option<SshTarget>,
 }
 
@@ -321,9 +322,12 @@ impl TerminalView {
         };
 
         let shell = shell::program();
-        let args = match &options.ssh {
-            Some(target) => shell::ssh_arguments(&shell, target.args()),
-            None => shell::arguments(&shell, options.command.as_deref()),
+        let args = match (&options.ssh, &options.command) {
+            // On another machine a command is run there in the shell's
+            // place, and the tab closes when it ends.
+            (Some(target), Some(command)) => shell::ssh_arguments(&shell, &target.running(command)),
+            (Some(target), None) => shell::ssh_arguments(&shell, target.args()),
+            (None, command) => shell::arguments(&shell, command.as_deref()),
         };
         let cwd = if options.cwd.is_dir() {
             options.cwd.clone()

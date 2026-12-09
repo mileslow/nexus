@@ -7,6 +7,7 @@ pub mod claude;
 pub mod codex;
 pub mod models;
 pub mod process;
+pub mod remote;
 pub mod review;
 pub mod style;
 pub mod transcript;

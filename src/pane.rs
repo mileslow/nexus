@@ -103,6 +103,8 @@ pub enum PaneEvent {
     /// A chat in this pane picked a model of the other agent after it had
     /// begun: start a new chat on that model beside it.
     NewChat { agent: Agent, model: String },
+    /// A chat in this pane asked for its agent to be signed in.
+    SignIn { chat: WeakEntity<AgentView> },
     /// The `+` was clicked: offer a choice of what the new tab runs, in a
     /// menu dropped down from the button, which is at `button`.
     NewTabMenu { button: Bounds<Pixels> },
@@ -554,6 +556,9 @@ impl Pane {
                 AgentEvent::NewChat { agent, model } => cx.emit(PaneEvent::NewChat {
                     agent: *agent,
                     model: model.clone(),
+                }),
+                AgentEvent::SignIn => cx.emit(PaneEvent::SignIn {
+                    chat: agent.downgrade(),
                 }),
             });
             self.subscriptions.insert(agent.entity_id(), subscription);

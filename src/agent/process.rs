@@ -17,11 +17,24 @@ use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 /// to say why it stopped.
 const ERROR_LINES: usize = 20;
 
+/// The most kept of one line an agent prints: far more than a line of its
+/// JSON has cause to be. Whatever sends more without ending the line is
+/// not sending lines, and is not held in memory while it does.
+const LINE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The most kept of one line of an agent's error output.
+const ERROR_LINE_BYTES: usize = 16 * 1024;
+
 /// What comes out of a running agent.
 pub enum Output {
     Line(String),
-    /// It exited; `errors` is the end of what it wrote to its error output.
-    Exited { success: bool, errors: String },
+    /// It exited, with `code` unless a signal ended it; `errors` is the
+    /// end of what it wrote to its error output.
+    Exited {
+        success: bool,
+        code: Option<i32>,
+        errors: String,
+    },
 }
 
 /// The environment terminals get from the person's login shell. Found once,
@@ -168,6 +181,7 @@ pub struct Process {
     input: mpsc::Sender<String>,
     pid: u32,
     exited: Arc<AtomicBool>,
+    errors: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl Process {
@@ -191,6 +205,17 @@ impl Process {
             use std::os::unix::process::CommandExt as _;
             // A group of its own, so stopping it stops what it started too.
             command.process_group(0);
+            // The threads the app does its waiting on hold most signals
+            // off, and a program started from one inherits that: asked to
+            // stop, it would never hear, and nor would anything it starts.
+            unsafe {
+                command.pre_exec(|| {
+                    let mut none: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut none);
+                    libc::pthread_sigmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+                    Ok(())
+                });
+            }
         }
         let mut child = command.spawn()?;
         let pid = child.id();
@@ -204,25 +229,52 @@ impl Process {
         if let Some(stderr) = stderr {
             let errors = errors.clone();
             std::thread::spawn(move || {
-                for line in BufReader::new(stderr).lines() {
-                    let Ok(line) = line else { break };
+                let mut reader = BufReader::new(stderr);
+                let mut line = Vec::new();
+                loop {
+                    line.clear();
+                    // A longer line is kept as far as it goes.
+                    match read_line(&mut reader, &mut line, ERROR_LINE_BYTES) {
+                        Ok((0, _)) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let text = String::from_utf8_lossy(&line).trim_end().to_string();
                     let mut errors = errors.lock().unwrap_or_else(|e| e.into_inner());
                     if errors.len() == ERROR_LINES {
                         errors.pop_front();
                     }
-                    errors.push_back(line);
+                    errors.push_back(text);
                 }
             });
         }
         let input = writer(stdin);
         let reader_exited = exited.clone();
-        std::thread::spawn(move || read(child, stdout, errors, sender, reader_exited));
-        Ok((Process { input, pid, exited }, receiver))
+        let reader_errors = errors.clone();
+        std::thread::spawn(move || read(child, stdout, reader_errors, sender, reader_exited));
+        let process = Process {
+            input,
+            pid,
+            exited,
+            errors,
+        };
+        Ok((process, receiver))
     }
 
     /// Sends one line to the agent.
     pub fn send(&self, line: String) {
         let _ = self.input.send(line);
+    }
+
+    /// Its process id.
+    #[cfg(all(test, unix))]
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Forgets what it has written to its error output so far: what came
+    /// before the agent itself was running says nothing of why it stopped.
+    pub fn forget_errors(&self) {
+        self.errors.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -254,8 +306,10 @@ fn read(
         let mut line = Vec::new();
         loop {
             line.clear();
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) | Err(_) => break,
+            match read_line(&mut reader, &mut line, LINE_BYTES) {
+                Ok((0, _)) | Err(_) => break,
+                // Cut short, it is no longer what was sent: passed over.
+                Ok((_, true)) => continue,
                 Ok(_) => {
                     let text = String::from_utf8_lossy(&line).trim_end().to_string();
                     if !text.is_empty() && sender.unbounded_send(Output::Line(text)).is_err() {
@@ -273,9 +327,42 @@ fn read(
     std::thread::sleep(Duration::from_millis(50));
     let errors = errors.lock().unwrap_or_else(|e| e.into_inner());
     let _ = sender.unbounded_send(Output::Exited {
-        success: status.is_ok_and(|status| status.success()),
+        success: status.as_ref().is_ok_and(|status| status.success()),
+        code: status.ok().and_then(|status| status.code()),
         errors: errors.iter().cloned().collect::<Vec<_>>().join("\n"),
     });
+}
+
+/// Reads up to the next line break into `line`, without the break, keeping
+/// no more than `most` bytes of it and passing over the rest. Gives how
+/// many bytes were read, none at the end of the input, and whether the
+/// line was cut short.
+fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>, most: usize) -> std::io::Result<(usize, bool)> {
+    let mut read = 0;
+    let mut cut = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if available.is_empty() {
+            return Ok((read, cut));
+        }
+        let (taken, ended) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(at) => (at + 1, true),
+            None => (available.len(), false),
+        };
+        let content = if ended { taken - 1 } else { taken };
+        let kept = content.min(most.saturating_sub(line.len()));
+        line.extend_from_slice(&available[..kept]);
+        cut |= kept < content;
+        reader.consume(taken);
+        read += taken;
+        if ended {
+            return Ok((read, cut));
+        }
+    }
 }
 
 impl Drop for Process {
@@ -338,6 +425,34 @@ mod tests {
     }
 
     #[test]
+    fn no_more_of_a_line_is_kept_than_is_allowed() {
+        let long = "x".repeat(5000);
+        let text = format!("short\n{long}\n\nlast, with no break");
+        // Read a little at a time, as from a pipe.
+        let mut reader = BufReader::with_capacity(7, text.as_bytes());
+        let mut lines = Vec::new();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let (read, cut) = read_line(&mut reader, &mut line, 12).unwrap();
+            if read == 0 {
+                break;
+            }
+            lines.push((String::from_utf8(line.clone()).unwrap(), read, cut));
+        }
+        assert_eq!(
+            lines,
+            [
+                ("short".to_string(), 6, false),
+                // The rest of it was read past, not kept.
+                ("x".repeat(12), 5001, true),
+                (String::new(), 1, false),
+                ("last, with n".to_string(), 19, true),
+            ]
+        );
+    }
+
+    #[test]
     fn shell_and_agent_variables_are_left_out() {
         assert!(left_out(OsStr::new("CLAUDECODE")));
         assert!(left_out(OsStr::new("SHLVL")));
@@ -361,13 +476,58 @@ mod tests {
             while let Some(output) = receiver.next().await {
                 match output {
                     Output::Line(line) => seen.push(line),
-                    Output::Exited { success, errors } => {
-                        seen.push(format!("exit {success} {errors}"));
+                    Output::Exited { success, code, errors } => {
+                        seen.push(format!("exit {success} {code:?} {errors}"));
                         break;
                     }
                 }
             }
         });
-        assert_eq!(seen, ["got hello", "exit false oops"]);
+        assert_eq!(seen, ["got hello", "exit false Some(3) oops"]);
+    }
+
+    /// What `script` prints and how it ends, run under `/bin/sh`.
+    #[cfg(unix)]
+    fn run(script: &str) -> Vec<String> {
+        let launch = Launch {
+            program: PathBuf::from("/bin/sh"),
+            env: Vec::new(),
+        };
+        let args = vec!["-c".to_string(), script.to_string()];
+        let (_process, mut receiver) = Process::spawn(&launch, &args, Path::new("/")).unwrap();
+        let mut seen = Vec::new();
+        futures::executor::block_on(async {
+            use futures::StreamExt as _;
+            while let Some(output) = receiver.next().await {
+                match output {
+                    Output::Line(line) => seen.push(line),
+                    Output::Exited { code, .. } => {
+                        seen.push(format!("exit {code:?}"));
+                        break;
+                    }
+                }
+            }
+        });
+        seen
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_started_from_a_thread_that_holds_signals_off_still_hears_them() {
+        // As the app's background threads do.
+        let seen = std::thread::spawn(|| {
+            unsafe {
+                let mut held: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut held);
+                libc::sigaddset(&mut held, libc::SIGTERM);
+                libc::sigaddset(&mut held, libc::SIGINT);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &held, std::ptr::null_mut());
+            }
+            run("kill -TERM $$; sleep 1; echo deaf")
+        })
+        .join()
+        .unwrap();
+        // Ended by the signal, rather than carrying on past it.
+        assert_eq!(seen, ["exit None"]);
     }
 }

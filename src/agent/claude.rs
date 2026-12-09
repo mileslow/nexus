@@ -20,7 +20,7 @@ use super::transcript::{
 };
 
 /// The most of a chat log read to show its history.
-const HISTORY_BYTES: u64 = 6 * 1024 * 1024;
+pub const HISTORY_BYTES: u64 = 6 * 1024 * 1024;
 
 /// The arguments that start Claude Code talking JSON, resuming `chat`.
 /// `summaries` asks for summaries of its thinking, which it leaves out of
@@ -140,6 +140,11 @@ impl Claude {
             model_request: None,
             effort_request: None,
         }
+    }
+
+    /// The folder it turned out to run in: paths are shown from there.
+    pub fn set_cwd(&mut self, cwd: PathBuf) {
+        self.cwd = cwd;
     }
 
     fn request_id(&mut self) -> String {
@@ -1154,19 +1159,25 @@ pub fn history(path: &Path, cwd: &Path) -> (Vec<Update>, Option<String>) {
     if file.read_to_end(&mut bytes).is_err() {
         return (Vec::new(), None);
     }
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    if start > 0 {
-        // The first line was cut in two.
-        text = text.split_once('\n').map(|(_, rest)| rest.to_string()).unwrap_or_default();
-    }
+    history_of(&String::from_utf8_lossy(&bytes), start > 0, cwd)
+}
+
+/// The conversation in `text`, the end of a chat log, as updates, and the
+/// chat's title. `cut` says the log's start was left off, as it is when
+/// only the end of a long one was read.
+pub fn history_of(text: &str, cut: bool, cwd: &Path) -> (Vec<Update>, Option<String>) {
     let mut updates = Vec::new();
-    if start > 0 {
+    let text = if cut {
         updates.push(Update::Notice {
             error: false,
             text: "Earlier messages are not shown".into(),
         });
-    }
-    let title = read_history(&text, cwd, &mut updates);
+        // The first line was cut in two.
+        text.split_once('\n').map(|(_, rest)| rest).unwrap_or_default()
+    } else {
+        text
+    };
+    let title = read_history(text, cwd, &mut updates);
     (updates, title)
 }
 

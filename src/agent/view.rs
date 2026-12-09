@@ -25,6 +25,7 @@ use super::claude::{self, Claude};
 use super::codex::{self, Codex};
 use super::models::{self, Catalog, Offer, AGENTS};
 use super::process::{self, Output, Process};
+use super::remote;
 use super::style::{self, CONTENT_WIDTH};
 use super::transcript::{
     self, Answer, Ask, Entry, FileEdits, FilesSince, LineKind, Model, Thinking, TodoState, Tool,
@@ -38,6 +39,7 @@ use crate::platform::keys;
 use crate::scrollbar::ListScrollbar;
 use crate::selection::{self, Place, Selection};
 use crate::sessions::Agent;
+use crate::ssh::SshTarget;
 use crate::terminal::Status;
 use crate::text_input::{self, TextInput, TextInputEvent};
 use crate::theme;
@@ -148,6 +150,10 @@ fn new_message_id() -> String {
 
 pub struct AgentOptions {
     pub agent: Agent,
+    /// The machine the agent runs on, when it is not this one: it is
+    /// started there over `ssh`, and `cwd` is a folder there. With no
+    /// folder named, the chat starts in the home folder there.
+    pub remote: Option<SshTarget>,
     pub cwd: PathBuf,
     /// The chat to resume, rather than starting a new one.
     pub resume: Option<String>,
@@ -169,6 +175,65 @@ pub enum AgentEvent {
     /// other agent's models, picked once this chat had begun, which cannot
     /// carry the conversation over.
     NewChat { agent: Agent, model: String },
+    /// Sign the agent in, on the machine the chat runs on: its own command
+    /// for that is run in a terminal beside the chat.
+    SignIn,
+}
+
+/// The files `message` attached, and its text after them. In a chat on
+/// another machine nothing is: what its messages name is on that machine,
+/// and a file by the same name on this one is another file, which the
+/// chat is not to show or open.
+fn attached_in<'a>(message: &'a str, cwd: &Path, here: bool) -> (Vec<PathBuf>, &'a str) {
+    if here {
+        attachments::split(message, cwd)
+    } else {
+        (Vec::new(), message)
+    }
+}
+
+/// Whether `address` is a page on the web or someone to write to, rather
+/// than one of the addresses that start a program or reach a file server.
+fn is_web_address(address: &str) -> bool {
+    let scheme = address.split_once(':').map(|(scheme, _)| scheme.to_ascii_lowercase());
+    matches!(scheme.as_deref(), Some("http" | "https" | "mailto"))
+}
+
+/// What follows `/cd` in the message box, if that is what it holds.
+fn cd_command(text: &str) -> Option<&str> {
+    let rest = text.trim().strip_prefix("/cd")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+/// Whether what an agent said went wrong says it is not signed in, or
+/// that its sign-in is no longer taken.
+fn says_signed_out(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "/login",
+        "not logged in",
+        "not signed in",
+        "logged out",
+        "signed out",
+        "log in again",
+        "sign in again",
+        "codex login",
+        "failed to authenticate",
+        "invalid api key",
+        "authentication_error",
+        "401 unauthorized",
+        "session expired",
+        "session has expired",
+        "could not be refreshed",
+        "token has expired",
+        "token is expired",
+        "token expired",
+        "token was revoked",
+        "token has been revoked",
+        "refresh token",
+    ]
+    .iter()
+    .any(|sign| text.contains(sign))
 }
 
 /// Which of the person's messages, the rows `prompts` in order, to bring to
@@ -224,6 +289,23 @@ impl Protocol {
         match self {
             Protocol::Claude(claude) => claude.start(model, effort),
             Protocol::Codex(codex) => codex.start(model, effort),
+        }
+    }
+
+    /// The chat's past is already on the page: it is not to be sent again.
+    /// Claude Code's is read from its log, which is then left unread.
+    fn skip_history(&mut self) {
+        if let Protocol::Codex(codex) = self {
+            codex.skip_history();
+        }
+    }
+
+    /// The folder the agent turned out to run in, learned before anything
+    /// was sent to it.
+    fn set_cwd(&mut self, cwd: &Path) {
+        match self {
+            Protocol::Claude(claude) => claude.set_cwd(cwd.to_path_buf()),
+            Protocol::Codex(codex) => codex.set_cwd(cwd.to_path_buf()),
         }
     }
 
@@ -320,12 +402,32 @@ enum State {
     Exited(Option<String>),
 }
 
+/// A started agent.
+struct Start {
+    process: Process,
+    receiver: UnboundedReceiver<Output>,
+    /// The chat's past, to show, and its title.
+    history: Option<(Vec<Update>, Option<String>)>,
+    /// What the other machine said of where the agent runs, when it runs
+    /// on one.
+    arrival: Option<remote::Arrival>,
+}
+
 /// What a finished start produced.
-type Started = Result<(Process, UnboundedReceiver<Output>, Option<(Vec<Update>, Option<String>)>), String>;
+type Started = Result<Start, String>;
 
 pub struct AgentView {
     pub id: usize,
     pub agent: Agent,
+    /// The machine the agent runs on, when it is not this one.
+    remote: Option<SshTarget>,
+    /// The person's home folder there, once the machine has said.
+    remote_home: Option<PathBuf>,
+    /// This chat's own name there, the same each time its agent is
+    /// started: an agent of it left running there is found by it.
+    remote_key: String,
+    /// Whether the agent last said it is not signed in.
+    signed_out: bool,
     cwd: PathBuf,
     /// The chat running here, once the agent has said which it is.
     pub session_id: Option<String>,
@@ -429,13 +531,17 @@ impl AgentView {
         let protocol = Protocol::new(options.agent, &options.cwd, options.resume.clone());
         // The other agent's models are asked for at once; this one's come
         // with it as it starts.
-        models::ask(&options.cwd, Some(options.agent), cx);
+        models::ask(options.remote.as_ref(), &options.cwd, Some(options.agent), cx);
         cx.observe_global::<Catalog>(|_, cx| cx.notify()).detach();
         let list = ListState::new(1, ListAlignment::Bottom, px(800.));
         let scrollbar = ListScrollbar::new(&list);
         let mut this = AgentView {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             agent: options.agent,
+            remote: options.remote,
+            remote_home: None,
+            remote_key: new_message_id(),
+            signed_out: false,
             cwd: options.cwd,
             session_id: options.resume.clone(),
             title: options.title,
@@ -488,6 +594,10 @@ impl AgentView {
         }
         // What was attached is left out, unless it is all there is.
         let first = self.transcript.entries.iter().find_map(|entry| match entry {
+            // What a chat on another machine mentions is on that machine.
+            Entry::User(text) if self.remote.is_some() => {
+                text.lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_string)
+            }
             Entry::User(text) => attachments::title_line(text, &self.cwd),
             _ => None,
         });
@@ -504,6 +614,48 @@ impl AgentView {
 
     pub fn cwd(&self) -> PathBuf {
         self.cwd.clone()
+    }
+
+    /// The machine the agent runs on, when it is not this one.
+    pub fn remote(&self) -> Option<&SshTarget> {
+        self.remote.as_ref()
+    }
+
+    /// The command that signs the agent in, on the machine it runs on.
+    pub fn sign_in_command(&self) -> &'static str {
+        match (self.agent, &self.remote) {
+            (Agent::Claude, _) => "claude auth login",
+            // There is no browser on the other machine to come back from:
+            // it gives a code to enter in the one here.
+            (Agent::Codex, Some(_)) => "codex login --device-auth",
+            (Agent::Codex, None) => "codex login",
+        }
+    }
+
+    /// The sign-in started from this chat is over: the agent is started
+    /// again to pick it up, unless it is in the middle of something.
+    pub fn signed_in(&mut self, cx: &mut Context<Self>) {
+        if self.transcript.working && self.process.is_some() {
+            return;
+        }
+        // Its models could not be had while it was signed out.
+        models::ask_again(self.remote.as_ref(), cx);
+        self.restart(cx);
+    }
+
+    /// The machine the agent runs on, by name.
+    fn machine(&self) -> Option<&str> {
+        self.remote.as_ref().map(SshTarget::destination)
+    }
+
+    /// The chat's folder as it is shown: on another machine, from the home
+    /// folder there.
+    fn shown_folder(&self) -> String {
+        match &self.remote {
+            Some(_) if self.cwd.as_os_str().is_empty() => "~".to_string(),
+            Some(_) => remote::display_dir(&self.cwd, self.remote_home.as_deref()),
+            None => crate::home::display_path(&self.cwd),
+        }
     }
 
     /// The model picked for the chat, to start it on again next time.
@@ -549,13 +701,16 @@ impl AgentView {
 
     fn start(&mut self, resume: Option<String>, cx: &mut Context<Self>) {
         self.state = State::Starting;
+        self.signed_out = false;
         let agent = self.agent;
+        let remote = self.remote.clone().map(|machine| (machine, self.remote_key.clone()));
         let cwd = self.cwd.clone();
         // History is shown only on the first start; a restart carries on.
         let wants_history = self.transcript.entries.is_empty();
         let summaries = self.thinking_summaries;
         let started = cx.background_executor().spawn(async move {
-            prepare(agent, &cwd, resume.as_deref(), wants_history, summaries)
+            let remote = remote.as_ref().map(|(machine, key)| (machine, key.as_str()));
+            prepare(agent, remote, &cwd, resume.as_deref(), wants_history, summaries)
         });
         self._start = Some(cx.spawn(async move |this, cx| {
             let started = started.await;
@@ -565,13 +720,18 @@ impl AgentView {
     }
 
     fn started(&mut self, started: Started, cx: &mut Context<Self>) {
-        let (process, mut receiver, history) = match started {
+        let Start {
+            process,
+            mut receiver,
+            history,
+            arrival,
+        } = match started {
             Ok(started) => started,
             Err(message) => {
                 self.state = State::Exited(Some(message));
                 // It will not say which models it has: ask, so the list can
                 // tell they cannot be had.
-                models::ask(&self.cwd, None, cx);
+                models::ask(self.remote.as_ref(), &self.cwd, None, cx);
                 self.sync_list(None);
                 cx.notify();
                 return;
@@ -586,10 +746,18 @@ impl AgentView {
             }
             // The history is the past: nothing in it is still going.
             self.transcript.working = false;
+            self.signed_out = false;
             if !self.transcript.entries.is_empty() {
                 self.list.reset(self.transcript.entries.len() + 1);
                 self.transcript.take_dirty();
             }
+        }
+        if let Some(arrival) = arrival {
+            self.arrived(arrival);
+            // The machine could be reached this time: an agent there that
+            // could not say its models while it could not is asked again.
+            models::ask_again(self.remote.as_ref(), cx);
+            models::ask(self.remote.as_ref(), &self.cwd, Some(self.agent), cx);
         }
         for line in self.protocol.start(self.picked.as_deref(), self.picked_effort.as_deref()) {
             process.send(line);
@@ -620,6 +788,40 @@ impl AgentView {
         cx.notify();
     }
 
+    /// Takes in what the other machine said of where the agent runs.
+    fn arrived(&mut self, arrival: remote::Arrival) {
+        if arrival.home.is_some() {
+            self.remote_home = arrival.home;
+        }
+        let Some(dir) = arrival.dir else { return };
+        if arrival.dir_missing {
+            let wanted = self.shown_folder();
+            let now = remote::display_dir(&dir, self.remote_home.as_deref());
+            let machine = self.machine().unwrap_or_default();
+            self.transcript.apply(Update::Notice {
+                error: true,
+                text: format!("There is no folder {wanted} on {machine}. This chat is in {now}."),
+            });
+        }
+        if dir != self.cwd {
+            self.cwd = dir;
+            self.protocol.set_cwd(&self.cwd);
+        }
+    }
+
+    /// Says why the agent stopped, from how it left and the end of what it
+    /// wrote on its way out.
+    fn exit_message(&self, code: Option<i32>, errors: &str) -> String {
+        match self.machine() {
+            // `ssh` itself gave up, or was made to: the agent may well
+            // have been fine.
+            Some(machine) if code.is_none() || code == Some(remote::SSH_FAILED) => {
+                truncate(&remote::lost_message(machine, errors), 300)
+            }
+            _ => exit_message(self.agent, errors),
+        }
+    }
+
     fn read(&mut self, batch: Vec<Output>, cx: &mut Context<Self>) {
         for output in batch {
             match output {
@@ -636,9 +838,9 @@ impl AgentView {
                         self.apply(update, cx);
                     }
                 }
-                Output::Exited { success, errors } => {
+                Output::Exited { success, code, errors } => {
                     self.process = None;
-                    models::ask(&self.cwd, None, cx);
+                    models::ask(self.remote.as_ref(), &self.cwd, None, cx);
                     if self.agent == Agent::Claude
                         && self.thinking_summaries
                         && !self.heard
@@ -651,7 +853,8 @@ impl AgentView {
                         self.restart(cx);
                         continue;
                     }
-                    let message = (!success).then(|| exit_message(self.agent, &errors));
+                    let message = (!success).then(|| self.exit_message(code, &errors));
+                    self.signed_out = !success && not_signed_in(&errors);
                     if self.transcript.working {
                         self.transcript.apply(Update::TurnEnded(TurnEnd {
                             stopped: true,
@@ -713,8 +916,16 @@ impl AgentView {
                 cx.emit(AgentEvent::TitleChanged);
             }
             Update::Models(offered) => {
-                models::offered(self.agent, offered.clone(), cx);
+                models::offered(self.remote.as_ref(), self.agent, offered.clone(), cx);
                 cx.notify();
+            }
+            // A turn that ends well shows the agent is signed in; one that
+            // ends saying it is not is offered the way to sign in.
+            Update::TurnEnded(end) => {
+                self.signed_out = end.error.as_deref().is_some_and(says_signed_out);
+            }
+            Update::Notice { error: true, text } if says_signed_out(text) => {
+                self.signed_out = true;
             }
             Update::Model(model) => {
                 self.model = Some(model.clone());
@@ -814,6 +1025,21 @@ impl AgentView {
             window.focus(&self.composer.focus_handle(cx));
             return;
         }
+        // The agent's own `/login` needs its terminal, which is opened.
+        if text == "/login" {
+            self.composer.update(cx, |composer, cx| composer.clear(cx));
+            cx.emit(AgentEvent::SignIn);
+            return;
+        }
+        // On another machine there is no folder open for the chat to be
+        // in: it starts in the home folder, and is moved from there.
+        if let Some(folder) = cd_command(&text).filter(|_| self.remote.is_some()) {
+            let folder = folder.to_string();
+            self.composer.update(cx, |composer, cx| composer.clear(cx));
+            self.change_folder(&folder, cx);
+            window.focus(&self.composer.focus_handle(cx));
+            return;
+        }
         if self.model_menu {
             // Return picks from the open list; a message typed meanwhile is
             // sent instead.
@@ -883,7 +1109,7 @@ impl AgentView {
             return;
         };
         // What it attached stays as tiles above the text.
-        let (attached, text) = attachments::split(text, &self.cwd);
+        let (attached, text) = attached_in(text, &self.cwd, self.remote.is_none());
         let text = text.to_string();
         let input = cx.new(|cx| {
             let mut input = TextInput::multiline("", cx);
@@ -1039,7 +1265,7 @@ impl AgentView {
             text: format!("Couldn't go back to that message: {why}. Your changed message is in the box below."),
         });
         if self.composer.read(cx).text().trim().is_empty() && self.attached.is_empty() {
-            let (attached, text) = attachments::split(&pending.text, &self.cwd);
+            let (attached, text) = attached_in(&pending.text, &self.cwd, self.remote.is_none());
             self.attached = attached;
             self.composer.update(cx, |composer, cx| composer.insert(text, cx));
         }
@@ -1080,7 +1306,53 @@ impl AgentView {
     fn restart(&mut self, cx: &mut Context<Self>) {
         let resume = self.session_id.clone();
         self.protocol = Protocol::new(self.agent, &self.cwd, resume.clone());
+        // What has been said is shown already.
+        if !self.transcript.entries.is_empty() {
+            self.protocol.skip_history();
+        }
         self.start(resume, cx);
+    }
+
+    /// Adds a line of Nexus's own to the conversation.
+    fn note(&mut self, error: bool, text: String, cx: &mut Context<Self>) {
+        self.transcript.apply(Update::Notice { error, text });
+        let dirty = self.transcript.take_dirty();
+        self.sync_list(dirty);
+        cx.notify();
+    }
+
+    /// `/cd` typed in a chat on another machine, with what followed it:
+    /// the chat is run in that folder there instead. Only a chat that has
+    /// not begun can move: an agent keeps a conversation with the folder
+    /// it was had in.
+    fn change_folder(&mut self, folder: &str, cx: &mut Context<Self>) {
+        let machine = self.machine().unwrap_or_default().to_string();
+        if folder.is_empty() {
+            let text = format!(
+                "This chat is in {} on {machine}. `/cd` and a folder moves a chat that has not begun.",
+                self.shown_folder()
+            );
+            return self.note(false, text, cx);
+        }
+        if self.begun() {
+            let text = "A chat stays in the folder it began in. Start a new chat, \
+                        then `/cd` before its first message."
+                .to_string();
+            return self.note(true, text, cx);
+        }
+        // Dropping the running agent stops it.
+        self.process = None;
+        self._reader = None;
+        self._start = None;
+        self._retry = None;
+        self.session_id = None;
+        self.usage = None;
+        self.heard = false;
+        self.unheard.clear();
+        self.cwd = remote::folder_named(folder, &self.cwd);
+        self.protocol = Protocol::new(self.agent, &self.cwd, None);
+        self.start(None, cx);
+        cx.emit(AgentEvent::TitleChanged);
     }
 
     // ---- the model --------------------------------------------------------------
@@ -1089,7 +1361,7 @@ impl AgentView {
     fn current_model<'a>(&self, cx: &'a App) -> Option<&'a Model> {
         let running = self.model.as_deref().or(self.picked.as_deref())?;
         let catalog = cx.try_global::<Catalog>()?;
-        transcript::model_named(catalog.models(self.agent), running)
+        transcript::model_named(catalog.on(self.remote.as_ref()).models(self.agent), running)
     }
 
     /// How hard the model the chat runs on thinks: the level the agent
@@ -1236,7 +1508,7 @@ impl AgentView {
         }
         let found = cx
             .try_global::<Catalog>()
-            .and_then(|catalog| catalog.find(name))
+            .and_then(|catalog| catalog.on(self.remote.as_ref()).find(name))
             .map(|(agent, model)| (agent, model.clone()));
         match found {
             Some((agent, model)) => self.pick_model(agent, model, cx),
@@ -1255,7 +1527,9 @@ impl AgentView {
     /// The rows of the list of models: each agent's name, then its models,
     /// newer ones first, then its older ones if they are shown.
     fn menu_rows(&self, cx: &App) -> Vec<MenuRow> {
-        let catalog = cx.try_global::<Catalog>();
+        let catalog = cx
+            .try_global::<Catalog>()
+            .map(|catalog| catalog.on(self.remote.as_ref()));
         let mut rows = Vec::new();
         for agent in AGENTS {
             rows.push(MenuRow::Heading(agent));
@@ -1432,6 +1706,10 @@ impl AgentView {
     }
 
     fn open_path(&mut self, path: PathBuf, line: Option<u32>, cx: &mut Context<Self>) {
+        // A file on another machine cannot be shown from here.
+        if self.remote.is_some() {
+            return;
+        }
         // A file the chat changed is shown with its changes marked.
         if self.transcript.changed(&path) {
             cx.emit(AgentEvent::Review { path, line });
@@ -1448,6 +1726,9 @@ impl AgentView {
 
     fn follow_link(&mut self, address: &str, cx: &mut Context<Self>) {
         match markdown::target(address, &self.cwd) {
+            // What a chat on another machine says comes from that machine:
+            // its links open pages, and nothing else an address can start.
+            markdown::Target::Url(url) if self.remote.is_some() && !is_web_address(&url) => {}
             markdown::Target::Url(url) => cx.open_url(&url),
             markdown::Target::File(path) => self.open_path(path, None, cx),
             _ => {}
@@ -1521,7 +1802,7 @@ impl AgentView {
             let text = match &self.transcript.entries[index] {
                 // The text shown, after the tiles for what it attached.
                 Entry::User(text) => {
-                    let (_, text) = attachments::split(text, &self.cwd);
+                    let (_, text) = attached_in(text, &self.cwd, self.remote.is_none());
                     selection::part(&selected, base, 0, text).map(|part| text[part.range].to_string())
                 }
                 Entry::Text(_) => self
@@ -1557,6 +1838,11 @@ impl AgentView {
     /// Attaches a dropped file or picture to the message being written: an
     /// earlier one being changed, if one is open, or else the next.
     fn attach(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        // The agent reads what is attached from its own machine's disk.
+        if let Some(machine) = self.machine() {
+            let text = format!("A file on this machine can't be attached to a chat on {machine}.");
+            return self.note(true, text, cx);
+        }
         if let Some(editing) = self.editing.as_mut() {
             if !editing.attached.iter().any(|attached| attached == path) {
                 editing.attached.push(path.to_path_buf());
@@ -1666,6 +1952,9 @@ impl AgentView {
                     .children(markdown::render_blocks(
                         &document,
                         &self.cwd,
+                        // A picture a chat on another machine names is on
+                        // that machine's disk, not this one's.
+                        self.remote.is_none(),
                         &self.selection,
                         index * ROWS_PER_ENTRY,
                     ))
@@ -1687,7 +1976,7 @@ impl AgentView {
         let editable = self.can_edit(index);
         let going_back = self.pending_edit.as_ref().is_some_and(|pending| pending.entry == index);
         // What it attached shows as tiles, above the rest of the text.
-        let (attached, text) = attachments::split(text, &self.cwd);
+        let (attached, text) = attached_in(text, &self.cwd, self.remote.is_none());
         let tiles = (!attached.is_empty()).then(|| {
             div()
                 .when(!text.is_empty(), |row| row.pb(px(8.)))
@@ -1936,7 +2225,8 @@ impl AgentView {
             verb.into_any_element()
         };
         let path = tool.path.clone();
-        let openable = path.filter(|path| path.exists());
+        // A file by that name here is not the one on the other machine.
+        let openable = path.filter(|path| self.remote.is_none() && path.exists());
         let subject = div()
             .id(("tool-subject", index))
             .min_w_0()
@@ -2143,7 +2433,7 @@ impl AgentView {
             .when(tool.status == ToolStatus::Failed, |header| {
                 header.child(icon("circle-alert", px(12.), theme::red()))
             })
-            .when_some(path.filter(|path| path.is_file()), |header, path| {
+            .when_some(path.filter(|path| self.remote.is_none() && path.is_file()), |header, path| {
                 header.child(
                     div()
                         .id(("change-open", index))
@@ -2399,6 +2689,9 @@ impl AgentView {
                     .children(markdown::render_blocks(
                         &document,
                         &self.cwd,
+                        // A picture a chat on another machine names is on
+                        // that machine's disk, not this one's.
+                        self.remote.is_none(),
                         &self.selection,
                         index * ROWS_PER_ENTRY,
                     )),
@@ -2609,10 +2902,30 @@ impl AgentView {
                         theme::text_muted()
                     })
                     .child(div().flex_1().min_w_0().child(text))
+                    .when(self.signed_out, |row| row.child(self.sign_in_button(cx)))
                     .child(
                         button(("restart", self.id), "Restart".to_string(), false)
                             .on_click(cx.listener(|this, _, _, cx| this.restart(cx))),
                     )
+                    .into_any_element()
+            }
+            // It runs, but said it is not signed in: the way to sign in
+            // stays under what it said until a turn goes through.
+            State::Running if self.signed_out && !self.transcript.working => {
+                let text = match self.machine() {
+                    Some(machine) => format!("{} isn't signed in on {machine}.", product(self.agent)),
+                    None => format!("{} isn't signed in.", product(self.agent)),
+                };
+                div()
+                    .w_full()
+                    .pt(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .text_size(px(style::SMALL_TEXT + 0.5))
+                    .text_color(theme::text_muted())
+                    .child(div().flex_1().min_w_0().child(SharedString::from(text)))
+                    .child(self.sign_in_button(cx))
                     .into_any_element()
             }
             State::Running if self.transcript.waiting_on_answer() => {
@@ -2637,6 +2950,12 @@ impl AgentView {
         centered(div().w_full().pb(px(18.)).child(inner).into_any_element())
     }
 
+    /// Opens the agent's own sign-in in a terminal beside the chat.
+    fn sign_in_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        button(("sign-in", self.id), "Sign in".to_string(), true)
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentEvent::SignIn)))
+    }
+
     /// What a new chat shows before anything is said.
     fn render_welcome(&self, starting: bool) -> AnyElement {
         let tint = match self.agent {
@@ -2647,7 +2966,11 @@ impl AgentView {
             Agent::Claude => "Claude Code",
             Agent::Codex => "Codex",
         };
-        let folder = crate::home::display_path(&self.cwd);
+        let folder = match self.machine() {
+            // Where the chat can be moved from is said while it still can.
+            Some(machine) => format!("{} on {machine} \u{00b7} /cd moves it", self.shown_folder()),
+            None => self.shown_folder(),
+        };
         div()
             .w_full()
             .h(px(320.))
@@ -2720,7 +3043,7 @@ impl AgentView {
         let first = files
             .iter()
             .map(|file| file.0.clone())
-            .find(|path| self.transcript.changed(path));
+            .find(|path| self.remote.is_none() && self.transcript.changed(path));
         let rows: Vec<AnyElement> = if open {
             files
                 .iter()
@@ -2911,9 +3234,10 @@ impl AgentView {
     /// and opens the list of the others, with its width. Nothing until a
     /// model is known.
     fn render_model_picker(&self, window: &Window, cx: &mut Context<Self>) -> Option<(f32, AnyElement)> {
-        let known = cx
-            .try_global::<Catalog>()
-            .is_some_and(|catalog| AGENTS.iter().any(|&agent| !catalog.models(agent).is_empty()));
+        let known = cx.try_global::<Catalog>().is_some_and(|catalog| {
+            let catalog = catalog.on(self.remote.as_ref());
+            AGENTS.iter().any(|&agent| !catalog.models(agent).is_empty())
+        });
         if !known && self.model.is_none() {
             return None;
         }
@@ -2981,7 +3305,9 @@ impl AgentView {
     fn render_model_menu(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let current = self.current_model(cx).map(|model| model.id.clone());
         let begun = self.begun();
-        let catalog = cx.try_global::<Catalog>();
+        let catalog = cx
+            .try_global::<Catalog>()
+            .map(|catalog| catalog.on(self.remote.as_ref()));
         let notes: Vec<(Agent, Option<&'static str>)> = AGENTS
             .iter()
             .map(|&agent| {
@@ -3335,16 +3661,17 @@ impl Render for AgentView {
 /// starts the agent. Blocking.
 fn prepare(
     agent: Agent,
+    remote: Option<(&SshTarget, &str)>,
     cwd: &Path,
     resume: Option<&str>,
     wants_history: bool,
     summaries: bool,
 ) -> Started {
     let program = agent.command();
-    let label = match agent {
-        Agent::Claude => "Claude Code",
-        Agent::Codex => "Codex",
-    };
+    let label = product(agent);
+    if let Some((machine, key)) = remote {
+        return prepare_remote(agent, machine, key, cwd, resume, wants_history, summaries);
+    }
     let mut launch = process::locate(program).ok_or_else(|| {
         format!("{label} isn't installed, or isn't on your PATH. Install the `{program}` command and restart.")
     })?;
@@ -3373,27 +3700,85 @@ fn prepare(
     };
     let (process, receiver) = Process::spawn(&launch, &args, &cwd)
         .map_err(|error| format!("Couldn't start {label}: {error}"))?;
-    Ok((process, receiver, history))
+    Ok(Start {
+        process,
+        receiver,
+        history,
+        arrival: None,
+    })
+}
+
+/// Starts the agent on another machine, in `cwd` there or else in the home
+/// folder there, and reads the chat's history from the log kept there.
+/// `key` names the chat there, so an agent of it left running is stopped
+/// first. Blocking: it takes as long as connecting does.
+fn prepare_remote(
+    agent: Agent,
+    machine: &SshTarget,
+    key: &str,
+    cwd: &Path,
+    resume: Option<&str>,
+    wants_history: bool,
+    summaries: bool,
+) -> Started {
+    let program = agent.command();
+    let args = match agent {
+        Agent::Claude => claude::arguments(resume, summaries),
+        Agent::Codex => codex::arguments(),
+    };
+    // As on this machine: Claude Code keeps the files as they were before
+    // each message, and its log is where its history is read from; Codex
+    // is asked for its own.
+    let (env, log_of): (&[(&str, &str)], _) = match agent {
+        Agent::Claude => (
+            &[("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "true")],
+            resume.filter(|_| wants_history),
+        ),
+        Agent::Codex => (&[], None),
+    };
+    let start = remote::Start {
+        program,
+        args: &args,
+        env,
+        dir: (!cwd.as_os_str().is_empty()).then_some(cwd),
+        log_of,
+        key: Some(key),
+    };
+    let (process, receiver, mut arrival) = remote::start(machine, &start)
+        .map_err(|failure| failure.message(product(agent), program, machine.destination()))?;
+    let history = arrival.log.take().map(|(text, cut)| {
+        claude::history_of(&text, cut, arrival.dir.as_deref().unwrap_or(cwd))
+    });
+    Ok(Start {
+        process,
+        receiver,
+        history,
+        arrival: Some(arrival),
+    })
+}
+
+/// An agent's name in full.
+fn product(agent: Agent) -> &'static str {
+    match agent {
+        Agent::Claude => "Claude Code",
+        Agent::Codex => "Codex",
+    }
+}
+
+/// Whether the end of what an agent wrote on its way out says it is not
+/// signed in.
+fn not_signed_in(errors: &str) -> bool {
+    let lower = remote::last_said(errors).to_lowercase();
+    lower.contains("not logged in") || lower.contains("401") || lower.contains("login")
 }
 
 /// Says why an agent stopped, from the end of what it wrote on its way out.
 fn exit_message(agent: Agent, errors: &str) -> String {
-    let last = errors
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or_default();
-    let lower = last.to_lowercase();
-    if lower.contains("not logged in") || lower.contains("401") || lower.contains("login") {
-        let command = match agent {
-            Agent::Claude => "claude",
-            Agent::Codex => "codex login",
-        };
-        return format!(
-            "{} isn't signed in. Run `{command}` in a terminal to sign in, then restart.",
-            agent.label()
-        );
+    let last = remote::last_said(errors);
+    let last = last.as_str();
+    if not_signed_in(errors) {
+        // The way to sign in is offered beside it.
+        return format!("{} isn't signed in.", agent.label());
     }
     if last.is_empty() {
         format!("{} stopped unexpectedly.", agent.label())
@@ -4037,7 +4422,40 @@ mod tests {
 
     #[test]
     fn signing_in_is_suggested_when_that_is_the_trouble() {
-        assert!(exit_message(Agent::Codex, "Error: 401 Unauthorized").contains("codex login"));
+        assert!(not_signed_in("warming up\nError: 401 Unauthorized\n"));
+        assert_eq!(exit_message(Agent::Codex, "Error: 401 Unauthorized"), "Codex isn't signed in.");
+        assert!(!not_signed_in(""));
         assert_eq!(exit_message(Agent::Claude, ""), "Claude stopped unexpectedly.");
+        // What an agent that is still running says when a turn fails.
+        assert!(says_signed_out("Not logged in \u{00b7} Please run /login"));
+        assert!(says_signed_out("OAuth token has expired. Please obtain a new token"));
+        // As Claude Code 2.1.340 put it once its sign-in could not be renewed.
+        assert!(says_signed_out(
+            "Failed to authenticate: OAuth session expired and could not be refreshed"
+        ));
+        assert!(says_signed_out("unexpected status 401 Unauthorized: token_expired"));
+        assert!(!says_signed_out("Rate limit reached, try again in 20s"));
+        assert!(!says_signed_out("The model is overloaded"));
+    }
+
+    #[test]
+    fn only_pages_open_from_a_chat_on_another_machine() {
+        assert!(is_web_address("https://example.com/docs"));
+        assert!(is_web_address("HTTP://example.com"));
+        assert!(is_web_address("mailto:someone@example.com"));
+        for address in ["smb://files.example.com/share", "ssh://box", "vscode://open?x", "x-apple.systempreferences:", "file:///etc/hosts", "notes"] {
+            assert!(!is_web_address(address), "{address}");
+        }
+        // Mentions in such a chat's messages name files on that machine.
+        assert_eq!(attached_in("@/etc/hosts look", Path::new("/"), false), (Vec::new(), "@/etc/hosts look"));
+    }
+
+    #[test]
+    fn only_slash_cd_is_taken_as_the_command() {
+        assert_eq!(cd_command("/cd"), Some(""));
+        assert_eq!(cd_command(" /cd  ~/code/app "), Some("~/code/app"));
+        assert_eq!(cd_command("/cd my folder"), Some("my folder"));
+        assert_eq!(cd_command("/cdr"), None);
+        assert_eq!(cd_command("run /cd there"), None);
     }
 }

@@ -48,6 +48,9 @@ pub struct Codex {
     cwd: PathBuf,
     /// The thread to resume rather than start.
     resume: Option<String>,
+    /// Whether the resumed thread's past turns are still to be shown: not
+    /// when it is carried on in a page that already shows them.
+    wants_history: bool,
     next_id: u64,
     sent: HashMap<u64, Sent>,
     thread: Option<String>,
@@ -75,6 +78,7 @@ impl Codex {
         Codex {
             cwd,
             resume,
+            wants_history: true,
             next_id: 0,
             sent: HashMap::new(),
             thread: None,
@@ -86,6 +90,18 @@ impl Codex {
             model: None,
             effort: None,
         }
+    }
+
+    /// The folder it turned out to run in, learned before its thread is
+    /// asked for: the thread is opened there, and paths shown from there.
+    pub fn set_cwd(&mut self, cwd: PathBuf) {
+        self.cwd = cwd;
+    }
+
+    /// The thread's past turns are already on the page, as when the agent
+    /// is started again to carry a chat on: they are not asked for again.
+    pub fn skip_history(&mut self) {
+        self.wants_history = false;
     }
 
     /// Asks for the thread: the one being resumed, or a new one.
@@ -308,7 +324,7 @@ impl Codex {
                 if let Some(name) = thread.get("name").and_then(Value::as_str) {
                     updates.push(Update::Title(name.to_string()));
                 }
-                if self.resume.is_some() {
+                if self.resume.is_some() && self.wants_history {
                     let line = self.request(
                         "thread/turns/list",
                         json!({
@@ -1276,6 +1292,24 @@ mod tests {
             })
             .collect();
         assert_eq!(users, ["first", "ok", "second"]);
+    }
+
+    #[test]
+    fn a_thread_carried_on_in_its_page_is_not_shown_twice() {
+        // Started again after it stopped, with its turns already shown.
+        let mut codex = Codex::new(PathBuf::from("/work"), Some("th".into()));
+        codex.skip_history();
+        codex.start(None, None);
+        assert!(codex.send("carry on").is_empty());
+        let (_, replies) = codex.read_line(r#"{"id":1,"result":{}}"#);
+        assert_eq!(sent(&replies[1])["method"], "thread/resume");
+        let (_, replies) = codex.read_line(r#"{"id":2,"result":{"thread":{"id":"th"}}}"#);
+        let methods: Vec<String> = replies
+            .iter()
+            .map(|line| sent(line)["method"].as_str().unwrap_or_default().to_string())
+            .collect();
+        // What was typed meanwhile is sent at once; the past is not asked for.
+        assert_eq!(methods, ["turn/start", "model/list"]);
     }
 
     #[test]

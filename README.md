@@ -191,8 +191,32 @@ searchable list.
   on your own machine behind it. If the connection fails or is lost, what
   `ssh` said stays on screen and `Return` tries again. The window's splits
   and tabs are remembered like a workspace's, and it reconnects when it is
-  reopened. Chats, the file tree and `⌘`-click on paths stay with your own
-  machine: run an agent on the other one in its terminal.
+  reopened. The file tree and `⌘`-click on paths stay with your own machine.
+- **Chats on the other machine.** In a window on another machine a chat
+  runs there: Claude Code or Codex as installed and signed in on that
+  machine, started over `ssh` with the PATH its terminals have and drawn as
+  the same page. The list of models is that machine's own. A chat starts in
+  the home folder there; before its first message, `/cd ~/code/app` moves
+  it to another folder, and a new chat starts where the chat beside it is.
+  If the machine cannot be reached, or the agent is not installed there,
+  the page says which. If the connection is lost the page says so, and
+  the next message, or **Restart**, connects again and carries on with the
+  same chat. An agent whose connection has gone is stopped there, with
+  whatever it was running, rather than left working unseen. Chats are
+  remembered with the window and come back with their history, read from
+  the other machine. A chat's connection forwards no ports, display or
+  keys, whatever the configuration says, unless `-A` is typed with the
+  machine. It cannot be asked for a password:
+  the machine has to take a key on its own, so connect in a terminal first
+  if `ssh` has questions. Files cannot be attached to these chats, the
+  files they change cannot be opened here, pictures they name are not
+  shown, their links open web pages only, and the list of chats shows
+  only this machine's.
+- **Signing an agent in.** When an agent says it is not signed in, the
+  page offers **Sign in**, and `/login` in the message box does the same at
+  any time. The agent's own sign-in (`claude auth login`, `codex login`)
+  runs in a terminal beside the chat, on the machine the chat is on; the
+  tab closes once it has signed in, and the chat picks the sign-in up.
 - **Drag tabs.** Drag a tab along its strip to reorder it, onto another pane
   to move it there, or onto the edge of any pane to split a new pane off that
   side. The terminal keeps running as it moves. Files stay in the file
@@ -316,6 +340,8 @@ for Windows. The Windows installer is described in
 | `⌘⇧C` | `Alt+Shift+C` | New chat, as a page, on the model picked last |
 | Click a pane's `+` | same | Choose what the new tab runs: a chat page or a terminal; `⇧`-click for a terminal at once |
 | `/model` in a chat's box | same | Open the list of models (`↑`/`↓` to move, `Return` to pick, `Esc` to close); `/model <name>` switches straight to the model the name fits |
+| `/login` in a chat's box | same | Sign the chat's agent in, in a terminal beside the chat, on the machine the chat is on |
+| `/cd <folder>` in a chat's box | same | In a window on another machine, before the chat's first message: run the chat in that folder there |
 | `⌘=` / `⌘-` / `⌘0` | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom the tab's text in / out / back to normal (terminals and files) |
 | Drag a tab's right edge | same | Make the tab wider or narrower; double-click the edge to let it fit its title |
 | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split right / down |
@@ -414,15 +440,22 @@ Markdown, what a text selection covers and copies, editing text and merging
 it with changes made on disk, reducing chat logs to text
 for the agent, cutting a long chat down for its summary and reading the
 summary back, version comparison,
-swapping the app during an update, shell arguments and quoting, and the
+swapping the app during an update, shell arguments and quoting, starting
+an agent on another machine (its script is run through a local `sh`), and the
 hand-over between two copies of the app. They run on macOS and Windows.
 
 ## Not yet
 
 - A chat page does not draw the CLIs' own settings menus, or their slash
-  commands other than `/model`; **Terminal** opens the same chat in the
+  commands other than `/model` and `/login`; **Terminal** opens the same chat in the
   full CLI for those. A chat opened in a terminal runs the CLI's default
   model, not the one picked on the page.
+- A chat on another machine cannot be opened in a terminal, takes no
+  attached files, and does not open or review the files it changes. One
+  whose tab was closed is not listed anywhere to reopen as a page: carry
+  it on in a terminal there with the agent's own `--resume`. An agent
+  there stops when its connection is lost, so it does not work on while
+  the lid is closed.
 - A conversation cannot move between Claude Code and Codex: a model of the
   other agent picked once a chat has begun opens a new chat.
 - Only Markdown files can be edited; other files are shown read-only. The

@@ -6,7 +6,11 @@
 //! A running chat says which models its own agent offers. The other
 //! agent's are asked for once a run, in the background, by starting it
 //! just long enough to answer: no chat is opened and no model is used.
+//!
+//! A chat on another machine runs the agents installed there, signed in as
+//! they are there, so each machine's models are kept apart.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -15,8 +19,9 @@ use gpui::{App, BorrowAppContext as _, Global};
 
 use super::process::{self, Output, Process};
 use super::transcript::Model;
-use super::{claude, codex};
+use super::{claude, codex, remote};
 use crate::sessions::Agent;
+use crate::ssh::SshTarget;
 
 /// How long an agent has to list its models before it is given up on.
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -36,16 +41,45 @@ pub enum Offer {
     Unavailable,
 }
 
-/// Every model on offer, from both agents, for the whole app.
+/// Every model on offer, from both agents, for the whole app: on this
+/// machine, and on each machine reached over SSH that a chat has run on.
 #[derive(Default)]
 pub struct Catalog {
-    claude: Offer,
-    codex: Offer,
+    here: Offers,
+    there: HashMap<SshTarget, Offers>,
 }
 
 impl Global for Catalog {}
 
 impl Catalog {
+    /// What is on offer on `machine`: this one, for none.
+    pub fn on(&self, machine: Option<&SshTarget>) -> &Offers {
+        static NOTHING: Offers = Offers {
+            claude: Offer::Unknown,
+            codex: Offer::Unknown,
+        };
+        match machine {
+            None => &self.here,
+            Some(machine) => self.there.get(machine).unwrap_or(&NOTHING),
+        }
+    }
+
+    fn on_mut(&mut self, machine: Option<&SshTarget>) -> &mut Offers {
+        match machine {
+            None => &mut self.here,
+            Some(machine) => self.there.entry(machine.clone()).or_default(),
+        }
+    }
+}
+
+/// The models both agents offer on one machine.
+#[derive(Default)]
+pub struct Offers {
+    claude: Offer,
+    codex: Offer,
+}
+
+impl Offers {
     pub fn offer(&self, agent: Agent) -> &Offer {
         match agent {
             Agent::Claude => &self.claude,
@@ -125,39 +159,43 @@ pub fn command(text: &str) -> Option<&str> {
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
 }
 
-/// Takes in the models `agent` offers, as a running chat of it said.
-pub fn offered(agent: Agent, models: Vec<Model>, cx: &mut App) {
+/// Takes in the models `agent` offers on `machine`, as a running chat of
+/// it there said.
+pub fn offered(machine: Option<&SshTarget>, agent: Agent, models: Vec<Model>, cx: &mut App) {
     if models.is_empty() {
         return;
     }
     let catalog = cx.default_global::<Catalog>();
-    *catalog.offer_mut(agent) = Offer::Known(models);
+    *catalog.on_mut(machine).offer_mut(agent) = Offer::Known(models);
 }
 
-/// Asks each agent whose models are not known, apart from `except`, for
-/// them, from `cwd`. They are asked once a run; observe [`Catalog`] to hear
-/// the answers.
-pub fn ask(cwd: &Path, except: Option<Agent>, cx: &mut App) {
+/// Asks each agent on `machine` whose models are not known, apart from
+/// `except`, for them, from `cwd`. They are asked once a run; observe
+/// [`Catalog`] to hear the answers.
+pub fn ask(machine: Option<&SshTarget>, cwd: &Path, except: Option<Agent>, cx: &mut App) {
     for agent in AGENTS {
         if Some(agent) == except {
             continue;
         }
         let catalog = cx.default_global::<Catalog>();
-        if *catalog.offer(agent) != Offer::Unknown {
+        if *catalog.on(machine).offer(agent) != Offer::Unknown {
             continue;
         }
-        *catalog.offer_mut(agent) = Offer::Asking;
+        *catalog.on_mut(machine).offer_mut(agent) = Offer::Asking;
         let cwd = cwd.to_path_buf();
+        let machine = machine.cloned();
+        let asked = machine.clone();
         let found = cx
             .background_executor()
-            .spawn(async move { ask_agent(agent, &cwd) });
+            .spawn(async move { ask_agent(asked.as_ref(), agent, &cwd) });
         cx.spawn(async move |cx| {
             let found = found.await;
             let _ = cx.update(|cx| {
                 cx.update_global::<Catalog, _>(|catalog, _| {
                     // A chat of it may have said in the meantime.
-                    if !matches!(catalog.offer(agent), Offer::Known(_)) {
-                        *catalog.offer_mut(agent) = match found {
+                    let offers = catalog.on_mut(machine.as_ref());
+                    if !matches!(offers.offer(agent), Offer::Known(_)) {
+                        *offers.offer_mut(agent) = match found {
                             Some(models) => Offer::Known(models),
                             None => Offer::Unavailable,
                         };
@@ -169,21 +207,48 @@ pub fn ask(cwd: &Path, except: Option<Agent>, cx: &mut App) {
     }
 }
 
-/// Starts `agent` just long enough to hear which models it offers.
-/// Blocking.
-fn ask_agent(agent: Agent, cwd: &Path) -> Option<Vec<Model>> {
-    let launch = process::locate(agent.command())?;
+/// Forgets that the agents on `machine` could not say which models they
+/// offer, so they are asked again: after signing in there, say.
+pub fn ask_again(machine: Option<&SshTarget>, cx: &mut App) {
+    let offers = cx.default_global::<Catalog>().on_mut(machine);
+    for agent in AGENTS {
+        if *offers.offer(agent) == Offer::Unavailable {
+            *offers.offer_mut(agent) = Offer::Unknown;
+        }
+    }
+}
+
+/// Starts `agent` on `machine` just long enough to hear which models it
+/// offers. Blocking.
+fn ask_agent(machine: Option<&SshTarget>, agent: Agent, cwd: &Path) -> Option<Vec<Model>> {
     let (args, lines) = match agent {
         Agent::Claude => (claude::arguments(None, false), vec![claude::models_request()]),
         Agent::Codex => (codex::arguments(), codex::models_request()),
     };
-    let cwd = if cwd.is_dir() {
-        cwd.to_path_buf()
-    } else {
-        crate::links::home_dir().unwrap_or_else(|| PathBuf::from("/"))
-    };
     // Dropped on the way out, which stops it.
-    let (process, mut receiver) = Process::spawn(&launch, &args, &cwd).ok()?;
+    let (process, mut receiver) = match machine {
+        Some(machine) => {
+            let start = remote::Start {
+                program: agent.command(),
+                args: &args,
+                env: &[],
+                dir: (!cwd.as_os_str().is_empty()).then_some(cwd),
+                log_of: None,
+                key: None,
+            };
+            let (process, receiver, _) = remote::start(machine, &start).ok()?;
+            (process, receiver)
+        }
+        None => {
+            let launch = process::locate(agent.command())?;
+            let cwd = if cwd.is_dir() {
+                cwd.to_path_buf()
+            } else {
+                crate::links::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+            };
+            Process::spawn(&launch, &args, &cwd).ok()?
+        }
+    };
     for line in lines {
         process.send(line);
     }
@@ -234,8 +299,8 @@ mod tests {
         }
     }
 
-    fn catalog() -> Catalog {
-        Catalog {
+    fn catalog() -> Offers {
+        Offers {
             claude: Offer::Known(vec![
                 model("opus", "claude-opus-5-5", "Opus 5.5", false),
                 model("sonnet", "claude-sonnet-5-5", "Sonnet 5.5", false),
@@ -251,7 +316,7 @@ mod tests {
         }
     }
 
-    fn found(catalog: &Catalog, name: &str) -> Option<(Agent, String)> {
+    fn found(catalog: &Offers, name: &str) -> Option<(Agent, String)> {
         catalog.find(name).map(|(agent, model)| (agent, model.id.clone()))
     }
 
@@ -295,8 +360,21 @@ mod tests {
     #[test]
     fn nothing_is_known_until_it_is_said() {
         let catalog = Catalog::default();
-        assert_eq!(*catalog.offer(Agent::Codex), Offer::Unknown);
-        assert!(catalog.models(Agent::Claude).is_empty());
-        assert_eq!(found(&catalog, "sonnet"), None);
+        let here = catalog.on(None);
+        assert_eq!(*here.offer(Agent::Codex), Offer::Unknown);
+        assert!(here.models(Agent::Claude).is_empty());
+        assert_eq!(found(here, "sonnet"), None);
+    }
+
+    #[test]
+    fn each_machine_has_its_own_models() {
+        let vm = SshTarget::host("build-box").unwrap();
+        let mut catalog = Catalog::default();
+        *catalog.on_mut(Some(&vm)) = self::catalog();
+        // What one machine offers says nothing of another.
+        assert_eq!(found(catalog.on(Some(&vm)), "sonnet"), Some((Agent::Claude, "sonnet".into())));
+        assert_eq!(found(catalog.on(None), "sonnet"), None);
+        let other = SshTarget::host("render-dev").unwrap();
+        assert_eq!(*catalog.on(Some(&other)).offer(Agent::Claude), Offer::Unknown);
     }
 }

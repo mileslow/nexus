@@ -736,6 +736,9 @@ const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", 
 
 struct Painter<'a> {
     folder: &'a Path,
+    /// Whether pictures kept beside the document are shown. They are read
+    /// from this machine's disk, so not for text from another machine.
+    pictures: bool,
     /// Makes the text selectable, and knows what is selected of it.
     selection: &'a Selection,
     /// The row being drawn, and how many pieces of its text have been.
@@ -769,6 +772,7 @@ pub fn render_block(
     };
     let mut painter = Painter {
         folder,
+        pictures: true,
         selection,
         row: index,
         next_piece: 0,
@@ -800,6 +804,7 @@ pub fn render_block(
 pub fn render_blocks(
     document: &Document,
     folder: &Path,
+    pictures: bool,
     selection: &Selection,
     first_row: usize,
 ) -> Vec<AnyElement> {
@@ -810,6 +815,7 @@ pub fn render_blocks(
         .map(|(index, block)| {
             let mut painter = Painter {
                 folder,
+                pictures,
                 selection,
                 row: first_row + index,
                 next_piece: 0,
@@ -1027,7 +1033,12 @@ impl Painter<'_> {
     /// A picture kept beside the document is shown; one from elsewhere is a
     /// link to it.
     fn image(&mut self, source: &str, alt: &str) -> AnyElement {
-        if let Target::File(path) = target(source, self.folder) {
+        let beside = if self.pictures {
+            target(source, self.folder)
+        } else {
+            Target::Anchor
+        };
+        if let Target::File(path) = beside {
             let known = path.extension().is_some_and(|extension| {
                 IMAGE_EXTENSIONS.contains(&extension.to_string_lossy().to_lowercase().as_str())
             });

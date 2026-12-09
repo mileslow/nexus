@@ -32,7 +32,7 @@ use crate::sessions::{self, Agent, Session};
 use crate::ssh::SshTarget;
 use crate::summary_panel::{PaneEntry, SummaryPanel, SummaryPanelEvent, TabEntry};
 use crate::tab_summary::Summaries;
-use crate::terminal::{SpawnOptions, Status, TerminalView};
+use crate::terminal::{shell, SpawnOptions, Status, TerminalEvent, TerminalView};
 use crate::theme;
 use crate::theme_picker::ThemePicker;
 use crate::update::UpdateBadge;
@@ -631,6 +631,7 @@ impl Workspace {
                         } => {
                             let options = AgentOptions {
                                 agent: *agent,
+                                remote: self.remote().cloned(),
                                 cwd: cwd.clone(),
                                 resume: chat.as_ref().map(|chat| chat.id.clone()),
                                 title: chat.as_ref().map(|chat| chat.title.clone()),
@@ -845,11 +846,12 @@ impl Workspace {
     ) {
         let options = match self.remote() {
             // Every terminal in a window on another machine is a
-            // connection to it, whatever was asked for.
+            // connection to it, wherever it was asked to start. A command
+            // is run there, in place of a shell.
             Some(target) => SpawnOptions {
                 cwd: self.root.clone(),
-                command: None,
-                label: None,
+                command: options.as_ref().and_then(|options| options.command.clone()),
+                label: options.and_then(|options| options.label),
                 agent: None,
                 session_id: None,
                 workspace_root: self.root.clone(),
@@ -884,10 +886,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Chats run on this machine, not the one the window is on.
-        if self.remote().is_some() {
-            return;
-        }
+        // In a window on another machine the agent runs there. No folder
+        // is open there for the chat to be in: it goes where the chat
+        // beside it is, or else to the home folder there.
+        let remote = self.remote().cloned();
+        let cwd = match (&remote, pane.read(cx).active_item()) {
+            (None, _) => self.root.clone(),
+            (Some(_), Some(PaneItem::Agent(view))) => view.read(cx).cwd(),
+            (Some(_), _) => PathBuf::new(),
+        };
         let store = cx.global::<Store>();
         let model = model.or_else(|| {
             store
@@ -906,13 +913,65 @@ impl Workspace {
         };
         let options = AgentOptions {
             agent,
-            cwd: self.root.clone(),
+            remote,
+            cwd,
             resume: None,
             title: None,
             model,
             effort,
         };
         self.add_agent_view(pane, options, window, cx);
+    }
+
+    /// Signs in the agent of `chat`, on the machine it runs on: the
+    /// agent's own command for that runs in a terminal beside the chat,
+    /// where its link and code can be followed. The tab closes once it
+    /// has signed in, and the chat picks the sign-in up.
+    fn sign_in(
+        &mut self,
+        pane: &Entity<Pane>,
+        chat: WeakEntity<AgentView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = chat.upgrade() else { return };
+        let (command, cwd, label, machine) = {
+            let view = view.read(cx);
+            let label = format!("Sign in to {}", view.agent.label());
+            (view.sign_in_command(), view.cwd(), label, view.remote().cloned())
+        };
+        let options = match machine {
+            // Left open on a shell there if it fails, so why can be read.
+            Some(target) => SpawnOptions {
+                cwd: self.root.clone(),
+                command: Some(format!("{command} && exit; exec \"$SHELL\" -l")),
+                label: Some(label),
+                agent: None,
+                session_id: None,
+                workspace_root: self.root.clone(),
+                ssh: Some(target),
+            },
+            None => SpawnOptions {
+                cwd,
+                command: Some(sign_in_here(command)),
+                label: Some(label),
+                agent: None,
+                session_id: None,
+                workspace_root: self.root.clone(),
+                ssh: None,
+            },
+        };
+        let terminal = match TerminalView::spawn(options, window, cx) {
+            Ok(terminal) => terminal,
+            Err(error) => return eprintln!("nexus: failed to start terminal: {error:#}"),
+        };
+        cx.subscribe(&terminal, move |_, _, event: &TerminalEvent, cx| {
+            if matches!(event, TerminalEvent::Closed) {
+                let _ = chat.update(cx, |view, cx| view.signed_in(cx));
+            }
+        })
+        .detach();
+        pane.update(cx, |pane, cx| pane.add_item(PaneItem::Terminal(terminal), window, cx));
     }
 
     /// Adds a tab showing an agent's chat as a page, and focuses it.
@@ -936,6 +995,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A chat on another machine stays a page: a terminal here would
+        // run this machine's agent, which does not have the chat.
+        if self.remote().is_some() {
+            return;
+        }
         let Some(index) = pane.read(cx).index_of(item) else {
             return;
         };
@@ -970,6 +1034,7 @@ impl Workspace {
                 let chat = self.running_chats(cx).remove(&item);
                 let options = AgentOptions {
                     agent,
+                    remote: None,
                     cwd: terminal.read(cx).cwd(),
                     resume: chat.as_ref().map(|chat| chat.id.clone()),
                     title: chat.map(|chat| chat.title),
@@ -1036,6 +1101,8 @@ impl Workspace {
         let pane = self.terminal_pane();
         let options = AgentOptions {
             agent: session.agent,
+            // The chats listed are this machine's.
+            remote: None,
             cwd,
             resume: Some(session.id.clone()),
             title: Some(session.title.clone()),
@@ -1480,15 +1547,11 @@ impl Workspace {
             PaneEvent::NewChat { agent, model } => {
                 self.spawn_chat(pane, Some((*agent, model.clone())), window, cx)
             }
+            PaneEvent::SignIn { chat } => self.sign_in(pane, chat.clone(), window, cx),
             PaneEvent::Review { path, line, chat } => {
                 self.review_file(path.clone(), *line, chat.clone(), window, cx)
             }
             PaneEvent::NewTabMenu { button } => {
-                // On another machine a new tab can only be a terminal.
-                if self.remote().is_some() {
-                    self.spawn_terminal(pane, None, window, cx);
-                    return;
-                }
                 // A second click on the `+` closes its menu.
                 let open = self.item_menu.as_ref().is_some_and(|menu| {
                     menu.origin == MenuOrigin::NewTab && menu.pane == *pane
@@ -1902,7 +1965,10 @@ impl Workspace {
                 let chat = menu.chat.as_deref();
                 let bookmarked = chat.is_some_and(|chat| marks.bookmarked.contains(chat));
                 let pinned = chat.is_some_and(|chat| marks.pinned.contains(chat));
-                if menu.runs_agent {
+                // Marks are kept in the list of this machine's chats, and
+                // only its agents can take a chat to a terminal.
+                let runs_agent = menu.runs_agent && self.remote().is_none();
+                if runs_agent {
                     rows.push(if bookmarked {
                         row(
                             "menu-bookmark",
@@ -1947,7 +2013,7 @@ impl Workspace {
                     rows.push(separator());
                 }
                 rows.push(close());
-                if menu.runs_agent && !bookmarked {
+                if runs_agent && !bookmarked {
                     rows.push(row(
                         "menu-bookmark-close",
                         "bookmark",
@@ -2472,12 +2538,10 @@ impl Workspace {
         } else {
             80.
         };
-        let remote = self.remote();
-        let root_path: SharedString = match remote {
+        let root_path: SharedString = match self.remote() {
             Some(target) => target.command().into(),
             None => display_path(&self.root).into(),
         };
-        let remote = remote.is_some();
         div()
             .id("titlebar")
             .h(theme::TITLEBAR_HEIGHT)
@@ -2522,16 +2586,13 @@ impl Workspace {
             )
             .child(div().flex_1())
             .child(self.update_badge.clone())
-            // Chats run on this machine, not the one the window is on.
-            .when(!remote, |bar| {
-                bar.child(
-                    self.render_launch_button("launch-chat", "sparkle", theme::accent(), "Chat")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.new_chat(&NewChat, window, cx);
-                        })),
-                )
-            })
+            .child(
+                self.render_launch_button("launch-chat", "sparkle", theme::accent(), "Chat")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.new_chat(&NewChat, window, cx);
+                    })),
+            )
             .child(
                 self.render_launch_button(
                     "launch-terminal",
@@ -3002,6 +3063,17 @@ fn section_body(share: f32) -> gpui::Div {
     // Scaled up so the shares always claim all of the spare height.
     body.style().flex_grow = Some(share * 100.);
     body
+}
+
+/// What a terminal on this machine runs to sign an agent in with
+/// `command`: the tab closes once it has, and is left open on a shell if it
+/// could not, so why can be read.
+fn sign_in_here(command: &str) -> String {
+    match shell::Kind::of(&shell::program()) {
+        // Windows PowerShell has no `&&`.
+        shell::Kind::PowerShell => format!("{command}; if ($?) {{ exit }}"),
+        shell::Kind::Posix | shell::Kind::Cmd => format!("{command} && exit"),
+    }
 }
 
 fn window_title(place: &Place) -> String {
