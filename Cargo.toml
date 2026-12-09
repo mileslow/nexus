@@ -1,6 +1,6 @@
 [package]
 name = "nexus"
-version = "0.9.13"
+version = "0.9.14"
 edition = "2021"
 description = "A fast agent multiplexer / IDE built with Rust and GPUI"
 
