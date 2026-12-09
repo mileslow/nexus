@@ -25,8 +25,9 @@ searchable list.
   Claude Code or Codex as its model calls for. The real CLI still runs underneath (`claude -p` with stream-json,
   `codex app-server`), but its work is drawn the way Cursor shows it: messages
   as text, thinking folded into a "Thought for 12s" line, each edit as a card
-  with its `+N −M` count and the changed lines in green and red, commands with
-  their output, to-do lists, and permission questions you answer with a click.
+  with its `+N −M` count and the changed lines in green and red, each command
+  folded to a line that opens to what was run and what it printed, to-do
+  lists, and permission questions you answer with a click.
   The files changed so far sit above the box you type in. Pages take their
   colors from the theme, on flat brushed-metal plates. `Return` sends and
   `⇧Return` starts a new line. Drop files or pictures on the page, from

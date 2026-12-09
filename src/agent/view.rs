@@ -382,11 +382,9 @@ pub struct AgentView {
     /// cannot be asked for.
     thinking_summaries: bool,
     status: Status,
-    /// Folded parts the person opened (thinking, output, long changes),
-    /// by entry.
+    /// Folded parts the person opened (thinking, commands, output, long
+    /// changes), by entry.
     opened: HashSet<usize>,
-    /// Parts open by default that the person folded.
-    closed: HashSet<usize>,
     files_open: bool,
     /// Replies read as Markdown, by entry, with the text they were read from.
     documents: HashMap<usize, (usize, bool, Rc<Document>)>,
@@ -470,7 +468,6 @@ impl AgentView {
             thinking_summaries: true,
             status: Status::Idle,
             opened: HashSet::new(),
-            closed: HashSet::new(),
             files_open: false,
             documents: HashMap::new(),
             selection: Selection::default(),
@@ -1057,7 +1054,6 @@ impl AgentView {
         self.transcript.cut(entry);
         self.transcript.take_dirty();
         self.opened.retain(|at| *at < entry);
-        self.closed.retain(|at| *at < entry);
         self.documents.retain(|at, _| *at < entry);
         self.picks.clear();
         self.selection.clear();
@@ -1221,7 +1217,6 @@ impl AgentView {
         self.transcript = Transcript::default();
         self.documents.clear();
         self.opened.clear();
-        self.closed.clear();
         self.selection.clear();
         self.list.reset(1);
         self.scrollbar.rows_changed();
@@ -1421,14 +1416,9 @@ impl AgentView {
         cx.notify();
     }
 
-    fn toggle(&mut self, entry: usize, open_by_default: bool, cx: &mut Context<Self>) {
-        let set = if open_by_default {
-            &mut self.closed
-        } else {
-            &mut self.opened
-        };
-        if !set.remove(&entry) {
-            set.insert(entry);
+    fn toggle(&mut self, entry: usize, cx: &mut Context<Self>) {
+        if !self.opened.remove(&entry) {
+            self.opened.insert(entry);
         }
         if entry < self.transcript.entries.len() {
             self.list.splice(entry..entry + 1, 1);
@@ -1437,12 +1427,8 @@ impl AgentView {
         cx.notify();
     }
 
-    fn is_open(&self, entry: usize, open_by_default: bool) -> bool {
-        if open_by_default {
-            !self.closed.contains(&entry)
-        } else {
-            self.opened.contains(&entry)
-        }
+    fn is_open(&self, entry: usize) -> bool {
+        self.opened.contains(&entry)
     }
 
     fn open_path(&mut self, path: PathBuf, line: Option<u32>, cx: &mut Context<Self>) {
@@ -1854,7 +1840,7 @@ impl AgentView {
     }
 
     fn render_thinking(&self, index: usize, thinking: &Thinking, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.is_open(index, false);
+        let open = self.is_open(index);
         let has_text = !thinking.text.trim().is_empty();
         let label: SharedString = if thinking.streaming {
             "Thinking".into()
@@ -1888,7 +1874,7 @@ impl AgentView {
                     .when(has_text, |row| {
                         row.cursor_pointer()
                             .hover(|style| style.text_color(theme::text_muted()))
-                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, false, cx)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx)))
                     })
                     .child(icon("lightbulb", px(13.), theme::text_faint()))
                     .child(label)
@@ -1923,7 +1909,8 @@ impl AgentView {
             kind if kind.edits() && tool.diff.as_ref().is_some_and(|diff| !diff.lines.is_empty()) => {
                 self.render_change(index, tool, cx)
             }
-            ToolKind::Command => self.render_command(index, tool, cx),
+            ToolKind::Command if self.is_open(index) => self.render_command(index, tool, cx),
+            ToolKind::Command => self.render_command_line(index, tool, cx),
             ToolKind::Todo => render_todos(tool),
             ToolKind::Plan if !tool.output.trim().is_empty() => self.render_plan(index, tool),
             _ => self.render_tool_row(index, tool, cx),
@@ -1934,7 +1921,7 @@ impl AgentView {
     fn render_tool_row(&self, index: usize, tool: &Tool, cx: &mut Context<Self>) -> AnyElement {
         let running = tool.status == ToolStatus::Running;
         let has_output = !tool.output.trim().is_empty() && !running;
-        let open = has_output && self.is_open(index, false);
+        let open = has_output && self.is_open(index);
         let verb = match tool.kind {
             ToolKind::Other => tool.name.clone(),
             kind => kind.verb(running).to_string(),
@@ -2008,7 +1995,7 @@ impl AgentView {
                         px(11.),
                         theme::text_faint(),
                     ))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, false, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx)))
             });
         div()
             .w_full()
@@ -2027,7 +2014,7 @@ impl AgentView {
             return div().into_any_element();
         };
         let running = tool.status == ToolStatus::Running;
-        let open = self.is_open(index, false);
+        let open = self.is_open(index);
         let long = diff.lines.len() > DIFF_PREVIEW_LINES;
         let shown = if open || !long {
             diff.lines.len()
@@ -2218,19 +2205,80 @@ impl AgentView {
                             theme::text_faint(),
                         ))
                         .child(label)
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, false, cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx))),
                 )
             })
             .into_any_element()
     }
 
-    /// A command: what was run, whether it worked, and what it printed.
+    /// A command folded to one line, as it is until opened: what it is for,
+    /// or failing that what was run, and whether it went wrong.
+    fn render_command_line(&self, index: usize, tool: &Tool, cx: &mut Context<Self>) -> AnyElement {
+        let running = tool.status == ToolStatus::Running;
+        let exit = command_exit(tool);
+        let description = command_description(tool);
+        // What pulses while the command runs: the word for it, or with a
+        // description, which needs no such word, the description.
+        let pulsing = |part: gpui::Div| {
+            if running {
+                shimmer(part, ("command-line-state", index)).into_any_element()
+            } else {
+                part.into_any_element()
+            }
+        };
+        let verb = description.is_none().then(|| {
+            pulsing(
+                div()
+                    .flex_none()
+                    .text_color(theme::text_muted())
+                    .child(ToolKind::Command.verb(running)),
+            )
+        });
+        let label = div().min_w_0().truncate().text_color(theme::text());
+        let label = match description {
+            Some(description) => pulsing(label.child(SharedString::from(one_line(description)))),
+            None => label
+                .font_family(theme::MONO_FONT)
+                .text_size(px(style::CODE_TEXT))
+                .child(SharedString::from(one_line(&tool.subject)))
+                .into_any_element(),
+        };
+        let row = div()
+            .id(("command-line", index))
+            .w_full()
+            .h(px(25.))
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .text_size(px(style::SMALL_TEXT + 0.5))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx)))
+            .child(icon("terminal", px(13.), tool_tint(tool)))
+            .children(verb)
+            .child(label)
+            .when(tool.status == ToolStatus::Failed, |row| {
+                row.child(icon("circle-alert", px(12.), theme::red()))
+                    .when_some(exit, |row, exit| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .text_color(theme::red())
+                                .child(SharedString::from(exit.to_string())),
+                        )
+                    })
+            })
+            .when(tool.status == ToolStatus::Stopped, |row| {
+                row.child(div().flex_none().text_color(theme::text_faint()).child("Stopped"))
+            })
+            .child(icon("chevron-right", px(11.), theme::text_faint()));
+        div().w_full().pt(px(2.)).child(row).into_any_element()
+    }
+
+    /// A command opened: what was run, whether it worked, and what it
+    /// printed. A press on what was run folds it again.
     fn render_command(&self, index: usize, tool: &Tool, cx: &mut Context<Self>) -> AnyElement {
         let running = tool.status == ToolStatus::Running;
         let has_output = !tool.output.trim().is_empty();
-        // Output that ended in failure is worth seeing without asking.
-        let open_by_default = tool.status == ToolStatus::Failed;
-        let open = has_output && (running || self.is_open(index, open_by_default));
         let state = match tool.status {
             ToolStatus::Running => shimmer(
                 div().text_color(theme::text_faint()).child("Running"),
@@ -2244,8 +2292,8 @@ impl AgentView {
                 .gap(px(4.))
                 .text_color(theme::red())
                 .child(icon("circle-alert", px(12.), theme::red()))
-                .when(!tool.detail.is_empty() && tool.detail.starts_with("exit"), |state| {
-                    state.child(SharedString::from(tool.detail.clone()))
+                .when_some(command_exit(tool), |state, exit| {
+                    state.child(SharedString::from(exit.to_string()))
                 })
                 .into_any_element(),
             ToolStatus::Stopped => div()
@@ -2253,8 +2301,7 @@ impl AgentView {
                 .child("Stopped")
                 .into_any_element(),
         };
-        let description = (!tool.detail.is_empty() && !tool.detail.starts_with("exit"))
-            .then(|| tool.detail.clone());
+        let description = command_description(tool).map(str::to_string);
         let header = div()
             .id(("command-header", index))
             .relative()
@@ -2265,17 +2312,14 @@ impl AgentView {
             .items_start()
             .gap(px(8.))
             .bg(style::surface())
-            .child(if open {
+            .child(if has_output {
                 style::brushed_top(style::RADIUS - 1.).into_any_element()
             } else {
                 style::brushed_all(style::RADIUS - 1.).into_any_element()
             })
-            .when(open, |header| header.border_b_1().border_color(style::edge()))
-            .when(has_output && !running, |header| {
-                header
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, open_by_default, cx)))
-            })
+            .when(has_output, |header| header.border_b_1().border_color(style::edge()))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx)))
             .child(div().pt(px(2.)).child(icon("terminal", px(13.), theme::text_faint())))
             .child(
                 div()
@@ -2310,13 +2354,7 @@ impl AgentView {
                     .gap(px(6.))
                     .text_size(px(style::SMALL_TEXT))
                     .child(state)
-                    .when(has_output && !running, |row| {
-                        row.child(icon(
-                            if open { "chevron-down" } else { "chevron-right" },
-                            px(11.),
-                            theme::text_faint(),
-                        ))
-                    }),
+                    .child(icon("chevron-down", px(11.), theme::text_faint())),
             );
         let output = if running {
             last_lines(&tool.output, LIVE_OUTPUT_LINES)
@@ -2325,7 +2363,7 @@ impl AgentView {
         };
         card(("command", index))
             .child(header)
-            .when(open, |card| {
+            .when(has_output, |card| {
                 card.child(output_box(&output, Some(px(240.)), ("command-output", index)))
             })
             .into_any_element()
@@ -3853,6 +3891,17 @@ fn tool_tint(tool: &Tool) -> gpui::Rgba {
     }
 }
 
+/// What the agent said a command is for, if it said.
+fn command_description(tool: &Tool) -> Option<&str> {
+    Some(tool.detail.as_str()).filter(|detail| !detail.is_empty() && command_exit(tool).is_none())
+}
+
+/// How a command that failed ended, as "exit 101", when that is what is
+/// known of it rather than what it was for.
+fn command_exit(tool: &Tool) -> Option<&str> {
+    Some(tool.detail.as_str()).filter(|detail| detail.starts_with("exit"))
+}
+
 /// A path's file name, and the folder it is in.
 fn split_path(shown: &str) -> (String, String) {
     match shown.rsplit_once(['/', '\\']) {
@@ -3934,6 +3983,20 @@ mod tests {
         assert_eq!(prompt_to_jump_to(&prompts, 0, false, true), None);
         assert_eq!(prompt_to_jump_to(&prompts, 9, true, false), None);
         assert_eq!(prompt_to_jump_to(&[], 3, true, true), None);
+    }
+
+    #[test]
+    fn a_commands_detail_is_what_it_is_for_or_how_it_ended() {
+        let command = |detail: &str| Tool::new("c", ToolKind::Command, "Bash").with_detail(detail);
+        let described = command("Run the tests");
+        assert_eq!(command_description(&described), Some("Run the tests"));
+        assert_eq!(command_exit(&described), None);
+        let failed = command("exit 101");
+        assert_eq!(command_description(&failed), None);
+        assert_eq!(command_exit(&failed), Some("exit 101"));
+        let bare = command("");
+        assert_eq!(command_description(&bare), None);
+        assert_eq!(command_exit(&bare), None);
     }
 
     #[test]
