@@ -178,6 +178,21 @@ searchable list.
   windows open and the next launch reopens them.
 - **Home view.** `⌘⇧N` opens a window listing your workspaces, newest first
   and searchable; pick one to enter it, or open a new folder.
+- **Other machines over SSH.** Under the workspaces, the home view lists
+  the hosts named in `~/.ssh/config` (and the files it includes), each with
+  the address it leads to; the ones you have connected to come first,
+  newest first. The search box narrows them along with the workspaces, and
+  takes a machine that is not listed: type `user@host`, or a whole command
+  such as `ssh -i ~/.ssh/dev.pem -p 2222 ubuntu@10.0.0.5`, and press
+  `Return`. A name on its own is offered once nothing else matches it.
+  Picking a machine opens a window on it: every terminal there, from `⌘T`,
+  a pane's `+` or a split, is a connection to that machine, and the sidebar
+  lists just those. Logging out closes the tab rather than leaving a shell
+  on your own machine behind it. If the connection fails or is lost, what
+  `ssh` said stays on screen and `Return` tries again. The window's splits
+  and tabs are remembered like a workspace's, and it reconnects when it is
+  reopened. Chats, the file tree and `⌘`-click on paths stay with your own
+  machine: run an agent on the other one in its terminal.
 - **Drag tabs.** Drag a tab along its strip to reorder it, onto another pane
   to move it there, or onto the edge of any pane to split a new pane off that
   side. The terminal keeps running as it moves. Files stay in the file

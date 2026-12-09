@@ -65,6 +65,51 @@ pub fn arguments(program: &str, command: Option<&str>) -> Vec<String> {
     args.into_iter().map(str::to_string).collect()
 }
 
+/// What a terminal on another machine runs under `/bin/sh`, with the words
+/// for `ssh` as its arguments. `ssh` gives 255 when it could not connect or
+/// the connection was lost: the reason stays on screen and Return tries
+/// again. Leaving the other machine any other way ends the terminal.
+const SSH_SESSION: &str = r#"while :; do ssh "$@"; code=$?; [ "$code" -eq 255 ] || exit "$code"; printf '\n\033[2m%s\033[0m ' 'Not connected. Press Return to try again.'; read -r reply || exit 255; done"#;
+
+/// Arguments that start `program` on a connection to another machine:
+/// `ssh` given `ssh_args`. Unlike a command, it leaves no shell on this
+/// machine behind, which could be mistaken for the other one.
+pub fn ssh_arguments(program: &str, ssh_args: &[String]) -> Vec<String> {
+    let kind = Kind::of(program);
+    let words = |kind: Kind| -> String {
+        ssh_args
+            .iter()
+            .map(|word| format!(" {}", quote(word, kind)))
+            .collect()
+    };
+    let args = match kind {
+        // A login shell loads the user's PATH and keys, which `ssh` and the
+        // commands its configuration runs may need.
+        Kind::Posix => vec![
+            "-l".into(),
+            "-i".into(),
+            "-c".into(),
+            format!(
+                "exec /bin/sh -c {} ssh{}",
+                quote(SSH_SESSION, kind),
+                words(kind)
+            ),
+        ],
+        Kind::PowerShell => vec![
+            "-NoLogo".into(),
+            "-Command".into(),
+            format!(
+                "while ($true) {{ ssh{}; if ($LASTEXITCODE -ne 255) {{ exit $LASTEXITCODE }}; \
+                 Write-Host ''; $null = Read-Host 'Not connected. Press Enter to try again' }}",
+                words(kind)
+            ),
+        ],
+        // It cannot loop on one line: the reason stays up until a key.
+        Kind::Cmd => vec!["/C".into(), format!("ssh{} & pause", words(kind))],
+    };
+    args
+}
+
 /// Quotes `text` so the shell reads it as one word.
 pub fn quote(text: &str, kind: Kind) -> String {
     let plain = |c: char| {
@@ -118,6 +163,70 @@ mod tests {
             vec!["-NoLogo", "-NoExit", "-Command", "claude --resume abc"]
         );
         assert_eq!(arguments("cmd.exe", Some("codex")), vec!["/K", "codex"]);
+    }
+
+    #[test]
+    fn a_connection_leaves_no_shell_behind() {
+        let target = ["-p".to_string(), "2222".to_string(), "it's me@box".to_string()];
+        let args = ssh_arguments("/bin/zsh", &target);
+        assert_eq!(args[..3], ["-l", "-i", "-c"]);
+        let command = &args[3];
+        assert!(command.starts_with("exec /bin/sh -c '"), "{command}");
+        // The words reach `ssh` as they are, whatever is in them.
+        assert!(command.ends_with(r"' ssh -p 2222 'it'\''s me@box'"), "{command}");
+        assert!(!command.contains("exec /bin/zsh"), "{command}");
+
+        let args = ssh_arguments("pwsh.exe", &target);
+        assert_eq!(args[..2], ["-NoLogo", "-Command"]);
+        assert!(args[2].starts_with("while ($true) { ssh -p 2222 'it''s me@box'; if"), "{}", args[2]);
+        assert!(!args.iter().any(|arg| arg == "-NoExit"));
+        assert_eq!(
+            ssh_arguments("cmd.exe", &["box".to_string()]),
+            vec!["/C", "ssh box & pause"]
+        );
+    }
+
+    /// Runs the session script with a stand-in for `ssh` that leaves with
+    /// each of `codes` in turn, and Return pressed whenever it asks.
+    #[cfg(unix)]
+    fn run_session(codes: &str) -> (Option<i32>, String) {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let script = format!(
+            r#"ssh() {{ printf 'ssh %s|' "$*"; code=${{CODES%% *}}; CODES=${{CODES#* }}; return "$code"; }}; {SSH_SESSION}"#
+        );
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", &script, "ssh", "-p", "2222", "me@box"])
+            .env("CODES", format!("{codes} "))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("sh");
+        // It may leave without reading any of this.
+        let _ = child.stdin.take().unwrap().write_all(b"\n\n\n");
+        let output = child.wait_with_output().unwrap();
+        (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lost_connection_is_tried_again_and_a_logout_ends_it() {
+        // Leaving the other machine ends the terminal with its status.
+        let (code, output) = run_session("0");
+        assert_eq!(code, Some(0));
+        assert_eq!(output, "ssh -p 2222 me@box|");
+        let (code, _) = run_session("3");
+        assert_eq!(code, Some(3));
+        // A failed connection waits for Return, then connects again.
+        let (code, output) = run_session("255 255 0");
+        assert_eq!(code, Some(0));
+        assert_eq!(output.matches("ssh -p 2222 me@box|").count(), 3);
+        assert_eq!(output.matches("Not connected. Press Return to try again.").count(), 2);
+        // With no one left to press Return, it gives up.
+        let (code, output) = run_session("255 255 255 255 255");
+        assert_eq!(code, Some(255));
+        assert_eq!(output.matches("ssh -p").count(), 4);
     }
 
     #[test]

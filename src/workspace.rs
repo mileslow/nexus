@@ -14,7 +14,7 @@ use gpui::{
 };
 
 use crate::agent::{AgentOptions, AgentView};
-use crate::app_state::{SavedAxis, SavedChat, SavedLayout, SavedNode, SavedTab, Store};
+use crate::app_state::{Place, SavedAxis, SavedChat, SavedLayout, SavedNode, SavedTab, Store};
 use crate::assets::icon;
 use crate::chrome::{self, AppMenu};
 use crate::file_tree::{FileTree, FileTreeEvent};
@@ -29,6 +29,7 @@ use crate::pane::{
 };
 use crate::session_list::{SessionList, SessionListEvent};
 use crate::sessions::{self, Agent, Session};
+use crate::ssh::SshTarget;
 use crate::summary_panel::{PaneEntry, SummaryPanel, SummaryPanelEvent, TabEntry};
 use crate::tab_summary::Summaries;
 use crate::terminal::{SpawnOptions, Status, TerminalView};
@@ -145,6 +146,10 @@ struct SectionDrag;
 struct ViewerDrag;
 
 pub struct Workspace {
+    /// What the window is on, and is remembered by.
+    place: Place,
+    /// The folder it works in. A window on another machine has none of its
+    /// own: its connections are made from the home folder.
     root: PathBuf,
     focus_handle: FocusHandle,
     file_tree: Entity<FileTree>,
@@ -212,7 +217,11 @@ impl Focusable for Workspace {
 }
 
 impl Workspace {
-    pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(place: Place, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let root = match &place {
+            Place::Folder(root) => root.clone(),
+            Place::Ssh(_) => crate::platform::home_dir().unwrap_or_default(),
+        };
         let file_tree = cx.new(|cx| FileTree::new(root.clone(), cx));
         cx.subscribe_in(
             &file_tree,
@@ -243,9 +252,12 @@ impl Workspace {
         cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
             if this.window_active {
-                // Catch up on whatever changed while the app was in the background.
-                this.file_tree.update(cx, |tree, cx| tree.refresh(cx));
-                this.sessions.update(cx, |sessions, cx| sessions.rescan(cx));
+                // Catch up on whatever changed while the app was in the
+                // background. A window on another machine shows neither.
+                if this.remote().is_none() {
+                    this.file_tree.update(cx, |tree, cx| tree.refresh(cx));
+                    this.sessions.update(cx, |sessions, cx| sessions.rescan(cx));
+                }
                 this.focus_chat(window, cx);
             }
         })
@@ -269,9 +281,10 @@ impl Workspace {
         Self::observe_pane(&pane, window, cx);
         let viewer = cx.new(|cx| Pane::file_viewer(window, cx));
         Self::observe_pane(&viewer, window, cx);
-        window.set_window_title(&window_title(&root));
+        window.set_window_title(&window_title(&place));
 
         let mut this = Self {
+            place,
             root,
             focus_handle: cx.focus_handle(),
             file_tree,
@@ -298,7 +311,7 @@ impl Workspace {
         };
 
         // Come back the way this workspace was left, if it has been open before.
-        match cx.global::<Store>().layout_for(&this.root) {
+        match cx.global::<Store>().layout_for(&this.place) {
             Some(layout) => this.restore(layout, window, cx),
             None => this.spawn_terminal(&pane, None, window, cx),
         }
@@ -311,9 +324,9 @@ impl Workspace {
         })
         .detach();
 
-        let root = this.root.clone();
+        let place = this.place.clone();
         let handle = window.window_handle();
-        cx.update_global::<Store, _>(|store, _| store.workspace_opened(&root, handle));
+        cx.update_global::<Store, _>(|store, _| store.workspace_opened(&place, handle));
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             let _ = weak.update(cx, |workspace, cx| workspace.window_closing(cx));
@@ -497,17 +510,17 @@ impl Workspace {
 
     fn save_layout(&mut self, cx: &mut Context<Self>) {
         let layout = self.snapshot(cx);
-        if cx.global::<Store>().layout_for(&self.root).as_ref() != Some(&layout) {
-            let root = self.root.clone();
-            cx.update_global::<Store, _>(|store, _| store.save_layout(&root, layout));
+        if cx.global::<Store>().layout_for(&self.place).as_ref() != Some(&layout) {
+            let place = self.place.clone();
+            cx.update_global::<Store, _>(|store, _| store.save_layout(&place, layout));
         }
     }
 
     /// The user is closing this workspace's window.
     fn window_closing(&mut self, cx: &mut Context<Self>) {
         self.save_layout(cx);
-        let root = self.root.clone();
-        cx.update_global::<Store, _>(|store, _| store.workspace_closed(&root));
+        let place = self.place.clone();
+        cx.update_global::<Store, _>(|store, _| store.workspace_closed(&place));
     }
 
     /// Rebuilds panes, tabs and sidebar from a remembered layout. Terminals
@@ -636,6 +649,7 @@ impl Workspace {
                                 agent: chat.as_ref().map(|chat| chat.agent),
                                 session_id: chat.as_ref().map(|chat| chat.id.clone()),
                                 workspace_root: self.root.clone(),
+                                ssh: None,
                             };
                             self.spawn_terminal(&pane, Some(options), window, cx);
                         }
@@ -805,6 +819,14 @@ impl Workspace {
 
     // ---- terminals ----------------------------------------------------------
 
+    /// The machine this window is on, when it is not this one.
+    fn remote(&self) -> Option<&SshTarget> {
+        match &self.place {
+            Place::Ssh(target) => Some(target),
+            Place::Folder(_) => None,
+        }
+    }
+
     /// The directory new terminals in `pane` should start in.
     fn default_cwd(&self, pane: &Entity<Pane>, cx: &App) -> PathBuf {
         match pane.read(cx).active_item() {
@@ -821,14 +843,28 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let options = options.unwrap_or_else(|| SpawnOptions {
-            cwd: self.default_cwd(pane, cx),
-            command: None,
-            label: None,
-            agent: None,
-            session_id: None,
-            workspace_root: self.root.clone(),
-        });
+        let options = match self.remote() {
+            // Every terminal in a window on another machine is a
+            // connection to it, whatever was asked for.
+            Some(target) => SpawnOptions {
+                cwd: self.root.clone(),
+                command: None,
+                label: None,
+                agent: None,
+                session_id: None,
+                workspace_root: self.root.clone(),
+                ssh: Some(target.clone()),
+            },
+            None => options.unwrap_or_else(|| SpawnOptions {
+                cwd: self.default_cwd(pane, cx),
+                command: None,
+                label: None,
+                agent: None,
+                session_id: None,
+                workspace_root: self.root.clone(),
+                ssh: None,
+            }),
+        };
         match TerminalView::spawn(options, window, cx) {
             Ok(terminal) => pane.update(cx, |pane, cx| {
                 pane.add_item(PaneItem::Terminal(terminal), window, cx)
@@ -848,6 +884,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Chats run on this machine, not the one the window is on.
+        if self.remote().is_some() {
+            return;
+        }
         let store = cx.global::<Store>();
         let model = model.or_else(|| {
             store
@@ -916,6 +956,7 @@ impl Workspace {
                     agent: Some(agent),
                     session_id: chat,
                     workspace_root: self.root.clone(),
+                    ssh: None,
                 };
                 match TerminalView::spawn(options, window, cx) {
                     Ok(terminal) => self.replace_tab(pane, item, PaneItem::Terminal(terminal), window, cx),
@@ -1443,6 +1484,11 @@ impl Workspace {
                 self.review_file(path.clone(), *line, chat.clone(), window, cx)
             }
             PaneEvent::NewTabMenu { button } => {
+                // On another machine a new tab can only be a terminal.
+                if self.remote().is_some() {
+                    self.spawn_terminal(pane, None, window, cx);
+                    return;
+                }
                 // A second click on the `+` closes its menu.
                 let open = self.item_menu.as_ref().is_some_and(|menu| {
                     menu.origin == MenuOrigin::NewTab && menu.pane == *pane
@@ -1577,6 +1623,7 @@ impl Workspace {
             agent: None,
             session_id: None,
             workspace_root: self.root.clone(),
+            ssh: None,
         };
         self.spawn_terminal(&new_pane, Some(options), window, cx);
         self.set_active_pane(&new_pane, cx);
@@ -2218,6 +2265,7 @@ impl Workspace {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let remote = self.remote().is_some();
         let (terminal_count, terminal_rows) = self.render_terminal_rows(cx);
         let (shown, total) = self.sessions.read(cx).counts();
         let chat_detail: SharedString = if shown == total {
@@ -2279,8 +2327,15 @@ impl Workspace {
                 sidebar.child(
                     div()
                         .id("terminal-rows")
-                        .flex_none()
-                        .max_h(px(236.))
+                        .map(|rows| {
+                            // With no files or chats below, they have the
+                            // whole sidebar.
+                            if remote {
+                                rows.flex_1().min_h_0()
+                            } else {
+                                rows.flex_none().max_h(px(236.))
+                            }
+                        })
                         .overflow_y_scroll()
                         .flex()
                         .flex_col()
@@ -2288,78 +2343,82 @@ impl Workspace {
                         .children(terminal_rows),
                 )
             })
-            .child(
-                // Files and Chats divide whatever height the terminals leave.
-                div()
-                    .id("sidebar-sections")
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(self.render_section_header(
-                        SECTION_FILES,
-                        "FILES",
-                        root_name,
-                        file_actions,
-                        cx,
-                    ))
-                    .when(files_open, |sections| {
-                        sections.child(
-                            section_body(if chats_open { self.files_share } else { 1. })
-                                .child(self.file_tree.clone()),
+            // A window on another machine has none of this one's files or
+            // chats to show.
+            .when(!remote, |sidebar| {
+                sidebar.child(
+                    // Files and Chats divide whatever height the terminals leave.
+                    div()
+                        .id("sidebar-sections")
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(self.render_section_header(
+                            SECTION_FILES,
+                            "FILES",
+                            root_name,
+                            file_actions,
+                            cx,
+                        ))
+                        .when(files_open, |sections| {
+                            sections.child(
+                                section_body(if chats_open { self.files_share } else { 1. })
+                                    .child(self.file_tree.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .relative()
+                                .flex_none()
+                                .child(self.render_section_header(
+                                    SECTION_CHATS,
+                                    "CHATS",
+                                    chat_detail,
+                                    chat_actions,
+                                    cx,
+                                ))
+                                // With both lists showing, the line between them drags.
+                                .when(files_open && chats_open, |header| {
+                                    header.child(
+                                        div()
+                                            .id("section-resize")
+                                            .absolute()
+                                            .left_0()
+                                            .right_0()
+                                            .top(px(-4.))
+                                            .h(px(7.))
+                                            // Keeps the header under it from taking
+                                            // the press as a click to collapse.
+                                            .occlude()
+                                            .cursor_row_resize()
+                                            .on_drag(SectionDrag, |_, _, _, cx| cx.new(|_| EmptyView)),
+                                    )
+                                }),
                         )
-                    })
-                    .child(
-                        div()
-                            .relative()
-                            .flex_none()
-                            .child(self.render_section_header(
-                                SECTION_CHATS,
-                                "CHATS",
-                                chat_detail,
-                                chat_actions,
-                                cx,
-                            ))
-                            // With both lists showing, the line between them drags.
-                            .when(files_open && chats_open, |header| {
-                                header.child(
-                                    div()
-                                        .id("section-resize")
-                                        .absolute()
-                                        .left_0()
-                                        .right_0()
-                                        .top(px(-4.))
-                                        .h(px(7.))
-                                        // Keeps the header under it from taking
-                                        // the press as a click to collapse.
-                                        .occlude()
-                                        .cursor_row_resize()
-                                        .on_drag(SectionDrag, |_, _, _, cx| cx.new(|_| EmptyView)),
-                                )
-                            }),
-                    )
-                    .when(chats_open, |sections| {
-                        sections.child(
-                            section_body(if files_open { 1. - self.files_share } else { 1. })
-                                .child(self.sessions.clone()),
-                        )
-                    })
-                    .on_drag_move::<SectionDrag>(cx.listener(
-                        |this, event: &DragMoveEvent<SectionDrag>, _, cx| {
-                            // The two headers keep their height; the lists share the rest.
-                            let top = event.bounds.top() + px(SECTION_HEADER);
-                            let extent = f32::from(event.bounds.size.height) - SECTION_HEADER * 2.;
-                            let offset = f32::from(event.event.position.y - top);
-                            let Some(share) = boundary_share(offset, extent, SECTION_MIN) else {
-                                return;
-                            };
-                            if share != this.files_share {
-                                this.files_share = share;
-                                cx.notify();
-                            }
-                        },
-                    )),
-            )
+                        .when(chats_open, |sections| {
+                            sections.child(
+                                section_body(if files_open { 1. - self.files_share } else { 1. })
+                                    .child(self.sessions.clone()),
+                            )
+                        })
+                        .on_drag_move::<SectionDrag>(cx.listener(
+                            |this, event: &DragMoveEvent<SectionDrag>, _, cx| {
+                                // The two headers keep their height; the lists share the rest.
+                                let top = event.bounds.top() + px(SECTION_HEADER);
+                                let extent = f32::from(event.bounds.size.height) - SECTION_HEADER * 2.;
+                                let offset = f32::from(event.event.position.y - top);
+                                let Some(share) = boundary_share(offset, extent, SECTION_MIN) else {
+                                    return;
+                                };
+                                if share != this.files_share {
+                                    this.files_share = share;
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                )
+            })
             .child(
                 div()
                     .id("sidebar-resize")
@@ -2413,7 +2472,12 @@ impl Workspace {
         } else {
             80.
         };
-        let root_path: SharedString = display_path(&self.root).into();
+        let remote = self.remote();
+        let root_path: SharedString = match remote {
+            Some(target) => target.command().into(),
+            None => display_path(&self.root).into(),
+        };
+        let remote = remote.is_some();
         div()
             .id("titlebar")
             .h(theme::TITLEBAR_HEIGHT)
@@ -2458,13 +2522,16 @@ impl Workspace {
             )
             .child(div().flex_1())
             .child(self.update_badge.clone())
-            .child(
-                self.render_launch_button("launch-chat", "sparkle", theme::accent(), "Chat")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.new_chat(&NewChat, window, cx);
-                    })),
-            )
+            // Chats run on this machine, not the one the window is on.
+            .when(!remote, |bar| {
+                bar.child(
+                    self.render_launch_button("launch-chat", "sparkle", theme::accent(), "Chat")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.new_chat(&NewChat, window, cx);
+                        })),
+                )
+            })
             .child(
                 self.render_launch_button(
                     "launch-terminal",
@@ -2744,6 +2811,10 @@ impl Workspace {
     }
 
     fn search_files(&mut self, _: &SearchFiles, window: &mut Window, cx: &mut Context<Self>) {
+        // The other machine's files are not listed here.
+        if self.remote().is_some() {
+            return;
+        }
         self.sidebar_visible = true;
         self.collapsed[SECTION_FILES] = false;
         window.focus(&self.file_tree.focus_handle(cx));
@@ -2751,6 +2822,9 @@ impl Workspace {
     }
 
     fn search_chats(&mut self, _: &SearchChats, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote().is_some() {
+            return;
+        }
         self.sidebar_visible = true;
         self.collapsed[SECTION_CHATS] = false;
         window.focus(&self.sessions.focus_handle(cx));
@@ -2930,9 +3004,15 @@ fn section_body(share: f32) -> gpui::Div {
     body
 }
 
-fn window_title(root: &Path) -> String {
-    match root.file_name() {
-        Some(name) => format!("{} — Nexus", name.to_string_lossy()),
+fn window_title(place: &Place) -> String {
+    let name = match place {
+        Place::Folder(root) => root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+        Place::Ssh(target) => Some(target.destination().to_string()),
+    };
+    match name {
+        Some(name) => format!("{name} — Nexus"),
         None => "Nexus".to_string(),
     }
 }

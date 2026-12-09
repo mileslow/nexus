@@ -38,6 +38,7 @@ use crate::find::{self, FindBar, FindEvent};
 use crate::links::{self, Link, LinkTarget};
 use crate::platform::keys;
 use crate::sessions::{shell_quote, Agent};
+use crate::ssh::SshTarget;
 use crate::theme;
 
 actions!(terminal, [Copy, Paste, Clear]);
@@ -143,6 +144,9 @@ pub struct SpawnOptions {
     pub agent: Option<Agent>,
     pub session_id: Option<String>,
     pub workspace_root: PathBuf,
+    /// Connect to this machine instead of starting a shell on this one. The
+    /// tab closes when that machine is left.
+    pub ssh: Option<SshTarget>,
 }
 
 pub enum TerminalEvent {
@@ -223,6 +227,9 @@ pub struct TerminalView {
     pub session_id: Option<String>,
     initial_cwd: PathBuf,
     workspace_root: PathBuf,
+    /// Where the machine this terminal is connected to was said to be,
+    /// when it is not this one.
+    remote: Option<String>,
     processes: Arc<proc::Watch>,
     foreground_pid: i32,
     process_name: String,
@@ -314,7 +321,10 @@ impl TerminalView {
         };
 
         let shell = shell::program();
-        let args = shell::arguments(&shell, options.command.as_deref());
+        let args = match &options.ssh {
+            Some(target) => shell::ssh_arguments(&shell, target.args()),
+            None => shell::arguments(&shell, options.command.as_deref()),
+        };
         let cwd = if options.cwd.is_dir() {
             options.cwd.clone()
         } else {
@@ -405,6 +415,7 @@ impl TerminalView {
                 session_id: options.session_id,
                 initial_cwd: cwd,
                 workspace_root: options.workspace_root,
+                remote: options.ssh.map(|target| target.destination().to_string()),
                 processes,
                 foreground_pid: child_pid,
                 process_name: String::new(),
@@ -460,6 +471,10 @@ impl TerminalView {
                 return title.to_string();
             }
         }
+        // Until the other machine names itself, it goes by where it is.
+        if let Some(remote) = &self.remote {
+            return remote.clone();
+        }
         let dir = self.cwd();
         let dir_name = dir
             .file_name()
@@ -477,6 +492,9 @@ impl TerminalView {
     pub fn process_label(&self) -> String {
         match self.agent {
             Some(agent) => agent.label().to_lowercase(),
+            // A connection to another machine is `ssh`, whichever of the
+            // programs that keep it up is in front here.
+            None if self.remote.is_some() => "ssh".to_string(),
             None => self.process_name.clone(),
         }
     }
@@ -1280,8 +1298,20 @@ impl TerminalView {
                     target,
                 }
             }
-            None => links::find_link_at(&chars, index, &self.link_bases(), &links::fs_probe)?,
+            None => {
+                // Nothing another machine prints is looked for on this one.
+                let probe: links::Probe = if self.remote.is_some() {
+                    &|_| None
+                } else {
+                    &links::fs_probe
+                };
+                links::find_link_at(&chars, index, &self.link_bases(), probe)?
+            }
         };
+        // A path there is not a path here, however it was written.
+        if self.remote.is_some() && matches!(link.target, LinkTarget::File { .. }) {
+            return None;
+        }
 
         let mut spans: Vec<(i32, Range<usize>)> = Vec::new();
         for &(line, column) in &positions[link.range.clone()] {

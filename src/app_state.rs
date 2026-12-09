@@ -9,6 +9,7 @@ use gpui::{AnyWindowHandle, Global};
 use serde::{Deserialize, Serialize};
 
 use crate::sessions::{now_secs, Agent};
+use crate::ssh::SshTarget;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedChat {
@@ -163,6 +164,24 @@ impl WorkspaceRecord {
     }
 }
 
+/// What a window is on: a folder on this machine, or a machine reached
+/// over SSH.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Place {
+    Folder(PathBuf),
+    Ssh(SshTarget),
+}
+
+/// A machine reached over SSH that has had a window of its own.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HostRecord {
+    pub target: SshTarget,
+    /// Seconds since the Unix epoch.
+    pub last_opened: u64,
+    #[serde(default)]
+    pub layout: Option<SavedLayout>,
+}
+
 /// The chats the user has marked, by chat id. They apply in every window.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChatMarks {
@@ -209,6 +228,14 @@ pub struct AppState {
     /// Workspaces whose windows are open, reopened on the next launch.
     #[serde(default)]
     pub open: Vec<PathBuf>,
+    /// Machines reached over SSH that have had a window. They are kept
+    /// apart from `workspaces`, which builds from before them read as
+    /// folders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<HostRecord>,
+    /// The machines whose windows are open, reopened on the next launch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_hosts: Vec<SshTarget>,
     /// The single folder remembered by early versions.
     #[serde(default, skip_serializing)]
     root: Option<PathBuf>,
@@ -226,6 +253,9 @@ impl AppState {
                 });
             }
         }
+        // A machine with nowhere to connect to could not be reopened.
+        state.hosts.retain(|host| host.target.is_valid());
+        state.open_hosts.retain(SshTarget::is_valid);
         state
     }
 
@@ -240,11 +270,30 @@ impl AppState {
         recent
     }
 
-    pub fn layout_for(&self, root: &Path) -> Option<SavedLayout> {
-        self.workspaces
-            .iter()
-            .find(|record| record.root == root)
-            .and_then(|record| record.layout.clone())
+    /// Machines that have had a window, most recently opened first.
+    pub fn recent_hosts(&self) -> Vec<HostRecord> {
+        let mut recent = self.hosts.clone();
+        recent.sort_by(|a, b| {
+            b.last_opened
+                .cmp(&a.last_opened)
+                .then_with(|| a.target.command().cmp(&b.target.command()))
+        });
+        recent
+    }
+
+    pub fn layout_for(&self, place: &Place) -> Option<SavedLayout> {
+        match place {
+            Place::Folder(root) => self
+                .workspaces
+                .iter()
+                .find(|record| record.root == *root)
+                .and_then(|record| record.layout.clone()),
+            Place::Ssh(target) => self
+                .hosts
+                .iter()
+                .find(|record| record.target == *target)
+                .and_then(|record| record.layout.clone()),
+        }
     }
 
     fn record_mut(&mut self, root: &Path) -> &mut WorkspaceRecord {
@@ -262,30 +311,86 @@ impl AppState {
         &mut self.workspaces[index]
     }
 
-    fn mark_opened(&mut self, root: &Path, now: u64) {
-        self.record_mut(root).last_opened = now;
-        if !self.open.iter().any(|open| open == root) {
-            self.open.push(root.to_path_buf());
+    /// What had a window open, folders first, leaving out the folders
+    /// `exists` says are gone.
+    fn reopen_list(&self, exists: impl Fn(&Path) -> bool) -> Vec<Place> {
+        let folders = self.open.iter().filter(|root| exists(root));
+        folders
+            .cloned()
+            .map(Place::Folder)
+            .chain(self.open_hosts.iter().cloned().map(Place::Ssh))
+            .collect()
+    }
+
+    fn host_mut(&mut self, target: &SshTarget) -> &mut HostRecord {
+        let index = match self.hosts.iter().position(|r| r.target == *target) {
+            Some(index) => index,
+            None => {
+                self.hosts.push(HostRecord {
+                    target: target.clone(),
+                    last_opened: 0,
+                    layout: None,
+                });
+                self.hosts.len() - 1
+            }
+        };
+        &mut self.hosts[index]
+    }
+
+    /// When `place` was last opened and how it was laid out, starting a
+    /// record of it if there is none.
+    fn memory_mut(&mut self, place: &Place) -> (&mut u64, &mut Option<SavedLayout>) {
+        match place {
+            Place::Folder(root) => {
+                let record = self.record_mut(root);
+                (&mut record.last_opened, &mut record.layout)
+            }
+            Place::Ssh(target) => {
+                let record = self.host_mut(target);
+                (&mut record.last_opened, &mut record.layout)
+            }
         }
     }
 
-    fn mark_closed(&mut self, root: &Path) {
-        self.open.retain(|open| open != root);
+    fn mark_opened(&mut self, place: &Place, now: u64) {
+        *self.memory_mut(place).0 = now;
+        match place {
+            Place::Folder(root) => {
+                if !self.open.contains(root) {
+                    self.open.push(root.clone());
+                }
+            }
+            Place::Ssh(target) => {
+                if !self.open_hosts.contains(target) {
+                    self.open_hosts.push(target.clone());
+                }
+            }
+        }
+    }
+
+    fn mark_closed(&mut self, place: &Place) {
+        match place {
+            Place::Folder(root) => self.open.retain(|open| open != root),
+            Place::Ssh(target) => self.open_hosts.retain(|open| open != target),
+        }
     }
 
     /// Returns true when the stored layout actually changed.
-    fn set_layout(&mut self, root: &Path, layout: SavedLayout) -> bool {
-        let record = self.record_mut(root);
-        if record.layout.as_ref() == Some(&layout) {
+    fn set_layout(&mut self, place: &Place, layout: SavedLayout) -> bool {
+        let saved = self.memory_mut(place).1;
+        if saved.as_ref() == Some(&layout) {
             return false;
         }
-        record.layout = Some(layout);
+        *saved = Some(layout);
         true
     }
 
-    fn forget(&mut self, root: &Path) {
-        self.workspaces.retain(|record| record.root != root);
-        self.open.retain(|open| open != root);
+    fn forget(&mut self, place: &Place) {
+        match place {
+            Place::Folder(root) => self.workspaces.retain(|record| record.root != *root),
+            Place::Ssh(target) => self.hosts.retain(|record| record.target != *target),
+        }
+        self.mark_closed(place);
     }
 }
 
@@ -293,7 +398,7 @@ impl AppState {
 pub struct Store {
     state: AppState,
     path: Option<PathBuf>,
-    windows: HashMap<PathBuf, AnyWindowHandle>,
+    windows: HashMap<Place, AnyWindowHandle>,
 }
 
 impl Global for Store {}
@@ -391,45 +496,46 @@ impl Store {
         }
     }
 
-    /// Workspaces that were open when the app last ran and still exist.
-    pub fn reopen_list(&self) -> Vec<PathBuf> {
-        self.state
-            .open
-            .iter()
-            .filter(|root| root.is_dir())
-            .cloned()
-            .collect()
+    /// Machines that have had a window, most recently opened first.
+    pub fn recent_hosts(&self) -> Vec<HostRecord> {
+        self.state.recent_hosts()
     }
 
-    pub fn layout_for(&self, root: &Path) -> Option<SavedLayout> {
-        self.state.layout_for(root)
+    /// What was open when the app last ran: the folders that still exist,
+    /// then the machines.
+    pub fn reopen_list(&self) -> Vec<Place> {
+        self.state.reopen_list(|root| root.is_dir())
     }
 
-    pub fn window_for(&self, root: &Path) -> Option<AnyWindowHandle> {
-        self.windows.get(root).copied()
+    pub fn layout_for(&self, place: &Place) -> Option<SavedLayout> {
+        self.state.layout_for(place)
     }
 
-    pub fn workspace_opened(&mut self, root: &Path, window: AnyWindowHandle) {
-        self.windows.insert(root.to_path_buf(), window);
-        self.state.mark_opened(root, now_secs());
+    pub fn window_for(&self, place: &Place) -> Option<AnyWindowHandle> {
+        self.windows.get(place).copied()
+    }
+
+    pub fn workspace_opened(&mut self, place: &Place, window: AnyWindowHandle) {
+        self.windows.insert(place.clone(), window);
+        self.state.mark_opened(place, now_secs());
         self.save();
     }
 
     /// The user closed this workspace's window.
-    pub fn workspace_closed(&mut self, root: &Path) {
-        self.windows.remove(root);
-        self.state.mark_closed(root);
+    pub fn workspace_closed(&mut self, place: &Place) {
+        self.windows.remove(place);
+        self.state.mark_closed(place);
         self.save();
     }
 
-    pub fn save_layout(&mut self, root: &Path, layout: SavedLayout) {
-        if self.state.set_layout(root, layout) {
+    pub fn save_layout(&mut self, place: &Place, layout: SavedLayout) {
+        if self.state.set_layout(place, layout) {
             self.save();
         }
     }
 
-    pub fn forget(&mut self, root: &Path) {
-        self.state.forget(root);
+    pub fn forget(&mut self, place: &Place) {
+        self.state.forget(place);
         self.save();
     }
 }
@@ -516,13 +622,21 @@ mod tests {
         }
     }
 
+    fn folder(path: &str) -> Place {
+        Place::Folder(path.into())
+    }
+
+    fn machine(text: &str) -> Place {
+        Place::Ssh(SshTarget::parse(text).expect("a machine"))
+    }
+
     #[test]
     fn layouts_survive_a_round_trip() {
         let mut state = AppState::default();
-        state.mark_opened(Path::new("/work/app"), 10);
-        assert!(state.set_layout(Path::new("/work/app"), layout()));
+        state.mark_opened(&folder("/work/app"), 10);
+        assert!(state.set_layout(&folder("/work/app"), layout()));
         assert!(
-            !state.set_layout(Path::new("/work/app"), layout()),
+            !state.set_layout(&folder("/work/app"), layout()),
             "unchanged"
         );
         state.theme = Some("Nord".into());
@@ -543,7 +657,7 @@ mod tests {
         assert_eq!(restored, state);
         assert!(restored.chats.pinned.contains("abc"));
         assert_eq!(restored.chats.bookmarked.len(), 1);
-        assert_eq!(restored.layout_for(Path::new("/work/app")), Some(layout()));
+        assert_eq!(restored.layout_for(&folder("/work/app")), Some(layout()));
         // Files in the viewer count, as do those an older layout kept
         // among the panes.
         assert_eq!(layout().counts(), (3, 3));
@@ -552,20 +666,69 @@ mod tests {
     #[test]
     fn recents_are_newest_first_and_track_open_windows() {
         let mut state = AppState::default();
-        state.mark_opened(Path::new("/a"), 5);
-        state.mark_opened(Path::new("/b"), 9);
-        state.mark_opened(Path::new("/a"), 12);
+        state.mark_opened(&folder("/a"), 5);
+        state.mark_opened(&folder("/b"), 9);
+        state.mark_opened(&folder("/a"), 12);
         let names: Vec<String> = state.recent().iter().map(|r| r.name()).collect();
         assert_eq!(names, vec!["a", "b"]);
         assert_eq!(state.open, vec![PathBuf::from("/a"), PathBuf::from("/b")]);
 
-        state.mark_closed(Path::new("/a"));
+        state.mark_closed(&folder("/a"));
         assert_eq!(state.open, vec![PathBuf::from("/b")]);
         assert_eq!(state.workspaces.len(), 2, "closing keeps the record");
 
-        state.forget(Path::new("/b"));
+        state.forget(&folder("/b"));
         assert!(state.open.is_empty());
         assert_eq!(state.workspaces.len(), 1);
+    }
+
+    #[test]
+    fn machines_are_remembered_beside_folders() {
+        let mut state = AppState::default();
+        state.mark_opened(&folder("/a"), 5);
+        state.mark_opened(&machine("render-dev"), 7);
+        state.mark_opened(&machine("-p 2222 me@10.0.0.5"), 9);
+        state.mark_opened(&machine("render-dev"), 11);
+        assert!(state.set_layout(&machine("render-dev"), layout()));
+        assert!(!state.set_layout(&machine("render-dev"), layout()));
+        // A machine's window is its own, whatever folders are open.
+        assert_eq!(state.workspaces.len(), 1);
+        assert_eq!(state.layout_for(&folder("/a")), None);
+        let commands: Vec<String> = state
+            .recent_hosts()
+            .iter()
+            .map(|record| record.target.command())
+            .collect();
+        assert_eq!(commands, ["ssh render-dev", "ssh -p 2222 me@10.0.0.5"]);
+
+        let restored = AppState::parse(&serde_json::to_vec(&state).unwrap());
+        assert_eq!(restored, state);
+        assert_eq!(restored.layout_for(&machine("render-dev")), Some(layout()));
+        // What was open comes back, but for folders that have gone.
+        assert_eq!(
+            restored.reopen_list(|_| true),
+            [folder("/a"), machine("render-dev"), machine("-p 2222 me@10.0.0.5")]
+        );
+        assert_eq!(restored.reopen_list(|_| false).len(), 2);
+
+        state.mark_closed(&machine("render-dev"));
+        assert_eq!(state.reopen_list(|_| true).len(), 2);
+        assert_eq!(state.hosts.len(), 2, "closing keeps the record");
+        state.forget(&machine("-p 2222 me@10.0.0.5"));
+        assert_eq!(state.reopen_list(|_| true), [folder("/a")]);
+        assert_eq!(state.hosts.len(), 1);
+
+        // A state with no machines is written as it was before them, and a
+        // saved machine with nowhere to connect to is dropped.
+        let plain = serde_json::to_string(&AppState::default()).unwrap();
+        assert!(!plain.contains("hosts"), "{plain}");
+        let state = AppState::parse(
+            br#"{"hosts": [{"target": ["-p", "22"], "last_opened": 1},
+                           {"target": ["box"], "last_opened": 2}],
+                 "open_hosts": [["-v"], ["box"]]}"#,
+        );
+        assert_eq!(state.reopen_list(|_| true), [machine("box")]);
+        assert_eq!(state.hosts.len(), 1);
     }
 
     #[test]
@@ -581,7 +744,7 @@ mod tests {
                 "collapsed": [false, false, false],
                 "tree": {"kind": "pane", "tabs": [], "active": 0}, "active_pane": 0}}]}"#,
         );
-        let layout = state.layout_for(Path::new("/a")).expect("layout");
+        let layout = state.layout_for(&folder("/a")).expect("layout");
         assert_eq!(layout.files_share, 0.5);
         // ... and one saved before the file viewer: no files in it, and it
         // takes its usual third.

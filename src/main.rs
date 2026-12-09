@@ -29,6 +29,7 @@ mod session_list;
 mod scrollbar;
 mod search_log;
 mod sessions;
+mod ssh;
 mod summary_panel;
 mod tab_summary;
 mod terminal;
@@ -344,8 +345,8 @@ fn main() {
                 windows::open_workspace_window(&root, cx);
             }
         } else if !reopen.is_empty() {
-            for root in reopen {
-                windows::open_workspace_window(&root, cx);
+            for place in reopen {
+                windows::open_window(place, cx);
             }
         } else {
             windows::open_home_window(cx);

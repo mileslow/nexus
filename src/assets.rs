@@ -81,6 +81,12 @@ const ICONS: &[(&str, &str)] = &[
             r#"<rect x="1.6" y="2.6" width="12.8" height="10.8" rx="1.6"/><path d="M4.4 6.2 6.6 8l-2.2 1.8M8.4 10h3"/>"#
         ),
     ),
+    (
+        "server",
+        icon_svg!(
+            r#"<rect x="1.8" y="2.4" width="12.4" height="4.6" rx="1.4"/><rect x="1.8" y="9" width="12.4" height="4.6" rx="1.4"/><path d="M4.6 4.7h.01M4.6 11.3h.01"/>"#
+        ),
+    ),
     ("plus", icon_svg!(r#"<path d="M8 3v10M3 8h10"/>"#)),
     ("close", icon_svg!(r#"<path d="M4 4l8 8M12 4l-8 8"/>"#)),
     (

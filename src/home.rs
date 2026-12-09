@@ -1,17 +1,19 @@
-//! The home view: pick a folder or a remembered workspace to enter.
+//! The home view: pick a folder or a remembered workspace to enter, or a
+//! machine to reach over SSH.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use gpui::{
-    div, img, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, FontWeight,
-    PathPromptOptions, SharedString, Window, WindowControlArea,
+    div, img, prelude::*, px, AnyElement, App, Context, Entity, FocusHandle, Focusable,
+    FontWeight, PathPromptOptions, ScrollHandle, SharedString, Window, WindowControlArea,
 };
 
-use crate::app_state::{Store, WorkspaceRecord};
+use crate::app_state::{HostRecord, Place, SavedLayout, Store, WorkspaceRecord};
 use crate::assets::{icon, logo};
 use crate::chrome::{self, AppMenu};
 use crate::platform::{home_dir, keys};
 use crate::sessions::{format_age, now_secs};
+use crate::ssh::{self, ConfigHost, SshTarget};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
 use crate::theme_picker::ThemePicker;
@@ -24,7 +26,42 @@ pub struct Home {
     theme_picker: Entity<ThemePicker>,
     update_badge: Entity<UpdateBadge>,
     app_menu: Entity<AppMenu>,
+    /// The row the arrow keys are on, counting the workspaces and then the
+    /// machines.
     highlighted: usize,
+    /// The hosts named in the SSH configuration, read again each time the
+    /// window comes forward.
+    config_hosts: Vec<ConfigHost>,
+    scroll: ScrollHandle,
+    /// Which way the highlight last moved, until the row it reached has
+    /// been scrolled into view.
+    reveal: Option<isize>,
+}
+
+/// A machine the home view offers to connect to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostRow {
+    pub target: SshTarget,
+    /// Where its name leads, when the SSH configuration says.
+    pub address: Option<String>,
+    /// When it last had a window and how that was laid out, if it has.
+    pub record: Option<HostRecord>,
+    /// Whether it is what was typed, rather than a machine listed already.
+    pub typed: bool,
+}
+
+/// What one row of the list shows, and what picking it opens.
+struct Row {
+    glyph: &'static str,
+    name: SharedString,
+    /// Where it is: a folder's path, a machine's address.
+    place_text: SharedString,
+    details: SharedString,
+    place: Place,
+    /// A folder that has gone cannot be entered.
+    available: bool,
+    /// Whether it is remembered, and so can be forgotten.
+    remembered: bool,
 }
 
 impl Focusable for Home {
@@ -60,9 +97,76 @@ pub fn filter_workspaces(records: Vec<WorkspaceRecord>, query: &str) -> Vec<Work
         .collect()
 }
 
+/// The machines to list for what is typed: those that have had a window
+/// (`recent`, newest first), then the others in the SSH configuration, each
+/// kept if its command or address contains every search term. Last comes
+/// what was typed itself, when that names a machine not listed: always when
+/// it can only be meant as one, and otherwise only when it could be a
+/// machine's name and there is `nothing_else` for it to have found.
+pub fn host_rows(
+    recent: Vec<HostRecord>,
+    config: &[ConfigHost],
+    query: &str,
+    nothing_else: bool,
+) -> Vec<HostRow> {
+    let address_of = |target: &SshTarget| {
+        config
+            .iter()
+            .find(|host| target.is_bare() && host.name == target.destination())
+            .and_then(ConfigHost::address)
+    };
+    let mut rows: Vec<HostRow> = recent
+        .into_iter()
+        .map(|record| HostRow {
+            target: record.target.clone(),
+            address: address_of(&record.target),
+            record: Some(record),
+            typed: false,
+        })
+        .collect();
+    for host in config {
+        let Some(target) = SshTarget::host(&host.name) else {
+            continue;
+        };
+        if !rows.iter().any(|row| row.target == target) {
+            rows.push(HostRow {
+                target,
+                address: host.address(),
+                record: None,
+                typed: false,
+            });
+        }
+    }
+
+    let lowered = query.to_lowercase();
+    let terms: Vec<&str> = lowered.split_whitespace().collect();
+    rows.retain(|row| {
+        let mut haystack = row.target.command().to_lowercase();
+        if let Some(address) = &row.address {
+            haystack.push(' ');
+            haystack.push_str(&address.to_lowercase());
+        }
+        terms.iter().all(|term| haystack.contains(term))
+    });
+
+    let meant = ssh::names_a_machine(query)
+        || (nothing_else && rows.is_empty() && ssh::looks_like_a_host(query));
+    if let Some(target) = SshTarget::parse(query).filter(|_| meant) {
+        if !rows.iter().any(|row| row.target == target) {
+            rows.push(HostRow {
+                target,
+                address: None,
+                record: None,
+                typed: true,
+            });
+        }
+    }
+    rows
+}
+
 /// "2 terminals · 1 file", or nothing when no layout is remembered.
-pub fn layout_summary(record: &WorkspaceRecord) -> Option<String> {
-    let (terminals, files) = record.layout.as_ref()?.counts();
+pub fn layout_summary(layout: Option<&SavedLayout>) -> Option<String> {
+    let (terminals, files) = layout?.counts();
     let plural = |count: usize, noun: &str| match count {
         1 => format!("1 {noun}"),
         count => format!("{count} {noun}s"),
@@ -79,18 +183,29 @@ pub fn layout_summary(record: &WorkspaceRecord) -> Option<String> {
 
 impl Home {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::new("Search workspaces", cx));
+        let search = cx.new(|cx| {
+            TextInput::new("Search workspaces and SSH hosts, or type user@host", cx)
+        });
         cx.subscribe_in(
             &search,
             window,
             |this, _, event: &TextInputEvent, window, cx| match event {
                 TextInputEvent::Changed => {
                     this.highlighted = 0;
+                    // What was found is read from the top.
+                    this.reveal = Some(-1);
                     cx.notify();
                 }
                 TextInputEvent::Submit => {
-                    if let Some(record) = this.visible(cx).get(this.highlighted) {
-                        this.enter(record.root.clone(), window, cx);
+                    let (folders, hosts) = this.entries(cx);
+                    let place = match folders.get(this.highlighted) {
+                        Some(record) => Some(Place::Folder(record.root.clone())),
+                        None => hosts
+                            .get(this.highlighted - folders.len())
+                            .map(|host| Place::Ssh(host.target.clone())),
+                    };
+                    if let Some(place) = place {
+                        this.enter(place, window, cx);
                     }
                 }
                 TextInputEvent::Cancel => this.search.update(cx, |search, cx| search.clear(cx)),
@@ -101,6 +216,15 @@ impl Home {
         .detach();
         // Another window opening or closing a workspace changes this list.
         cx.observe_global::<Store>(|_, cx| cx.notify()).detach();
+        // The SSH configuration may have been edited while the window was
+        // behind another.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.config_hosts = ssh::config_hosts();
+                cx.notify();
+            }
+        })
+        .detach();
 
         window.set_window_title("Nexus");
         window.focus(&search.focus_handle(cx));
@@ -110,30 +234,44 @@ impl Home {
             update_badge: cx.new(UpdateBadge::new),
             app_menu: cx.new(|_| AppMenu::new()),
             highlighted: 0,
+            config_hosts: ssh::config_hosts(),
+            scroll: ScrollHandle::new(),
+            reveal: None,
         }
     }
 
-    fn visible(&self, cx: &App) -> Vec<WorkspaceRecord> {
-        filter_workspaces(cx.global::<Store>().recent(), self.search.read(cx).text())
+    /// What the list shows for what is typed: the workspaces, then the
+    /// machines.
+    fn entries(&self, cx: &App) -> (Vec<WorkspaceRecord>, Vec<HostRow>) {
+        let store = cx.global::<Store>();
+        let query = self.search.read(cx).text();
+        let folders = filter_workspaces(store.recent(), query);
+        let hosts = host_rows(
+            store.recent_hosts(),
+            &self.config_hosts,
+            query,
+            folders.is_empty(),
+        );
+        (folders, hosts)
     }
 
     fn move_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let count = self.visible(cx).len() as isize;
+        let (folders, hosts) = self.entries(cx);
+        let count = (folders.len() + hosts.len()) as isize;
         if count > 0 {
             self.highlighted = (self.highlighted as isize + delta).clamp(0, count - 1) as usize;
+            self.reveal = Some(delta);
             cx.notify();
         }
     }
 
-    fn enter(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if !root.is_dir() {
+    fn enter(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(&place, Place::Folder(root) if !root.is_dir()) {
             return;
         }
         // Replacing the window's root drops this view, so do it after the
         // current update finishes.
-        window.defer(cx, move |window, cx| {
-            windows::enter_workspace(&root, window, cx)
-        });
+        window.defer(cx, move |window, cx| windows::enter(place, window, cx));
     }
 
     fn open_folder(&mut self, _: &OpenFolder, window: &mut Window, cx: &mut Context<Self>) {
@@ -146,40 +284,85 @@ impl Home {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = paths.await {
                 if let Some(path) = paths.into_iter().next() {
-                    let _ = this.update_in(cx, |this, window, cx| this.enter(path, window, cx));
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.enter(Place::Folder(path), window, cx)
+                    });
                 }
             }
         })
         .detach();
     }
 
-    fn render_row(
-        &self,
-        index: usize,
-        record: &WorkspaceRecord,
-        now: u64,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let exists = record.root.is_dir();
-        let is_open = cx.global::<Store>().window_for(&record.root).is_some();
-        let name: SharedString = record.name().into();
-        let path: SharedString = display_path(&record.root).into();
+    /// How long ago something was opened, as the rows say it.
+    fn opened_ago(last_opened: u64, now: u64) -> Option<String> {
+        (last_opened > 0).then(|| match format_age(last_opened, now).as_str() {
+            "now" => "just now".to_string(),
+            age => format!("{age} ago"),
+        })
+    }
+
+    fn folder_row(record: &WorkspaceRecord, now: u64, cx: &App) -> Row {
+        let place = Place::Folder(record.root.clone());
+        let available = record.root.is_dir();
         let mut details = Vec::new();
-        if !exists {
+        if !available {
             details.push("folder missing".to_string());
-        } else if is_open {
+        } else if cx.global::<Store>().window_for(&place).is_some() {
             details.push("open".to_string());
         }
-        details.extend(layout_summary(record));
-        if record.last_opened > 0 {
-            details.push(match format_age(record.last_opened, now).as_str() {
-                "now" => "just now".to_string(),
-                age => format!("{age} ago"),
-            });
+        details.extend(layout_summary(record.layout.as_ref()));
+        details.extend(Self::opened_ago(record.last_opened, now));
+        Row {
+            glyph: "folder",
+            name: record.name().into(),
+            place_text: display_path(&record.root).into(),
+            details: details.join(" · ").into(),
+            place,
+            available,
+            remembered: true,
         }
-        let details: SharedString = details.join(" · ").into();
-        let enter_root = record.root.clone();
-        let forget_root = record.root.clone();
+    }
+
+    fn host_row(host: &HostRow, now: u64, cx: &App) -> Row {
+        let place = Place::Ssh(host.target.clone());
+        let mut details = Vec::new();
+        if cx.global::<Store>().window_for(&place).is_some() {
+            details.push("open".to_string());
+        }
+        if let Some(record) = &host.record {
+            details.extend(layout_summary(record.layout.as_ref()));
+            details.extend(Self::opened_ago(record.last_opened, now));
+        }
+        if host.typed {
+            details.push("connect".to_string());
+        }
+        Row {
+            glyph: "server",
+            name: host.target.destination().to_string().into(),
+            // Where the name leads, or failing that what will be run.
+            place_text: host
+                .address
+                .clone()
+                .unwrap_or_else(|| host.target.command())
+                .into(),
+            details: details.join(" · ").into(),
+            place,
+            available: true,
+            remembered: host.record.is_some(),
+        }
+    }
+
+    fn render_row(&self, index: usize, row: Row, cx: &mut Context<Self>) -> AnyElement {
+        let Row {
+            glyph,
+            name,
+            place_text: path,
+            details,
+            place,
+            available: exists,
+            remembered,
+        } = row;
+        let forget_place = place.clone();
 
         div()
             .id(("workspace", index))
@@ -195,7 +378,7 @@ impl Home {
             .when(index == self.highlighted, |row| row.bg(theme::bg_hover()))
             .hover(|style| style.bg(theme::bg_hover()))
             .child(icon(
-                "folder",
+                glyph,
                 px(16.),
                 if exists {
                     theme::accent()
@@ -246,38 +429,99 @@ impl Home {
                     .justify_center()
                     .rounded(px(4.))
                     .invisible()
-                    .group_hover("workspace-row", |style| style.visible())
-                    .hover(|style| style.bg(theme::bg_active()))
-                    .child(icon("close", px(11.), theme::text_muted()))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.stop_propagation();
-                        cx.update_global::<Store, _>(|store, _| store.forget(&forget_root));
-                    })),
+                    // Only what is remembered can be forgotten.
+                    .when(remembered, |forget| {
+                        forget
+                            .group_hover("workspace-row", |style| style.visible())
+                            .hover(|style| style.bg(theme::bg_active()))
+                            .child(icon("close", px(11.), theme::text_muted()))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.update_global::<Store, _>(|store, _| {
+                                    store.forget(&forget_place)
+                                });
+                            }))
+                    }),
             )
             .on_click(
-                cx.listener(move |this, _, window, cx| this.enter(enter_root.clone(), window, cx)),
+                cx.listener(move |this, _, window, cx| this.enter(place.clone(), window, cx)),
             )
+            .into_any_element()
     }
 }
 
 impl Render for Home {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = now_secs();
-        let records = self.visible(cx);
-        self.highlighted = self.highlighted.min(records.len().saturating_sub(1));
-        let has_any = !cx.global::<Store>().recent().is_empty();
-        let rows: Vec<_> = records
-            .iter()
-            .enumerate()
-            .map(|(index, record)| self.render_row(index, record, now, cx).into_any_element())
-            .collect();
-        let empty_message = if !has_any {
-            Some("No workspaces yet. Open a folder to start one.")
-        } else if rows.is_empty() {
-            Some("No matching workspaces")
-        } else {
-            None
+        let (folders, hosts) = self.entries(cx);
+        let count = folders.len() + hosts.len();
+        self.highlighted = self.highlighted.min(count.saturating_sub(1));
+        let searching = !self.search.read(cx).text().trim().is_empty();
+        let message = |text: &'static str| {
+            div()
+                .flex_none()
+                .p(px(12.))
+                .text_color(theme::text_faint())
+                .child(text)
+                .into_any_element()
         };
+
+        // The workspaces, then the machines under a heading of their own.
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(count + 2);
+        // Where in `rows` the highlighted row is, to scroll to, and what
+        // heads it when it is the first row of the list or of the machines.
+        let mut highlighted_at = None;
+        let mut heading_at = None;
+        if self.highlighted == 0 {
+            heading_at = Some(0);
+        }
+        if folders.is_empty() && !searching {
+            rows.push(message("No workspaces yet. Open a folder to start one."));
+        }
+        for (index, record) in folders.iter().enumerate() {
+            if index == self.highlighted {
+                highlighted_at = Some(rows.len());
+            }
+            rows.push(self.render_row(index, Self::folder_row(record, now, cx), cx));
+        }
+        if !hosts.is_empty() {
+            rows.push(
+                div()
+                    .flex_none()
+                    .px(px(12.))
+                    .pt(px(14.))
+                    .pb(px(4.))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_muted())
+                    .child("SSH")
+                    .into_any_element(),
+            );
+            if self.highlighted == folders.len() && heading_at.is_none() {
+                heading_at = Some(rows.len() - 1);
+            }
+        }
+        for (index, host) in hosts.iter().enumerate() {
+            let index = folders.len() + index;
+            if index == self.highlighted {
+                highlighted_at = Some(rows.len());
+            }
+            rows.push(self.render_row(index, Self::host_row(host, now, cx), cx));
+        }
+        if count == 0 && searching {
+            rows.push(message("No matching workspaces or SSH hosts"));
+        }
+        if let Some(delta) = self.reveal.take() {
+            // Coming up to a row brings its heading into view with it.
+            let target = if delta < 0 {
+                heading_at.or(highlighted_at)
+            } else {
+                highlighted_at
+            };
+            if let Some(row) = target {
+                self.scroll.scroll_to_item(row);
+            }
+        }
 
         div()
             .id("home")
@@ -353,7 +597,8 @@ impl Render for Home {
                                         )
                                         .child(
                                             div().text_color(theme::text_muted()).child(
-                                                "Pick a workspace to enter, or open a folder.",
+                                                "Pick a workspace to enter, open a folder, \
+                                                 or connect to a machine over SSH.",
                                             ),
                                         ),
                                 ),
@@ -379,18 +624,11 @@ impl Render for Home {
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_y_scroll()
+                                .track_scroll(&self.scroll)
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
-                                .children(rows)
-                                .when_some(empty_message, |list, message| {
-                                    list.child(
-                                        div()
-                                            .p(px(12.))
-                                            .text_color(theme::text_faint())
-                                            .child(message),
-                                    )
-                                }),
+                                .children(rows),
                         )
                         .child(
                             div()
@@ -471,9 +709,10 @@ mod tests {
 
     #[test]
     fn summarizes_a_remembered_layout() {
-        assert_eq!(layout_summary(&record("/a", vec![])), None);
+        assert_eq!(layout_summary(None), None);
+        assert_eq!(layout_summary(record("/a", vec![]).layout.as_ref()), None);
         assert_eq!(
-            layout_summary(&record("/a", vec![terminal()])).as_deref(),
+            layout_summary(record("/a", vec![terminal()]).layout.as_ref()).as_deref(),
             Some("1 terminal")
         );
         let tabs = vec![
@@ -486,9 +725,90 @@ mod tests {
             },
         ];
         assert_eq!(
-            layout_summary(&record("/a", tabs)).as_deref(),
+            layout_summary(record("/a", tabs).layout.as_ref()).as_deref(),
             Some("2 terminals · 1 file")
         );
+    }
+
+    fn config() -> Vec<ConfigHost> {
+        let host = |name: &str, user: Option<&str>, hostname: Option<&str>| ConfigHost {
+            name: name.into(),
+            user: user.map(str::to_owned),
+            hostname: hostname.map(str::to_owned),
+        };
+        vec![
+            host("render-dev", Some("ubuntu"), Some("ec2-3-140.amazonaws.com")),
+            host("bastion", None, None),
+            host("video-vm", Some("miles"), Some("10.128.0.7")),
+        ]
+    }
+
+    fn visited(text: &str, last_opened: u64) -> HostRecord {
+        HostRecord {
+            target: SshTarget::parse(text).unwrap(),
+            last_opened,
+            layout: None,
+        }
+    }
+
+    /// The rows as `destination` or `destination*` when it is what was typed.
+    fn listed(rows: &[HostRow]) -> Vec<String> {
+        rows.iter()
+            .map(|row| format!("{}{}", row.target.destination(), if row.typed { "*" } else { "" }))
+            .collect()
+    }
+
+    #[test]
+    fn machines_visited_come_before_the_rest_of_the_configuration() {
+        let recent = vec![visited("-p 2222 me@10.0.0.5", 9), visited("video-vm", 4)];
+        let rows = host_rows(recent.clone(), &config(), "", false);
+        assert_eq!(listed(&rows), ["me@10.0.0.5", "video-vm", "render-dev", "bastion"]);
+        // One from the configuration is listed once, with where it leads
+        // and when it was visited.
+        assert_eq!(rows[1].address.as_deref(), Some("miles@10.128.0.7"));
+        assert_eq!(rows[1].record, Some(recent[1].clone()));
+        assert_eq!(rows[0].address, None);
+        assert_eq!(rows[2].record, None);
+        assert_eq!(rows[3].address, None);
+        // With nothing visited and nothing configured there is nothing.
+        assert!(host_rows(Vec::new(), &[], "", true).is_empty());
+    }
+
+    #[test]
+    fn machines_are_searched_by_name_address_and_command() {
+        let recent = vec![visited("-p 2222 me@10.0.0.5", 9)];
+        let find = |query: &str| listed(&host_rows(recent.clone(), &config(), query, false));
+        assert_eq!(find("RENDER"), ["render-dev"]);
+        assert_eq!(find("amazonaws ubuntu"), ["render-dev"]);
+        assert_eq!(find("10."), ["me@10.0.0.5", "video-vm"]);
+        assert_eq!(find("2222"), ["me@10.0.0.5"]);
+        // Typing the command finds them as well as typing the name.
+        assert_eq!(find("ssh bastion"), ["bastion"]);
+        assert!(find("zzz yyy").is_empty());
+    }
+
+    #[test]
+    fn what_is_typed_can_be_connected_to() {
+        let find = |query: &str, nothing_else: bool| {
+            listed(&host_rows(Vec::new(), &config(), query, nothing_else))
+        };
+        // A destination with its user, or a whole command, is offered
+        // whatever else was found.
+        assert_eq!(find("deploy@10.0.0.9", false), ["deploy@10.0.0.9*"]);
+        assert_eq!(find("ssh -p 2222 deploy@10.0.0.9", false), ["deploy@10.0.0.9*"]);
+        assert_eq!(find("ssh ren", false), ["render-dev", "ren*"]);
+        // Not when it is a machine listed already.
+        assert_eq!(find("ssh render-dev", false), ["render-dev"]);
+        assert_eq!(find("bastion", true), ["bastion"]);
+        // A bare word is taken as a search until nothing matches it.
+        assert_eq!(find("devbox", false), Vec::<String>::new());
+        assert_eq!(find("devbox", true), ["devbox*"]);
+        assert_eq!(find("10.1.2.3", true), ["10.1.2.3*"]);
+        assert_eq!(find("two words", true), Vec::<String>::new());
+        assert_eq!(find("ssh -p 2222", true), Vec::<String>::new());
+        let rows = host_rows(Vec::new(), &[], "ssh -i ~/k.pem ec2-user@box", false);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].typed && rows[0].record.is_none());
     }
 
     #[test]

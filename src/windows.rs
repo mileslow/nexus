@@ -6,7 +6,7 @@ use gpui::{
     point, prelude::*, px, size, App, Bounds, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 
-use crate::app_state::Store;
+use crate::app_state::{Place, Store};
 use crate::home::Home;
 use crate::workspace::Workspace;
 
@@ -59,9 +59,9 @@ pub fn open_home_window(cx: &mut App) {
     activate_app(cx);
 }
 
-/// Brings the window already showing `root` to the front, if there is one.
-fn focus_existing(root: &Path, cx: &mut App) -> bool {
-    let Some(handle) = cx.global::<Store>().window_for(root) else {
+/// Brings the window already showing `place` to the front, if there is one.
+fn focus_existing(place: &Place, cx: &mut App) -> bool {
+    let Some(handle) = cx.global::<Store>().window_for(place) else {
         return false;
     };
     handle
@@ -69,28 +69,43 @@ fn focus_existing(root: &Path, cx: &mut App) -> bool {
         .is_ok()
 }
 
+/// A folder goes by the one spelling every way of naming it shares.
+fn resolved(place: Place) -> Place {
+    match place {
+        Place::Folder(root) => Place::Folder(canonical(&root)),
+        machine => machine,
+    }
+}
+
 /// Opens `root` in its own window, or focuses the window that already has it.
 pub fn open_workspace_window(root: &Path, cx: &mut App) {
-    let root = canonical(root);
-    if focus_existing(&root, cx) {
+    open_window(Place::Folder(root.to_path_buf()), cx);
+}
+
+/// Opens `place`, a folder or a machine reached over SSH, in its own
+/// window, or focuses the window that already has it.
+pub fn open_window(place: Place, cx: &mut App) {
+    let place = resolved(place);
+    if focus_existing(&place, cx) {
         return;
     }
     let options = window_options(cx);
     if let Err(error) = cx.open_window(options, |window, cx| {
-        cx.new(|cx| Workspace::new(root.clone(), window, cx))
+        cx.new(|cx| Workspace::new(place.clone(), window, cx))
     }) {
         eprintln!("nexus: failed to open window: {error:#}");
     }
     activate_app(cx);
 }
 
-/// Turns the home window into the workspace for `root`. If another window
-/// already has that workspace, focuses it and closes this one instead.
-pub fn enter_workspace(root: &Path, window: &mut Window, cx: &mut App) {
-    let root = canonical(root);
-    if focus_existing(&root, cx) {
+/// Turns the home window into the workspace for `place`, a folder or a
+/// machine reached over SSH. If another window already has it, focuses
+/// that one and closes this one instead.
+pub fn enter(place: Place, window: &mut Window, cx: &mut App) {
+    let place = resolved(place);
+    if focus_existing(&place, cx) {
         window.remove_window();
         return;
     }
-    window.replace_root(cx, |window, cx| Workspace::new(root, window, cx));
+    window.replace_root(cx, |window, cx| Workspace::new(place, window, cx));
 }
