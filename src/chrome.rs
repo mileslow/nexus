@@ -2,11 +2,12 @@
 //! and close buttons, and a menu standing in for the Mac menu bar.
 
 use gpui::{
-    anchored, deferred, div, prelude::*, px, Action, Context, Corner, SharedString, Window,
+    anchored, deferred, div, prelude::*, Action, Context, Corner, SharedString, Window,
     WindowControlArea,
 };
 
 use crate::assets::icon;
+use crate::scale::{px, ResetZoom, ZoomIn, ZoomOut};
 use crate::theme;
 use crate::update::{self, Updater};
 use crate::workspace::{NewWindow, OpenFolder, SearchChats, SearchFiles, ToggleSidebar};
@@ -96,6 +97,10 @@ impl AppMenu {
             Entry::Run("Find…", "Ctrl+Shift+F", Box::new(crate::find::Find)),
             Entry::Run("Toggle Sidebar", "Ctrl+Shift+B", Box::new(ToggleSidebar)),
             Entry::Separator,
+            Entry::Run("Zoom In", "Ctrl+=", Box::new(ZoomIn)),
+            Entry::Run("Zoom Out", "Ctrl+-", Box::new(ZoomOut)),
+            Entry::Run("Actual Size", "Ctrl+0", Box::new(ResetZoom)),
+            Entry::Separator,
             Entry::CheckForUpdates,
             Entry::About,
         ]
@@ -168,7 +173,7 @@ impl Render for AppMenu {
                                 .border_color(theme::border_strong())
                                 .rounded(px(8.))
                                 .shadow_lg()
-                                .text_size(theme::UI_TEXT_SIZE)
+                                .text_size(theme::ui_text_size())
                                 .text_color(theme::text())
                                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)))
                                 .children(rows),

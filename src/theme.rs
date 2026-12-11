@@ -5,17 +5,37 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use gpui::{px, rgb, rgba, Hsla, Pixels, Rgba};
+use gpui::{rgb, rgba, Hsla, Pixels, Rgba};
+
+use crate::scale::px;
 
 pub const UI_FONT: &str = ".SystemUIFont";
 /// A monospaced font every copy of the system has.
 pub const MONO_FONT: &str = if cfg!(windows) { "Consolas" } else { "Menlo" };
 
-pub const UI_TEXT_SIZE: Pixels = px(12.5);
-pub const MONO_TEXT_SIZE: Pixels = px(12.5);
-pub const TITLEBAR_HEIGHT: Pixels = px(36.);
-pub const TAB_HEIGHT: Pixels = px(32.);
-pub const ROW_HEIGHT: Pixels = px(24.);
+// Metrics follow the app's scale (see `crate::scale`), so they are read as
+// views render rather than fixed.
+pub fn ui_text_size() -> Pixels {
+    px(12.5)
+}
+
+pub fn mono_text_size() -> Pixels {
+    px(12.5)
+}
+
+/// The title bar grows with the scale but never gets shorter than the
+/// system's window buttons, which keep their size and place.
+pub fn titlebar_height() -> Pixels {
+    px(36.).max(gpui::px(36.))
+}
+
+pub fn tab_height() -> Pixels {
+    px(32.)
+}
+
+pub fn row_height() -> Pixels {
+    px(24.)
+}
 
 /// How a theme colors source code: one of the bundled syntax themes, or its
 /// own set of colors.

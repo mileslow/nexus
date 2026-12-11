@@ -27,7 +27,7 @@ use alacritty_terminal::tty;
 use futures::channel::mpsc::{unbounded, UnboundedSender};
 use futures::StreamExt;
 use gpui::{
-    actions, div, prelude::*, px, App, Bounds, ClipboardItem, Context, Entity, EventEmitter,
+    actions, div, prelude::*, App, Bounds, ClipboardItem, Context, Entity, EventEmitter,
     ExternalPaths, FocusHandle, Focusable, KeyBinding, KeyDownEvent, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent,
     Size, Task, TouchPhase, Window,
@@ -37,6 +37,7 @@ use crate::file_tree::DraggedPath;
 use crate::find::{self, FindBar, FindEvent};
 use crate::links::{self, Link, LinkTarget};
 use crate::platform::keys;
+use crate::scale::px;
 use crate::sessions::{shell_quote, Agent};
 use crate::ssh::SshTarget;
 use crate::theme;

@@ -24,6 +24,7 @@ mod links;
 mod markdown;
 mod pane;
 mod platform;
+mod scale;
 mod selection;
 mod session_list;
 mod scrollbar;
@@ -53,8 +54,9 @@ use workspace::{
     CloseTab, NewChat, NewTerminal, NewWindow, NextPane, NextTab, OpenFolder, PrevPane,
     PrevTab, Quit, SearchChats, SearchFiles, ShowTabSummaries, SelectTerminal1, SelectTerminal2, SelectTerminal3, SelectTerminal4,
     SelectTerminal5, SelectTerminal6, SelectTerminal7, SelectTerminal8, SelectTerminal9, SplitDown,
-    SplitRight, ToggleSidebar, ZoomIn, ZoomOut, ResetZoom,
+    SplitRight, ToggleSidebar, ZoomTabIn, ZoomTabOut, ResetTabZoom,
 };
+use scale::{ResetZoom, ZoomIn, ZoomOut};
 
 actions!(
     nexus,
@@ -126,11 +128,17 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(keys("cmd-7", "alt-7"), SelectTerminal7, None),
         KeyBinding::new(keys("cmd-8", "alt-8"), SelectTerminal8, None),
         KeyBinding::new(keys("cmd-9", "alt-9"), SelectTerminal9, None),
-        // As in Windows Terminal, the plain Ctrl keys zoom there too.
+        // Everything in every window grows and shrinks together. As in
+        // Windows Terminal, the plain Ctrl keys zoom there too.
         KeyBinding::new(keys("cmd-=", "ctrl-="), ZoomIn, None),
         KeyBinding::new(keys("cmd-+", "ctrl-+"), ZoomIn, None),
         KeyBinding::new(keys("cmd--", "ctrl--"), ZoomOut, None),
         KeyBinding::new(keys("cmd-0", "ctrl-0"), ResetZoom, None),
+        // Only the tab showing in the focused pane.
+        KeyBinding::new(keys("alt-cmd-=", "alt-="), ZoomTabIn, None),
+        KeyBinding::new(keys("alt-cmd-+", "alt-+"), ZoomTabIn, None),
+        KeyBinding::new(keys("alt-cmd--", "alt--"), ZoomTabOut, None),
+        KeyBinding::new(keys("alt-cmd-0", "alt-0"), ResetTabZoom, None),
     ]);
     if cfg!(target_os = "macos") {
         cx.bind_keys([
@@ -197,6 +205,14 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Zoom In", ZoomIn),
                 MenuItem::action("Zoom Out", ZoomOut),
                 MenuItem::action("Actual Size", ResetZoom),
+                MenuItem::submenu(Menu {
+                    name: "Zoom Tab".into(),
+                    items: vec![
+                        MenuItem::action("Zoom In", ZoomTabIn),
+                        MenuItem::action("Zoom Out", ZoomTabOut),
+                        MenuItem::action("Actual Size", ResetTabZoom),
+                    ],
+                }),
                 MenuItem::separator(),
                 MenuItem::action("Next Tab", NextTab),
                 MenuItem::action("Previous Tab", PrevTab),
@@ -218,6 +234,7 @@ fn menus() -> Vec<Menu> {
 fn register_app_actions(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &NewWindow, cx| windows::open_home_window(cx));
+    scale::register_actions(cx);
     #[cfg(target_os = "macos")]
     {
         cx.on_action(|_: &About, _| platform::show_about_panel());
@@ -303,6 +320,9 @@ fn main() {
         let store = Store::load();
         if let Some(name) = store.theme() {
             theme::set_active_by_name(name);
+        }
+        if let Some(saved) = store.scale() {
+            scale::set(saved);
         }
         let reopen = store.reopen_list();
         cx.set_global(store);

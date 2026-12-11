@@ -4,12 +4,13 @@
 use std::ops::Range;
 
 use gpui::{
-    actions, div, prelude::*, px, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
+    actions, div, prelude::*, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     KeyBinding, MouseButton, SharedString, Window,
 };
 
 use crate::assets::icon;
 use crate::platform::keys;
+use crate::scale::px;
 use crate::text_input::{self, TextInput, TextInputEvent};
 use crate::theme;
 
@@ -251,7 +252,7 @@ impl Render for FindBar {
             .border_color(theme::border_strong())
             .shadow_lg()
             .font_family(theme::UI_FONT)
-            .text_size(theme::UI_TEXT_SIZE)
+            .text_size(theme::ui_text_size())
             .text_color(theme::text())
             .child(icon("search", px(13.), theme::text_faint()))
             .child(div().w(px(2.)).flex_none())

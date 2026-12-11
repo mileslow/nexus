@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, prelude::*, px, AnyElement, App, Bounds, ClickEvent, Context,
+    canvas, div, prelude::*, AnyElement, App, Bounds, ClickEvent, Context,
     DragMoveEvent, EmptyView, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
     MouseButton, MouseDownEvent, Pixels, Point, Rgba, SharedString, Subscription, WeakEntity,
     Window,
@@ -18,6 +18,7 @@ use crate::assets::icon;
 use crate::file_view::FileView;
 use crate::layout::Direction;
 use crate::links::LinkTarget;
+use crate::scale::{self, px};
 use crate::sessions::Agent;
 use crate::terminal::{Status, TerminalEvent, TerminalView};
 use crate::theme;
@@ -196,7 +197,9 @@ pub fn is_normal_zoom(zoom: f32) -> bool {
 const TAB_MIN_WIDTH: f32 = 72.;
 const TAB_MAX_WIDTH: f32 = 640.;
 
+/// Keeps a tab width, given at the normal size, within the range.
 pub fn clamp_tab_width(width: Pixels) -> Pixels {
+    use gpui::px;
     if f32::from(width).is_finite() {
         width.clamp(px(TAB_MIN_WIDTH), px(TAB_MAX_WIDTH))
     } else {
@@ -241,7 +244,7 @@ impl Render for TabPreview {
             .bg(theme::bg_active())
             .border_1()
             .border_color(theme::border_strong())
-            .text_size(theme::UI_TEXT_SIZE)
+            .text_size(theme::ui_text_size())
             .font_family(theme::UI_FONT)
             .text_color(theme::text())
             .shadow_md()
@@ -295,7 +298,8 @@ pub struct Pane {
     drop_zone: Option<DropZone>,
     /// Where the `+` was last drawn, so the new-tab menu can drop down from it.
     new_tab_button: Rc<Cell<Bounds<Pixels>>>,
-    /// Widths tabs were dragged to; a tab not here sizes itself to its title.
+    /// Widths tabs were dragged to, at the normal size (they are drawn at
+    /// the app's scale); a tab not here sizes itself to its title.
     tab_widths: HashMap<EntityId, Pixels>,
     /// Tabs, in this pane or any other, that show a pinned chat, as the
     /// workspace last worked out. They lead the strip, in the order they
@@ -792,7 +796,7 @@ impl Pane {
             .h_full()
             .map(|tab| match width {
                 // A tab dragged to a width keeps it; the strip scrolls.
-                Some(width) => tab.flex_none().w(width),
+                Some(width) => tab.flex_none().w(width * scale::get()),
                 // Others shrink to share the strip before it has to scroll.
                 None => tab.flex_shrink().min_w(px(96.)).max_w(px(230.)),
             })
@@ -924,7 +928,8 @@ impl Pane {
                             start
                         }
                     };
-                    let width = clamp_tab_width(start_width + (x - start_x));
+                    // Measured on screen; kept at the normal size.
+                    let width = clamp_tab_width((start_width + (x - start_x)) / scale::get());
                     if this.tab_width(item_id) != Some(width) {
                         this.tab_widths.insert(item_id, width);
                         cx.notify();
@@ -967,7 +972,7 @@ impl Pane {
             .collect();
         let new_tab_button = self.new_tab_button.clone();
         div()
-            .h(theme::TAB_HEIGHT)
+            .h(theme::tab_height())
             .flex_none()
             .flex()
             .items_center()

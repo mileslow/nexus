@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    div, font, img, prelude::*, px, relative, AnyElement, Font, FontStyle, FontWeight,
+    div, font, img, prelude::*, relative, AnyElement, Font, FontStyle, FontWeight,
     HighlightStyle, Hsla, SharedString, StrikethroughStyle, StyledText, TextRun, UnderlineStyle,
 };
 use pulldown_cmark::{CodeBlockKind, Event, OffsetIter, Options, Parser, Tag, TagEnd};
 
 use crate::assets::icon;
+use crate::scale::px;
 use crate::selection::{self, Place, Selection};
 use crate::theme;
 

@@ -13,11 +13,12 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
-use gpui::{div, prelude::*, px, App, Context, Entity, Global, Hsla, SharedString, Task, Window};
+use gpui::{div, prelude::*, App, Context, Entity, Global, Hsla, SharedString, Task, Window};
 use serde::Deserialize;
 
 use crate::assets::icon;
 use crate::platform;
+use crate::scale::px;
 use crate::theme;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

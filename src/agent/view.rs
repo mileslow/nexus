@@ -12,7 +12,7 @@ use std::time::Duration;
 use futures::channel::mpsc::UnboundedReceiver;
 use futures::StreamExt as _;
 use gpui::{
-    actions, anchored, canvas, deferred, div, point, prelude::*, pulsating_between, px,
+    actions, anchored, canvas, deferred, div, point, prelude::*, pulsating_between,
     relative, Animation, AnimationExt as _, AnyElement, App, ClipboardItem, Context, Corner,
     Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding,
     ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
@@ -36,6 +36,7 @@ use crate::file_tree::DraggedPath;
 use crate::links::LinkTarget;
 use crate::markdown::{self, Document};
 use crate::platform::keys;
+use crate::scale::{self, px};
 use crate::scrollbar::ListScrollbar;
 use crate::selection::{self, Place, Selection};
 use crate::sessions::Agent;
@@ -461,6 +462,8 @@ pub struct AgentView {
     /// as tiles in the message box.
     attached: Vec<PathBuf>,
     list: ListState,
+    /// The app's scale the list's rows were measured at.
+    scale: f32,
     scrollbar: ListScrollbar,
     transcript: Transcript,
     protocol: Protocol,
@@ -560,6 +563,7 @@ impl AgentView {
             composer,
             attached: Vec::new(),
             list,
+            scale: scale::get(),
             scrollbar,
             transcript: Transcript::default(),
             protocol,
@@ -1688,6 +1692,23 @@ impl AgentView {
         self.list.splice(0..self.list.item_count(), self.transcript.entries.len() + 1);
         self.scrollbar.rows_changed();
         cx.notify();
+    }
+
+    /// At a new scale every row is a new height: measures them again,
+    /// keeping the place read to, or the end when the view follows it.
+    fn rescale(&mut self) {
+        let ratio = scale::get() / self.scale;
+        self.scale = scale::get();
+        let top = self.list.logical_scroll_top();
+        let count = self.list.item_count();
+        self.list.reset(count);
+        if top.item_ix < count {
+            self.list.scroll_to(ListOffset {
+                offset_in_item: top.offset_in_item * ratio,
+                ..top
+            });
+        }
+        self.scrollbar.rows_changed();
     }
 
     fn toggle(&mut self, entry: usize, cx: &mut Context<Self>) {
@@ -3261,7 +3282,9 @@ impl AgentView {
                 underline: None,
                 strikethrough: None,
             };
-            f32::from(window.text_system().shape_line(text.clone(), text_size, &[run], None).width)
+            let shaped = window.text_system().shape_line(text.clone(), text_size, &[run], None);
+            // Measured at the scale; the sums below are at the normal size.
+            f32::from(shaped.width) / scale::get()
         };
         let text_width = measure(&label) + effort.as_ref().map_or(0., |effort| measure(effort) + 5.);
         // Padding, the gap and the arrow either side of the name.
@@ -3458,7 +3481,7 @@ impl AgentView {
                                 .rounded(px(8.))
                                 .shadow_lg()
                                 .font_family(theme::UI_FONT)
-                                .text_size(theme::UI_TEXT_SIZE)
+                                .text_size(theme::ui_text_size())
                                 .line_height(relative(1.3))
                                 .text_color(theme::text())
                                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
@@ -3570,6 +3593,9 @@ impl Render for AgentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.refocus) {
             window.focus(&self.composer.focus_handle(cx));
+        }
+        if self.scale != scale::get() {
+            self.rescale();
         }
         // The text is about to say where it is drawn this time.
         self.selection.begin_frame();

@@ -5,10 +5,11 @@
 //! and a machined edge.
 
 use gpui::{
-    canvas, fill, linear_color_stop, linear_gradient, point, px, size, Bounds, Corners,
+    canvas, fill, linear_color_stop, linear_gradient, point, size, Bounds, Corners,
     IntoElement, Pixels, Rgba, Styled, Window,
 };
 
+use crate::scale::px;
 use crate::theme;
 
 /// The widest a conversation runs before it is centered with room around it.
@@ -181,6 +182,8 @@ fn unit(seed: &mut u32) -> f32 {
 }
 
 fn paint_brushed(bounds: Bounds<Pixels>, corners: Corners<Pixels>, dark: bool, window: &mut Window) {
+    // Everything here is measured from the plate as drawn, at the scale already.
+    use gpui::px;
     let width = f32::from(bounds.size.width);
     let height = f32::from(bounds.size.height);
     if width < 8. || height < 4. {

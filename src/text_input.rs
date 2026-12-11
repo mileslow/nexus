@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use gpui::{
-    actions, div, fill, point, prelude::*, px, relative, size, App, AvailableSpace, Bounds,
+    actions, div, fill, point, prelude::*, relative, size, App, AvailableSpace, Bounds,
     ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
@@ -13,6 +13,7 @@ use gpui::{
 };
 
 use crate::platform::keys;
+use crate::scale::px;
 use crate::theme;
 
 actions!(
@@ -49,7 +50,7 @@ const MAX_ROWS: usize = 6;
 /// What Tab types, and what a pasted tab becomes.
 const INDENT: &str = "    ";
 /// How far a selection reaches past the end of a line whose break it holds.
-const LINE_BREAK_WIDTH: Pixels = px(4.);
+const LINE_BREAK_WIDTH: f32 = 4.;
 
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some("TextInput");
@@ -1061,7 +1062,7 @@ impl Element for TextElement {
             let top = origin.y + line_height * index as f32;
             let mut right = layout.x_in_row(index, end);
             if through {
-                right += LINE_BREAK_WIDTH;
+                right += px(LINE_BREAK_WIDTH);
             }
             selection.push(fill(
                 Bounds::from_corners(

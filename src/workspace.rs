@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    actions, anchored, deferred, div, point, prelude::*, px, relative, AnyElement, App, Axis,
+    actions, anchored, deferred, div, point, prelude::*, relative, AnyElement, App, Axis,
     Bounds, ClipboardItem, Context,
     DragMoveEvent, EmptyView, Entity, EntityId, FocusHandle, Focusable, FontWeight, KeyDownEvent,
     MouseButton, MouseDownEvent, PathPromptOptions, Pixels, Point, SharedString, Task, WeakEntity,
@@ -27,6 +27,7 @@ use crate::pane::{
     icon_button, is_normal_zoom, status_color, terminal_glyph, Pane, PaneEvent, PaneItem,
     TabPlacement, ZoomChange,
 };
+use crate::scale::{self, px};
 use crate::session_list::{SessionList, SessionListEvent};
 use crate::sessions::{self, Agent, Session};
 use crate::ssh::SshTarget;
@@ -66,9 +67,9 @@ actions!(
         SelectTerminal7,
         SelectTerminal8,
         SelectTerminal9,
-        ZoomIn,
-        ZoomOut,
-        ResetZoom,
+        ZoomTabIn,
+        ZoomTabOut,
+        ResetTabZoom,
     ]
 );
 
@@ -166,7 +167,8 @@ pub struct Workspace {
     viewer: Entity<Pane>,
     /// The share of the width beside the sidebar the file viewer takes.
     viewer_share: f32,
-    sidebar_width: Pixels,
+    /// At the normal size; drawn at the app's scale.
+    sidebar_width: f32,
     sidebar_visible: bool,
     collapsed: [bool; 3],
     /// The share of the height Files and Chats divide that goes to Files.
@@ -294,7 +296,7 @@ impl Workspace {
             last_terminal_pane: pane.clone(),
             viewer,
             viewer_share: VIEWER_SHARE,
-            sidebar_width: px(280.),
+            sidebar_width: 280.,
             sidebar_visible: true,
             collapsed: [false; 3],
             files_share: 0.5,
@@ -353,7 +355,7 @@ impl Workspace {
             };
         let terminal_pane = self.terminal_pane();
         SavedLayout {
-            sidebar_width: f32::from(self.sidebar_width),
+            sidebar_width: self.sidebar_width,
             sidebar_visible: self.sidebar_visible,
             collapsed: self.collapsed,
             files_share: self.files_share,
@@ -526,7 +528,7 @@ impl Workspace {
     /// Rebuilds panes, tabs and sidebar from a remembered layout. Terminals
     /// start fresh shells in their old folders; chats are resumed.
     fn restore(&mut self, layout: SavedLayout, window: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar_width = px(layout.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX));
+        self.sidebar_width = layout.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
         self.sidebar_visible = layout.sidebar_visible;
         self.collapsed = layout.collapsed;
         if layout.files_share.is_finite() {
@@ -2374,7 +2376,7 @@ impl Workspace {
 
         div()
             .relative()
-            .w(self.sidebar_width)
+            .w(px(self.sidebar_width))
             .h_full()
             .flex_none()
             .flex()
@@ -2471,10 +2473,12 @@ impl Workspace {
                         .on_drag_move::<SectionDrag>(cx.listener(
                             |this, event: &DragMoveEvent<SectionDrag>, _, cx| {
                                 // The two headers keep their height; the lists share the rest.
-                                let top = event.bounds.top() + px(SECTION_HEADER);
-                                let extent = f32::from(event.bounds.size.height) - SECTION_HEADER * 2.;
+                                let header = px(SECTION_HEADER);
+                                let top = event.bounds.top() + header;
+                                let extent = f32::from(event.bounds.size.height - header * 2.);
                                 let offset = f32::from(event.event.position.y - top);
-                                let Some(share) = boundary_share(offset, extent, SECTION_MIN) else {
+                                let min = SECTION_MIN * scale::get();
+                                let Some(share) = boundary_share(offset, extent, min) else {
                                     return;
                                 };
                                 if share != this.files_share {
@@ -2534,9 +2538,10 @@ impl Workspace {
     fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         // Leave room for the traffic lights unless the window is full screen.
         let leading = if window.is_fullscreen() || chrome::CUSTOM {
-            10.
+            px(10.)
         } else {
-            80.
+            // The traffic lights keep the system's size whatever the scale.
+            gpui::px(80.)
         };
         let root_path: SharedString = match self.remote() {
             Some(target) => target.command().into(),
@@ -2544,12 +2549,12 @@ impl Workspace {
         };
         div()
             .id("titlebar")
-            .h(theme::TITLEBAR_HEIGHT)
+            .h(theme::titlebar_height())
             .flex_none()
             .flex()
             .items_center()
             .gap(px(8.))
-            .pl(px(leading))
+            .pl(leading)
             .when(!chrome::CUSTOM, |bar| bar.pr(px(10.)))
             .bg(theme::bg_titlebar())
             .border_b_1()
@@ -2705,7 +2710,8 @@ impl Workspace {
                     let extent = f32::from(event.bounds.size.width);
                     let offset = f32::from(event.event.position.x - event.bounds.left());
                     // The viewer is the first of the two sections.
-                    let Some(share) = boundary_share(offset, extent, VIEWER_MIN) else {
+                    let min = VIEWER_MIN * scale::get();
+                    let Some(share) = boundary_share(offset, extent, min) else {
                         return;
                     };
                     if (share - this.viewer_share).abs() > 0.0005 {
@@ -2895,6 +2901,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        scale::apply(window);
         let center = self.render_node(&self.center, cx);
         div()
             .id("workspace")
@@ -2903,7 +2910,7 @@ impl Render for Workspace {
             .flex_col()
             .bg(theme::bg_app())
             .text_color(theme::text())
-            .text_size(theme::UI_TEXT_SIZE)
+            .text_size(theme::ui_text_size())
             .font_family(theme::UI_FONT)
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
@@ -2918,9 +2925,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::new_chat))
-            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(ZoomChange::In, cx)))
-            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(ZoomChange::Out, cx)))
-            .on_action(cx.listener(|this, _: &ResetZoom, _, cx| this.zoom(ZoomChange::Reset, cx)))
+            .on_action(cx.listener(|this, _: &ZoomTabIn, _, cx| this.zoom(ZoomChange::In, cx)))
+            .on_action(cx.listener(|this, _: &ZoomTabOut, _, cx| this.zoom(ZoomChange::Out, cx)))
+            .on_action(cx.listener(|this, _: &ResetTabZoom, _, cx| this.zoom(ZoomChange::Reset, cx)))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::find))
             .on_action(cx.listener(|this, _: &FindNext, _, cx| this.find_again(true, cx)))
@@ -2966,7 +2973,7 @@ impl Render for Workspace {
             .on_drag_move::<SidebarDrag>(cx.listener(
                 |this, event: &DragMoveEvent<SidebarDrag>, _, cx| {
                     let width = f32::from(event.event.position.x - event.bounds.left());
-                    let width = px(width.clamp(SIDEBAR_MIN, SIDEBAR_MAX));
+                    let width = (width / scale::get()).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
                     if width != this.sidebar_width {
                         this.sidebar_width = width;
                         cx.notify();
@@ -3006,7 +3013,8 @@ fn restore_look(pane: &Entity<Pane>, opened: usize, tab: &SavedTab, cx: &mut App
                 item.set_zoom(zoom, cx);
             }
             if let Some(width) = width {
-                pane.set_tab_width(item.entity_id(), Some(px(width)), cx);
+                // Saved at the normal size, as the pane keeps it.
+                pane.set_tab_width(item.entity_id(), Some(gpui::px(width)), cx);
             }
         }
     });

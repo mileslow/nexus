@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use gpui::{
-    div, img, prelude::*, px, AnyElement, App, Context, Entity, FocusHandle, Focusable,
+    div, img, prelude::*, AnyElement, App, Context, Entity, FocusHandle, Focusable,
     FontWeight, PathPromptOptions, ScrollHandle, SharedString, Window, WindowControlArea,
 };
 
@@ -12,6 +12,7 @@ use crate::app_state::{HostRecord, Place, SavedLayout, Store, WorkspaceRecord};
 use crate::assets::{icon, logo};
 use crate::chrome::{self, AppMenu};
 use crate::platform::{home_dir, keys};
+use crate::scale::{self, px};
 use crate::sessions::{format_age, now_secs};
 use crate::ssh::{self, ConfigHost, SshTarget};
 use crate::text_input::{TextInput, TextInputEvent};
@@ -452,6 +453,7 @@ impl Home {
 
 impl Render for Home {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        scale::apply(window);
         let now = now_secs();
         let (folders, hosts) = self.entries(cx);
         let count = folders.len() + hosts.len();
@@ -530,7 +532,7 @@ impl Render for Home {
             .flex_col()
             .bg(theme::bg_app())
             .text_color(theme::text())
-            .text_size(theme::UI_TEXT_SIZE)
+            .text_size(theme::ui_text_size())
             .font_family(theme::UI_FONT)
             .key_context("Home")
             .on_action(cx.listener(Self::open_folder))
@@ -538,7 +540,7 @@ impl Render for Home {
                 // Title bar strip: leaves room for the traffic lights.
                 div()
                     .id("home-titlebar")
-                    .h(theme::TITLEBAR_HEIGHT)
+                    .h(theme::titlebar_height())
                     .flex_none()
                     .flex()
                     .items_center()
@@ -570,9 +572,7 @@ impl Render for Home {
                         .max_w_full()
                         .h_full()
                         .px(px(20.))
-                        .pt(px(
-                            (f32::from(window.viewport_size().height) * 0.08).min(72.)
-                        ))
+                        .pt((window.viewport_size().height * 0.08).min(px(72.)))
                         .pb(px(24.))
                         .flex()
                         .flex_col()

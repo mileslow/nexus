@@ -15,9 +15,11 @@ searchable list.
   tab runs: a chat page or a plain terminal; `⇧`-click it for a terminal
   straight away. Drag a tab's right edge to
   make it wider or narrower; a double-click there lets it fit its title
-  again. `⌘=` and `⌘-` zoom a terminal's or a file's text and `⌘0` puts it
-  back; a zoomed tab shows how much, and clicking that resets it. Widths and
-  zooms are kept with the layout. Every terminal is listed in the sidebar with a dot
+  again. `⌘=` and `⌘-` make everything in every window bigger or smaller,
+  text and spacing alike, and `⌘0` puts it back; the size is remembered.
+  `⌥⌘=` and `⌥⌘-` zoom just one terminal's or file's text, and `⌥⌘0` puts
+  it back; a zoomed tab shows how much, and clicking that resets it. Widths
+  and zooms are kept with the layout. Every terminal is listed in the sidebar with a dot
   showing whether it is working, finished while you were elsewhere, or rang
   the bell. `⌘1`–`⌘9` jump straight to one. (Shortcuts are written here as
   on a Mac; [Keys](#keys) lists the Windows ones.)
@@ -342,7 +344,8 @@ for Windows. The Windows installer is described in
 | `/model` in a chat's box | same | Open the list of models (`↑`/`↓` to move, `Return` to pick, `Esc` to close); `/model <name>` switches straight to the model the name fits |
 | `/login` in a chat's box | same | Sign the chat's agent in, in a terminal beside the chat, on the machine the chat is on |
 | `/cd <folder>` in a chat's box | same | In a window on another machine, before the chat's first message: run the chat in that folder there |
-| `⌘=` / `⌘-` / `⌘0` | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom the tab's text in / out / back to normal (terminals and files) |
+| `⌘=` / `⌘-` / `⌘0` | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Make everything bigger / smaller / back to normal, in every window (remembered) |
+| `⌥⌘=` / `⌥⌘-` / `⌥⌘0` | `Alt+=` / `Alt+-` / `Alt+0` | Zoom just the tab's text in / out / back to normal (terminals and files) |
 | Drag a tab's right edge | same | Make the tab wider or narrower; double-click the edge to let it fit its title |
 | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split right / down |
 | `⌘W` | `Ctrl+Shift+W` | Close tab (closes the pane with its last tab) |

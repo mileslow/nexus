@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, uniform_list, AnyElement, App, Context, Entity, EventEmitter, FocusHandle,
+    div, prelude::*, uniform_list, AnyElement, App, Context, Entity, EventEmitter, FocusHandle,
     Focusable, ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window,
 };
 
@@ -16,6 +16,7 @@ use crate::chat_cards;
 use crate::chat_search::{self, Found, Match};
 use crate::codex_exec;
 use crate::platform::{folder_key, is_within};
+use crate::scale::px;
 use crate::search_log;
 use crate::sessions::{self, Agent, Session};
 use crate::text_input::{TextInput, TextInputEvent};

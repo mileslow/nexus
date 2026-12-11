@@ -8,12 +8,13 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    div, img, prelude::*, px, AnyElement, App, ClickEvent, ElementId, MouseButton, ObjectFit,
+    div, img, prelude::*, AnyElement, App, ClickEvent, ElementId, MouseButton, ObjectFit,
     SharedString, Window,
 };
 
 use super::style;
 use crate::assets::icon;
+use crate::scale::px;
 use crate::theme;
 
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"];

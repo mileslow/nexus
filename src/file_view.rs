@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime};
 use futures::channel::mpsc::unbounded;
 use futures::StreamExt;
 use gpui::{
-    actions, canvas, combine_highlights, div, img, list, point, prelude::*, px, size,
+    actions, canvas, combine_highlights, div, img, list, point, prelude::*, size,
     uniform_list, AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     HighlightStyle, Hsla, KeyBinding, KeyDownEvent, ListAlignment,
@@ -37,6 +37,7 @@ use crate::editor::{self, Buffer, Edited, Motion, Reach};
 use crate::find::{self, FindBar, FindEvent};
 use crate::markdown::{self, Target};
 use crate::platform::keys;
+use crate::scale::{self, px};
 use crate::selection::{self, Place, Selection};
 use crate::terminal;
 use crate::theme;
@@ -204,6 +205,12 @@ pub struct FileView {
     char_width: Pixels,
     /// How much larger than normal the text is drawn; 1 is normal.
     zoom: f32,
+    /// The app's scale when the view was last drawn, which the scroll
+    /// position was worked out at.
+    scale: f32,
+    /// Device pixels to a point on the window's screen, once drawn there.
+    /// Rows are laid out on whole device pixels.
+    pixels_per_point: Option<f32>,
     /// Whether this is a Markdown file, which can be shown formatted.
     is_markdown: bool,
     /// Show the formatted page rather than the source.
@@ -868,6 +875,8 @@ impl FileView {
             gutter_width: px(0.),
             char_width: px(7.5),
             zoom: 1.,
+            scale: scale::get(),
+            pixels_per_point: None,
             _load: None,
             _highlight: None,
         };
@@ -896,22 +905,37 @@ impl FileView {
         if self.zoom == zoom {
             return;
         }
+        self.resize_text(|this| this.zoom = zoom);
+        cx.notify();
+    }
+
+    /// Changes how big the text is drawn (its zoom or the app's scale),
+    /// keeping the same part of the file at the top of the view.
+    fn resize_text(&mut self, change: impl FnOnce(&mut Self)) {
         let top = self.top_row();
-        self.zoom = zoom;
+        change(self);
         // The source's rows are all one height, so the offset follows.
         let handle = self.scroll.0.borrow().base_handle.clone();
         let offset = handle.offset();
-        handle.set_offset(point(offset.x, -px(top as f32 * self.line_height())));
+        handle.set_offset(point(offset.x, -gpui::px(top as f32 * self.line_height())));
         // The page's rows have to be measured again.
         let top = self.page.logical_scroll_top();
         self.page.reset(self.page.item_count());
         self.page.scroll_to(top);
-        cx.notify();
     }
 
-    /// The height of a row of the source, at the current zoom.
+    /// The height of a row of the source on screen, at the current zoom and
+    /// the scale the view was last drawn at. Lengths worked out from it are
+    /// on screen already, so they go through `gpui::px`.
     fn line_height(&self) -> f32 {
-        LINE_HEIGHT * self.zoom
+        let height = LINE_HEIGHT * self.zoom * self.scale;
+        // Layout rounds each row to the pixel grid; at 110% a row of 20.9
+        // points is drawn 21 high, and offsets worked out from 20.9 would
+        // drift a row every twenty.
+        match self.pixels_per_point {
+            Some(pixels) => (height * pixels).round() / pixels,
+            None => height,
+        }
     }
 
     pub fn title(&self) -> SharedString {
@@ -1780,12 +1804,13 @@ impl FileView {
             return;
         }
         let offset = handle.offset();
-        let top = px(row as f32 * self.line_height());
+        let top = gpui::px(row as f32 * self.line_height());
+        let height = gpui::px(self.line_height());
         let mut y = -offset.y;
         if top < y {
             y = top;
-        } else if top + px(self.line_height()) > y + viewport.height {
-            y = top + px(self.line_height()) - viewport.height;
+        } else if top + height > y + viewport.height {
+            y = top + height - viewport.height;
         }
         // The font is monospaced, so columns are a matter of counting.
         let across = self.gutter_width + self.char_width * column as f32;
@@ -1809,9 +1834,9 @@ impl FileView {
         Some(Bounds::new(
             point(
                 list.left() + offset.x + self.gutter_width + self.char_width * column as f32,
-                list.top() + offset.y + px(row as f32 * self.line_height()),
+                list.top() + offset.y + gpui::px(row as f32 * self.line_height()),
             ),
-            size(px(1.5), px(self.line_height())),
+            size(px(1.5), gpui::px(self.line_height())),
         ))
     }
 
@@ -2447,7 +2472,7 @@ impl FileView {
                 let stripe = |color: Rgba| {
                     div()
                         .w(px(3.))
-                        .h(px(self.line_height()))
+                        .h(gpui::px(self.line_height()))
                         .bg(color)
                         .into_any_element()
                 };
@@ -2468,7 +2493,7 @@ impl FileView {
                 };
 
                 div()
-                    .h(px(self.line_height()))
+                    .h(gpui::px(self.line_height()))
                     // Fill the pane so row tints reach its right edge.
                     .w_full()
                     .flex()
@@ -2698,9 +2723,18 @@ impl EntityInputHandler for FileView {
 
 impl Render for FileView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pixels = window.scale_factor();
+        // Before the first frame nothing has been placed by row height.
+        let pixels_then = *self.pixels_per_point.get_or_insert(pixels);
+        if self.scale != scale::get() || pixels_then != pixels {
+            self.resize_text(|this| {
+                this.scale = scale::get();
+                this.pixels_per_point = Some(pixels);
+            });
+        }
         let text_system = window.text_system();
         let font_id = text_system.resolve_font(&gpui::font(theme::MONO_FONT));
-        if let Ok(advance) = text_system.advance(font_id, theme::MONO_TEXT_SIZE * self.zoom, 'm') {
+        if let Ok(advance) = text_system.advance(font_id, theme::mono_text_size() * self.zoom, 'm') {
             self.char_width = advance.width;
         }
         // Syntax colors belong to the theme they were computed for.
@@ -2923,7 +2957,7 @@ impl Render for FileView {
                     .flex_1()
                     .min_h_0()
                     .font_family(theme::MONO_FONT)
-                    .text_size(theme::MONO_TEXT_SIZE * self.zoom)
+                    .text_size(theme::mono_text_size() * self.zoom)
                     .text_color(theme::text())
                     .relative()
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))

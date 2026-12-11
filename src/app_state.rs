@@ -218,6 +218,9 @@ pub struct ChatModel {
 pub struct AppState {
     #[serde(default)]
     pub theme: Option<String>,
+    /// How big everything is drawn, when it is not the normal size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
     /// The model last picked for a chat, which new chats start on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_model: Option<ChatModel>,
@@ -450,6 +453,18 @@ impl Store {
         }
     }
 
+    /// How big everything is drawn, if not the normal size.
+    pub fn scale(&self) -> Option<f32> {
+        self.state.scale
+    }
+
+    pub fn set_scale(&mut self, scale: Option<f32>) {
+        if self.state.scale != scale {
+            self.state.scale = scale;
+            self.save();
+        }
+    }
+
     /// The model new chats start on, and the agent that runs it: the one
     /// last picked, if one was.
     pub fn chat_model(&self) -> Option<(Agent, &str)> {
@@ -640,6 +655,7 @@ mod tests {
             "unchanged"
         );
         state.theme = Some("Nord".into());
+        state.scale = Some(1.25);
         state.chat_model = Some(ChatModel {
             agent: Agent::Codex,
             model: "gpt-6.2-astra".into(),
@@ -754,6 +770,10 @@ mod tests {
         // Unknown fields from a newer version are ignored.
         let state = AppState::parse(br#"{"theme": "Nord", "future": 1}"#);
         assert_eq!(state.theme.as_deref(), Some("Nord"));
+        // A file from before the app could be scaled draws at the normal
+        // size, and the normal size is not written.
+        assert_eq!(state.scale, None);
+        assert!(!serde_json::to_string(&state).unwrap().contains("scale"));
     }
 
     #[test]

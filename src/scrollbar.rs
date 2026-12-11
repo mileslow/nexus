@@ -7,11 +7,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    canvas, fill, point, px, size, App, Bounds, CursorStyle, DispatchPhase, HitboxBehavior,
+    canvas, fill, point, size, App, Bounds, CursorStyle, DispatchPhase, HitboxBehavior,
     IntoElement, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Rgba, Styled, Task, Window,
 };
 
+use crate::scale::px;
 use crate::theme;
 
 /// How wide the strip that takes the pointer is.

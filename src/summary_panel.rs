@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, relative, AnyElement, App, Context, Entity, EntityId, EventEmitter,
+    div, prelude::*, relative, AnyElement, App, Context, Entity, EntityId, EventEmitter,
     FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Subscription, Task,
     WeakEntity, Window,
 };
@@ -17,6 +17,7 @@ use crate::assets::icon;
 use crate::codex_exec::MODEL_NAME;
 use crate::home::display_path;
 use crate::pane::{status_color, terminal_glyph};
+use crate::scale::px;
 use crate::sessions::{self, Agent, Session};
 use crate::tab_summary::{Job, Summaries, Summary};
 use crate::terminal::Status;
@@ -221,7 +222,7 @@ impl SummaryPanel {
             div()
                 .id(("pane-summary", index))
                 .absolute()
-                .top(theme::TAB_HEIGHT)
+                .top(theme::tab_height())
                 .left_0()
                 .right_0()
                 .bottom_0()

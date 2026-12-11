@@ -10,11 +10,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    fill, point, px, size, App, Bounds, CursorStyle, DispatchPhase, Element, ElementId,
+    fill, point, size, App, Bounds, CursorStyle, DispatchPhase, Element, ElementId,
     GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
     MouseMoveEvent, Pixels, Point, SharedString, StyledText, TextLayout, WhiteSpace, Window,
 };
 
+use crate::scale::px;
 use crate::theme;
 
 /// A place in a view's text.

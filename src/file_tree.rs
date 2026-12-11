@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
-    div, prelude::*, px, uniform_list, App, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    div, prelude::*, uniform_list, App, Context, Entity, EventEmitter, FocusHandle, Focusable,
     HighlightStyle, MouseButton, MouseDownEvent, Pixels, Point, ScrollStrategy, SharedString,
     StyledText, Task, UniformListScrollHandle, Window,
 };
@@ -17,6 +17,7 @@ use gpui::{
 use crate::assets::icon;
 use crate::file_search::{self, Indexed, LineHit};
 use crate::find;
+use crate::scale::px;
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
 
@@ -122,7 +123,7 @@ impl Render for PathPreview {
             .bg(theme::bg_active())
             .border_1()
             .border_color(theme::border_strong())
-            .text_size(theme::UI_TEXT_SIZE)
+            .text_size(theme::ui_text_size())
             .font_family(theme::UI_FONT)
             .text_color(theme::text())
             .shadow_md()
@@ -528,7 +529,7 @@ impl FileTree {
     ) -> impl IntoElement + use<> {
         let base = div()
             .id(("file-hit", row))
-            .h(theme::ROW_HEIGHT)
+            .h(theme::row_height())
             .w_full()
             .flex()
             .items_center()
@@ -722,7 +723,7 @@ impl FileTree {
 
         div()
             .id(index)
-            .h(theme::ROW_HEIGHT)
+            .h(theme::row_height())
             .w_full()
             .flex()
             .items_center()

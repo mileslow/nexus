@@ -1,9 +1,10 @@
 //! A title-bar button that opens the list of color themes.
 
-use gpui::{anchored, deferred, div, prelude::*, px, Context, Corner, SharedString, Window};
+use gpui::{anchored, deferred, div, prelude::*, Context, Corner, SharedString, Window};
 
 use crate::app_state::Store;
 use crate::assets::icon;
+use crate::scale::px;
 use crate::theme;
 
 pub struct ThemePicker {
@@ -78,7 +79,7 @@ impl Render for ThemePicker {
                                 .border_color(theme::border_strong())
                                 .rounded(px(8.))
                                 .shadow_lg()
-                                .text_size(theme::UI_TEXT_SIZE)
+                                .text_size(theme::ui_text_size())
                                 .text_color(theme::text())
                                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)))
                                 .children(rows),

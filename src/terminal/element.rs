@@ -14,17 +14,19 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Rgb};
 use gpui::{
-    fill, font, outline, point, px, relative, rgb, size, App, BorderStyle, Bounds, ContentMask,
+    fill, font, outline, point, relative, rgb, size, App, BorderStyle, Bounds, ContentMask,
     CursorStyle, Element, ElementId, Entity, FontStyle, FontWeight, GlobalElementId, Hitbox,
     HitboxBehavior, Hsla, InputHandler, IntoElement, LayoutId, Pixels, Point, Rgba, ShapedLine,
     SharedString, StrikethroughStyle, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 
 use super::{TermSize, TerminalView};
+use crate::scale::px;
 use crate::theme;
 
-const PADDING_X: Pixels = px(10.);
-const PADDING_TOP: Pixels = px(6.);
+/// Space around the grid, at the normal size.
+const PADDING_X: f32 = 10.;
+const PADDING_TOP: f32 = 6.;
 
 pub struct TerminalElement {
     view: Entity<TerminalView>,
@@ -138,7 +140,7 @@ impl Element for TerminalElement {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
         let base_font = font(theme::MONO_FONT);
-        let font_size = theme::MONO_TEXT_SIZE * self.view.read(cx).zoom();
+        let font_size = theme::mono_text_size() * self.view.read(cx).zoom();
         let text_system = window.text_system().clone();
         let font_id = text_system.resolve_font(&base_font);
         let cell_width = text_system
@@ -148,9 +150,10 @@ impl Element for TerminalElement {
         let line_height = (font_size * 1.38).round();
         let cell = size(cell_width, line_height);
 
-        let grid_origin = bounds.origin + point(PADDING_X, PADDING_TOP);
-        let usable_width = (bounds.size.width - PADDING_X * 2.).max(cell_width);
-        let usable_height = (bounds.size.height - PADDING_TOP).max(line_height);
+        let (padding_x, padding_top) = (px(PADDING_X), px(PADDING_TOP));
+        let grid_origin = bounds.origin + point(padding_x, padding_top);
+        let usable_width = (bounds.size.width - padding_x * 2.).max(cell_width);
+        let usable_height = (bounds.size.height - padding_top).max(line_height);
         let term_size = TermSize {
             cols: ((usable_width / cell_width).floor() as usize).clamp(2, 1000),
             rows: ((usable_height / line_height).floor() as usize).clamp(1, 500),
