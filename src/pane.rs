@@ -5,14 +5,16 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
     canvas, div, prelude::*, AnyElement, App, Bounds, ClickEvent, Context,
     DragMoveEvent, EmptyView, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
-    MouseButton, MouseDownEvent, Pixels, Point, Rgba, SharedString, Subscription, WeakEntity,
-    Window,
+    MouseButton, MouseDownEvent, Pixels, Point, Rgba, SharedString, Subscription, Task,
+    WeakEntity, Window,
 };
 
+use crate::agent::view::TextTip;
 use crate::agent::{AgentEvent, AgentView};
 use crate::assets::icon;
 use crate::file_view::FileView;
@@ -128,6 +130,9 @@ pub enum PaneEvent {
         position: Point<Pixels>,
         item: EntityId,
     },
+    /// The icon of tab `item`, an agent's chat, was clicked: copy the id
+    /// of the chat it has open.
+    CopyChatId { item: EntityId },
     /// A tab dragged from another pane (or onto an edge) was dropped here.
     TabDropped {
         item: EntityId,
@@ -308,7 +313,13 @@ pub struct Pane {
     /// Whether this is the file viewer, which holds only files and the
     /// panes beside it none.
     holds_files: bool,
+    /// The tab whose chat id was just copied, which shows a check in place
+    /// of its icon until the task clears it.
+    copied: Option<(EntityId, Task<()>)>,
 }
+
+/// How long a tab shows that its chat id was copied.
+const COPIED_FOR: Duration = Duration::from_millis(1200);
 
 impl EventEmitter<PaneEvent> for Pane {}
 
@@ -373,6 +384,7 @@ impl Pane {
             tab_widths: HashMap::new(),
             pinned: HashSet::new(),
             holds_files: false,
+            copied: None,
         }
     }
 
@@ -454,6 +466,20 @@ impl Pane {
             // The tab shows the zoom.
             cx.notify();
         }
+    }
+
+    /// Shows for a moment that tab `item`'s chat id was copied.
+    pub fn show_copied(&mut self, item: EntityId, cx: &mut Context<Self>) {
+        let clear = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_FOR).await;
+            this.update(cx, |this, cx| {
+                this.copied = None;
+                cx.notify();
+            })
+            .ok();
+        });
+        self.copied = Some((item, clear));
+        cx.notify();
     }
 
     pub fn set_active(&mut self, is_active: bool, cx: &mut Context<Self>) {
@@ -764,21 +790,49 @@ impl Pane {
         let item = &self.items[index];
         let active = index == self.active;
         let title = item.title(cx);
-        let (glyph_name, glyph_color, status) = match item {
+        // The icon of a tab running an agent copies the id of its chat: a
+        // page knows whether it has one yet; a terminal's chat is worked
+        // out on the click.
+        let (glyph_name, glyph_color, status, copies) = match item {
             PaneItem::Terminal(terminal) => {
                 let terminal = terminal.read(cx);
                 let (name, color) = terminal_glyph(terminal.agent);
-                (name, color, status_color(terminal.status()))
+                (name, color, status_color(terminal.status()), terminal.agent.is_some())
             }
             PaneItem::Agent(agent) => {
                 let agent = agent.read(cx);
                 let (name, color) = terminal_glyph(Some(agent.agent));
-                (name, color, status_color(agent.status()))
+                (name, color, status_color(agent.status()), agent.session_id.is_some())
             }
-            PaneItem::File(_) => ("file", theme::text_faint(), None),
+            PaneItem::File(_) => ("file", theme::text_faint(), None, false),
         };
-        let glyph = icon(glyph_name, px(13.), glyph_color);
         let item_id = item.entity_id();
+        let copied = self.copied.as_ref().is_some_and(|(copied, _)| *copied == item_id);
+        let glyph = div()
+            .id(("tab-glyph", index))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            // A box round the icon to show it can be clicked, drawn over
+            // the gap beside it so the tab is laid out as before.
+            .size(px(19.))
+            .m(px(-3.))
+            .rounded(px(4.))
+            .child(if copied {
+                icon("check", px(13.), theme::green())
+            } else {
+                icon(glyph_name, px(13.), glyph_color)
+            })
+            .when(copies, |glyph| {
+                glyph
+                    .hover(|style| style.bg(theme::bg_active()))
+                    .tooltip(|_, cx| cx.new(|_| TextTip("Copy thread ID".into())).into())
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(PaneEvent::CopyChatId { item: item_id });
+                    }))
+            });
         let width = self.tab_width(item_id);
         let zoom = item.zoom(cx).filter(|zoom| !is_normal_zoom(*zoom));
         let dragged = DraggedTab {

@@ -3913,7 +3913,7 @@ fn render_stop(cx: &mut Context<AgentView>) -> AnyElement {
 }
 
 /// A tooltip holding a line of text.
-struct TextTip(SharedString);
+pub struct TextTip(pub SharedString);
 
 impl Render for TextTip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

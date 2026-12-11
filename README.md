@@ -371,6 +371,7 @@ for Windows. The Windows installer is described in
 | `⌘⌫` or `⌃U` | `Ctrl+U` | In a text box: delete to the start of the line |
 | Right-click a terminal | same | Copy the selected text, split up / right / down / left, or close it; on a file path, show it in Finder (Explorer on Windows) or copy the path |
 | Right-click a tab | same | Bookmark or pin the agent chat it runs, open it in a terminal or as a page, close it, or bookmark and close; for a file's tab, show the file in Finder or copy its path |
+| Click an agent tab's icon | same | Copy the thread ID of the chat it runs (Claude Code's session ID, or Codex's thread ID); the icon turns to a check for a moment |
 | Right-click a file | same | In the sidebar, in search results or above an open file: show it in Finder (Explorer on Windows) or copy its path |
 | Drag a tab | same | Reorder it, move it to another pane, or drop on a pane's edge to split |
 | Drag a file from the sidebar | same | Type its path into the terminal or chat it is dropped on |

@@ -1542,6 +1542,14 @@ impl Workspace {
                 from,
                 placement,
             } => self.move_tab(*item, *from, pane, *placement, window, cx),
+            PaneEvent::CopyChatId { item } => {
+                // Worked out as the tab's right-click menu does, so a
+                // terminal running an agent gives the chat it has open.
+                if let Some(chat) = self.running_chats(cx).remove(item) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(chat.id));
+                    pane.update(cx, |pane, cx| pane.show_copied(*item, cx));
+                }
+            }
             PaneEvent::NewTerminal => {
                 self.dismiss_item_menu(cx);
                 self.spawn_terminal(pane, None, window, cx)
