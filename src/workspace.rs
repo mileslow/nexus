@@ -13,6 +13,7 @@ use gpui::{
     Window, WindowControlArea,
 };
 
+use crate::agent::attachments::Quote;
 use crate::agent::{AgentOptions, AgentView};
 use crate::app_state::{Place, SavedAxis, SavedChat, SavedLayout, SavedNode, SavedTab, Store};
 use crate::assets::icon;
@@ -70,6 +71,7 @@ actions!(
         ZoomTabIn,
         ZoomTabOut,
         ResetTabZoom,
+        AddToChat,
     ]
 );
 
@@ -2809,6 +2811,64 @@ impl Workspace {
         self.spawn_chat(&pane, None, window, cx);
     }
 
+    /// `⌘L` puts what is selected in the file or terminal showing in a
+    /// chat's message box, with the file and lines it is from; with nothing
+    /// selected in a file, a mention of the file.
+    fn add_to_chat(&mut self, _: &AddToChat, window: &mut Window, cx: &mut Context<Self>) {
+        let quote = match self.active_pane.read(cx).active_item().cloned() {
+            Some(PaneItem::File(file)) => file.read(cx).quote(),
+            Some(PaneItem::Terminal(terminal)) => {
+                let Some(text) = terminal
+                    .read(cx)
+                    .selected_text()
+                    .filter(|text| !text.trim().is_empty())
+                else {
+                    return;
+                };
+                Quote {
+                    path: None,
+                    lines: None,
+                    text: Some(text),
+                }
+            }
+            Some(PaneItem::Agent(_)) | None => return,
+        };
+        if let Some(chat) = self.chat_to_add_to(window, cx) {
+            chat.update(cx, |chat, cx| chat.add_quote(&quote, window, cx));
+        }
+    }
+
+    /// The chat `⌘L` adds to: the one showing in the pane last used for
+    /// terminals and chats, or else in another pane, or else one in a tab
+    /// behind, brought forward. Failing all of them, a new one.
+    fn chat_to_add_to(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<AgentView>> {
+        let mut panes = vec![self.terminal_pane()];
+        panes.extend(self.panes());
+        let showing = panes.iter().find_map(|pane| match pane.read(cx).active_item() {
+            Some(PaneItem::Agent(chat)) => Some(chat.clone()),
+            _ => None,
+        });
+        if showing.is_some() {
+            return showing;
+        }
+        for pane in self.panes() {
+            let behind = pane.read(cx).items().iter().enumerate().find_map(|(index, item)| match item {
+                PaneItem::Agent(chat) => Some((index, chat.clone())),
+                _ => None,
+            });
+            if let Some((index, chat)) = behind {
+                pane.update(cx, |pane, cx| pane.activate(index, window, cx));
+                return Some(chat);
+            }
+        }
+        let pane = self.terminal_pane();
+        self.spawn_chat(&pane, None, window, cx);
+        match pane.read(cx).active_item() {
+            Some(PaneItem::Agent(chat)) => Some(chat.clone()),
+            _ => None,
+        }
+    }
+
     /// Zooms the tab that is showing in the focused pane.
     fn zoom(&mut self, change: ZoomChange, cx: &mut Context<Self>) {
         self.active_pane
@@ -2933,6 +2993,7 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::new_chat))
+            .on_action(cx.listener(Self::add_to_chat))
             .on_action(cx.listener(|this, _: &ZoomTabIn, _, cx| this.zoom(ZoomChange::In, cx)))
             .on_action(cx.listener(|this, _: &ZoomTabOut, _, cx| this.zoom(ZoomChange::Out, cx)))
             .on_action(cx.listener(|this, _: &ResetTabZoom, _, cx| this.zoom(ZoomChange::Reset, cx)))

@@ -70,6 +70,79 @@ pub fn find_link_at(line: &[char], index: usize, bases: &[PathBuf], probe: Probe
     find_quoted_path(line, index, bases, probe)
 }
 
+/// Finds every file path and URL in `text`, as byte ranges, for text that is
+/// read rather than pointed at, such as a chat reply. `code` says the text
+/// was written as code, so it may be one path with spaces in it.
+pub fn find_links(
+    text: &str,
+    code: bool,
+    bases: &[PathBuf],
+    probe: Probe,
+) -> Vec<(Range<usize>, LinkTarget)> {
+    let trimmed = text.trim();
+    if code && trimmed.contains(char::is_whitespace) {
+        if let Some((path, is_dir)) = resolve(trimmed, bases, probe) {
+            let start = text.len() - text.trim_start().len();
+            let target = LinkTarget::File {
+                path,
+                is_dir,
+                line: None,
+                column: None,
+            };
+            return vec![(start..start + trimmed.len(), target)];
+        }
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut bytes: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+    bytes.push(text.len());
+    let mut found = Vec::new();
+    // Where the last link ended; the next may not begin before it.
+    let mut floor = 0;
+    let mut at = 0;
+    while at < chars.len() {
+        if is_hard_delimiter(chars[at]) {
+            at += 1;
+            continue;
+        }
+        let mut end = at;
+        while end < chars.len() && !is_hard_delimiter(chars[end]) {
+            end += 1;
+        }
+        let link = aim(&chars[at..end])
+            .and_then(|offset| find_link_at(&chars, at + offset, bases, probe))
+            .filter(|link| link.range.start >= floor && link.range.end > at);
+        match link {
+            Some(link) => {
+                at = link.range.end;
+                floor = link.range.end;
+                found.push((bytes[link.range.start]..bytes[link.range.end], link.target));
+            }
+            None => at = end,
+        }
+    }
+    found
+}
+
+/// Where in `token` to look for a link, if it may hold one. Words with no
+/// slash and no `name.ext` in them are passed over unread, so the disk is
+/// asked about few of them.
+fn aim(token: &[char]) -> Option<usize> {
+    let is_separator = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+    let named = token.windows(3).any(|w| {
+        w[0].is_alphanumeric() && w[1] == '.' && w[2].is_alphanumeric()
+    });
+    let Some(last) = token.iter().rposition(|&c| is_separator(c)) else {
+        return named.then(|| token.iter().position(|c| c.is_alphanumeric())).flatten();
+    };
+    // Just past the last slash is inside the path however it is wrapped,
+    // as in `Read(app/page.tsx)` or `/etc/hosts.`.
+    match token.get(last + 1) {
+        Some(&c) if !is_soft_delimiter(c) && c != '.' => Some(last + 1),
+        _ => token.iter().position(|c| c.is_alphanumeric()),
+    }
+}
+
 fn find_url(line: &[char], start: usize, end: usize, index: usize) -> Option<Link> {
     let token: String = line[start..end].iter().collect();
     let scheme_at = ["https://", "http://", "file://"]
@@ -473,6 +546,74 @@ mod tests {
             link.target,
             LinkTarget::Url("https://example.com/a?b=1".into())
         );
+    }
+
+    fn links_in(text: &str, code: bool, probe: Probe) -> Vec<(String, LinkTarget)> {
+        find_links(text, code, &[PathBuf::from("/repo")], probe)
+            .into_iter()
+            .map(|(range, target)| (text[range].to_string(), target))
+            .collect()
+    }
+
+    #[test]
+    fn a_reply_names_a_path_at_the_end_of_a_sentence() {
+        let probe = probe_for(&["/w/ansa/src/tasks/broker-task-classification.ts"], &[]);
+        let found = links_in(
+            "The full path is /w/ansa/src/tasks/broker-task-classification.ts.",
+            false,
+            &probe,
+        );
+        assert_eq!(
+            found,
+            vec![(
+                "/w/ansa/src/tasks/broker-task-classification.ts".to_string(),
+                file("/w/ansa/src/tasks/broker-task-classification.ts", None, None)
+            )]
+        );
+    }
+
+    #[test]
+    fn a_reply_names_several_things() {
+        let probe = probe_for(&["/repo/src/main.rs", "/repo/README.md"], &[]);
+        let found = links_in(
+            "Changed src/main.rs:42 (and README.md), see https://example.com/a. Not src/nope.rs or e.g. this.",
+            false,
+            &probe,
+        );
+        assert_eq!(
+            found,
+            vec![
+                ("src/main.rs:42".to_string(), file("/repo/src/main.rs", Some(42), None)),
+                ("README.md".to_string(), file("/repo/README.md", None, None)),
+                (
+                    "https://example.com/a".to_string(),
+                    LinkTarget::Url("https://example.com/a".into())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_paths_in_one_word() {
+        let probe = probe_for(&["/repo/a.rs", "/repo/b.rs"], &[]);
+        let found: Vec<String> = links_in("a.rs,b.rs", false, &probe)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        assert_eq!(found, ["a.rs", "b.rs"]);
+    }
+
+    #[test]
+    fn code_may_be_one_path_with_spaces() {
+        let probe = probe_for(&["/repo/my notes/todo list.md"], &[]);
+        assert_eq!(
+            links_in("my notes/todo list.md", true, &probe),
+            vec![(
+                "my notes/todo list.md".to_string(),
+                file("/repo/my notes/todo list.md", None, None)
+            )]
+        );
+        assert!(links_in("my notes/todo list.md", false, &probe).is_empty());
     }
 
     #[test]

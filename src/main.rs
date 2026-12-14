@@ -51,7 +51,7 @@ use platform::keys;
 use app_state::Store;
 use update::Updater;
 use workspace::{
-    CloseTab, NewChat, NewTerminal, NewWindow, NextPane, NextTab, OpenFolder, PrevPane,
+    AddToChat, CloseTab, NewChat, NewTerminal, NewWindow, NextPane, NextTab, OpenFolder, PrevPane,
     PrevTab, Quit, SearchChats, SearchFiles, ShowTabSummaries, SelectTerminal1, SelectTerminal2, SelectTerminal3, SelectTerminal4,
     SelectTerminal5, SelectTerminal6, SelectTerminal7, SelectTerminal8, SelectTerminal9, SplitDown,
     SplitRight, ToggleSidebar, ZoomTabIn, ZoomTabOut, ResetTabZoom,
@@ -104,6 +104,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(keys("cmd-shift-n", "ctrl-shift-n"), NewWindow, None),
         KeyBinding::new(keys("cmd-t", "ctrl-shift-t"), NewTerminal, None),
         KeyBinding::new(keys("cmd-shift-c", "alt-shift-c"), NewChat, None),
+        KeyBinding::new(keys("cmd-l", "ctrl-shift-l"), AddToChat, None),
         KeyBinding::new(keys("cmd-w", "ctrl-shift-w"), CloseTab, None),
         KeyBinding::new(keys("cmd-d", "ctrl-shift-d"), SplitRight, None),
         KeyBinding::new(keys("cmd-shift-d", "ctrl-shift-e"), SplitDown, None),

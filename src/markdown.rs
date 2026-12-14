@@ -726,6 +726,138 @@ fn percent_decoded(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The address of a file, and a line in it, that [`target`] and [`line_of`]
+/// read back.
+pub fn address(path: &Path, line: Option<u32>) -> String {
+    let path = path
+        .to_string_lossy()
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F");
+    match line {
+        Some(line) => format!("{path}#L{line}"),
+        None => path,
+    }
+}
+
+/// The line an address points at, written `file.rs#L42` (or `#L42-L50`).
+pub fn line_of(address: &str) -> Option<u32> {
+    let (_, fragment) = address.split_once('#')?;
+    let digits = fragment.strip_prefix('L')?;
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    digits[..end].parse().ok().filter(|&line| line > 0)
+}
+
+/// What finds links in text: given a run of text and whether it is code,
+/// the byte ranges in it that are links, each with its address.
+pub type FindLinks<'a> = &'a dyn Fn(&str, bool) -> Vec<(Range<usize>, Arc<str>)>;
+
+/// Makes what `find` says is a link in the document's text one, where it is
+/// not part of a link already. Code is looked through apart from the words
+/// around it; code blocks are left alone.
+pub fn add_links(document: &mut Document, find: FindLinks) {
+    for block in &mut document.blocks {
+        add_links_to_block(block, find);
+    }
+}
+
+fn add_links_to_block(block: &mut Block, find: FindLinks) {
+    match block {
+        Block::Heading { text, .. } | Block::Paragraph(text) => add_links_to_inline(text, find),
+        Block::Quote(blocks) => {
+            for block in blocks {
+                add_links_to_block(block, find);
+            }
+        }
+        Block::List { items, .. } => {
+            for block in items.iter_mut().flat_map(|item| &mut item.blocks) {
+                add_links_to_block(block, find);
+            }
+        }
+        Block::Table { head, rows } => {
+            for cell in head.iter_mut().chain(rows.iter_mut().flatten()) {
+                add_links_to_inline(cell, find);
+            }
+        }
+        Block::Code { .. } | Block::Image { .. } | Block::Rule => {}
+    }
+}
+
+fn add_links_to_inline(inline: &mut Inline, find: FindLinks) {
+    let text = inline.text.clone();
+    // The whole text in pieces, the plain parts included.
+    let mut parts = Vec::new();
+    let mut at = 0;
+    for span in &inline.spans {
+        if span.range.start > at {
+            parts.push(Span {
+                range: at..span.range.start,
+                style: Style::default(),
+            });
+        }
+        parts.push(span.clone());
+        at = span.range.end;
+    }
+    if at < text.len() {
+        parts.push(Span {
+            range: at..text.len(),
+            style: Style::default(),
+        });
+    }
+
+    let mut found = Vec::new();
+    let mut first = 0;
+    while first < parts.len() {
+        let code = parts[first].style.code;
+        let mut last = first;
+        while last + 1 < parts.len() && parts[last + 1].style.code == code {
+            last += 1;
+        }
+        let start = parts[first].range.start;
+        for (range, address) in find(&text[start..parts[last].range.end], code) {
+            found.push((range.start + start..range.end + start, address));
+        }
+        first = last + 1;
+    }
+    // A link already written stays as it was written.
+    found.retain(|(range, _)| {
+        !parts.iter().any(|part| {
+            part.style.link.is_some() && part.range.start < range.end && range.start < part.range.end
+        })
+    });
+    if found.is_empty() {
+        return;
+    }
+
+    let mut spans = Vec::new();
+    for part in parts {
+        let mut cuts = vec![part.range.start, part.range.end];
+        for (range, _) in &found {
+            cuts.extend([range.start, range.end].into_iter().filter(|&cut| part.range.contains(&cut)));
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for piece in cuts.windows(2) {
+            let mut style = part.style.clone();
+            if let Some((_, address)) = found
+                .iter()
+                .find(|(range, _)| range.start <= piece[0] && piece[1] <= range.end)
+            {
+                style.link = Some(address.clone());
+            }
+            if style != Style::default() {
+                spans.push(Span {
+                    range: piece[0]..piece[1],
+                    style,
+                });
+            }
+        }
+    }
+    inline.spans = spans;
+}
+
 // ---------------------------------------------------------------------------
 // Drawing
 // ---------------------------------------------------------------------------
@@ -1405,5 +1537,54 @@ mod tests {
         );
         // A drive letter is not a scheme.
         assert!(matches!(target(r"C:\notes\a.md", folder), Target::File(_)));
+    }
+
+    #[test]
+    fn a_file_address_keeps_its_line() {
+        let path = Path::new("/work/odd #1?/a.rs");
+        let address = address(path, Some(42));
+        assert_eq!(target(&address, Path::new("/elsewhere")), Target::File(path.into()));
+        assert_eq!(line_of(&address), Some(42));
+        assert_eq!(line_of("src/a.rs#L7-L9"), Some(7));
+        assert_eq!(line_of("src/a.rs#usage"), None);
+        assert_eq!(line_of("src/a.rs"), None);
+    }
+
+    #[test]
+    fn links_are_added_around_the_styles_already_there() {
+        let code = Style {
+            code: true,
+            ..Style::default()
+        };
+        let mut document = parse("See **this:** /a/b.rs and `src/c.rs`, not [d.rs](x).", &|_, _| Vec::new());
+        let find = |text: &str, _code: bool| -> Vec<(Range<usize>, Arc<str>)> {
+            ["/a/b.rs", "src/c.rs", "d.rs"]
+                .iter()
+                .filter_map(|name| text.find(name).map(|at| (at..at + name.len(), Arc::from(*name))))
+                .collect()
+        };
+        add_links(&mut document, &find);
+        let bold = Style {
+            bold: true,
+            ..Style::default()
+        };
+        assert_eq!(
+            document.blocks,
+            vec![Block::Paragraph(styled(
+                "See this: /a/b.rs and src/c.rs, not d.rs.",
+                &[
+                    (4..9, bold),
+                    (10..17, link("/a/b.rs")),
+                    (
+                        22..30,
+                        Style {
+                            link: Some("src/c.rs".into()),
+                            ..code
+                        }
+                    ),
+                    (36..40, link("x")),
+                ]
+            ))]
+        );
     }
 }

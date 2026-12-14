@@ -5,6 +5,7 @@
 //! of the text, which is also what a chat log holds; a message read back
 //! from one is shown with its tiles again.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use gpui::{
@@ -49,6 +50,85 @@ pub fn mention(path: &Path, cwd: &Path) -> String {
         format!("@\"{shown}\"")
     } else {
         format!("@{shown}")
+    }
+}
+
+/// The `@` mention being typed just before `cursor` in `text`: the range
+/// from the `@` to the cursor, while what follows the `@` is one word. An
+/// `@` inside a word, as in an email address, starts none.
+pub fn mention_at(text: &str, cursor: usize) -> Option<Range<usize>> {
+    let before = text.get(..cursor)?;
+    let at = before.rfind('@')?;
+    let typed = &before[at + 1..];
+    let starts_word = before[..at]
+        .chars()
+        .next_back()
+        .is_none_or(|c| c.is_whitespace() || "([{\"'`".contains(c));
+    let ends_word = text[cursor..]
+        .chars()
+        .next()
+        .is_none_or(char::is_whitespace);
+    let one_word = !typed.contains(|c: char| c.is_whitespace() || c == '"' || c == '@');
+    (starts_word && ends_word && one_word).then_some(at..cursor)
+}
+
+/// Something put in a chat's message box from elsewhere in the window with
+/// ⌘L, as an editor puts code in the chat beside it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Quote {
+    /// The file it is from; none for a terminal's output.
+    pub path: Option<PathBuf>,
+    /// The lines of the file it holds, counting from 1.
+    pub lines: Option<(u32, u32)>,
+    /// What was selected; none for the whole file, which is mentioned.
+    pub text: Option<String>,
+}
+
+impl Quote {
+    /// How it is written in the message box of a chat in `cwd`: the file
+    /// and lines, then what was selected as code; or a mention of the
+    /// whole file.
+    pub fn written(&self, cwd: &Path) -> String {
+        let Some(text) = &self.text else {
+            return self
+                .path
+                .as_ref()
+                .map(|path| mention(path, cwd))
+                .unwrap_or_default();
+        };
+        let text = text.trim_end_matches('\n');
+        // The fence is longer than any run of backticks in the code.
+        let mut longest = 0;
+        let mut run = 0;
+        for c in text.chars() {
+            run = if c == '`' { run + 1 } else { 0 };
+            longest = longest.max(run);
+        }
+        let fence = "`".repeat(longest.max(2) + 1);
+        let language = self
+            .path
+            .as_ref()
+            .and_then(|path| path.extension())
+            .map(|extension| extension.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut out = String::new();
+        if let Some(path) = &self.path {
+            let shown = path
+                .strip_prefix(cwd)
+                .ok()
+                .filter(|relative| !relative.as_os_str().is_empty())
+                .unwrap_or(path)
+                .to_string_lossy();
+            out.push_str(&shown);
+            match self.lines {
+                Some((first, last)) if first == last => out.push_str(&format!(":{first}")),
+                Some((first, last)) => out.push_str(&format!(":{first}-{last}")),
+                None => {}
+            }
+            out.push('\n');
+        }
+        out.push_str(&format!("{fence}{language}\n{text}\n{fence}"));
+        out
     }
 }
 
@@ -310,6 +390,52 @@ fn tile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mention_is_typed_after_a_space_or_at_the_start() {
+        assert_eq!(mention_at("@", 1), Some(0..1));
+        assert_eq!(mention_at("look at @src/ma", 15), Some(8..15));
+        assert_eq!(mention_at("look at @src/ma and", 15), Some(8..15));
+        assert_eq!(mention_at("(@main", 6), Some(1..6));
+        // Not in an email address, nor once a space ends it.
+        assert_eq!(mention_at("me@example", 10), None);
+        assert_eq!(mention_at("@src/main.rs ", 13), None);
+        // Nor with the cursor inside the word.
+        assert_eq!(mention_at("@src/main.rs", 4), None);
+        assert_eq!(mention_at("no at sign", 5), None);
+    }
+
+    #[test]
+    fn a_quote_names_its_file_and_lines() {
+        let cwd = Path::new("/work/app");
+        let quote = Quote {
+            path: Some(PathBuf::from("/work/app/src/main.rs")),
+            lines: Some((10, 12)),
+            text: Some("fn main() {\n}\n".into()),
+        };
+        assert_eq!(quote.written(cwd), "src/main.rs:10-12\n```rs\nfn main() {\n}\n```");
+        let one_line = Quote {
+            lines: Some((3, 3)),
+            ..quote.clone()
+        };
+        assert!(one_line.written(cwd).starts_with("src/main.rs:3\n"));
+        let whole = Quote {
+            text: None,
+            ..quote
+        };
+        assert_eq!(whole.written(cwd), "@src/main.rs");
+    }
+
+    #[test]
+    fn terminal_output_is_quoted_with_a_longer_fence_round_backticks() {
+        let quote = Quote {
+            path: None,
+            lines: None,
+            text: Some("```\nok\n```".into()),
+        };
+        assert_eq!(quote.written(Path::new("/")), "````\n```\nok\n```\n````");
+    }
+
 
     /// A scratch folder holding a few files, removed afterwards.
     struct Scratch(PathBuf);

@@ -4,10 +4,12 @@
 //! cards of added and removed lines, and a box at the bottom to type in.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedReceiver;
 use futures::StreamExt as _;
@@ -20,7 +22,7 @@ use gpui::{
     Window,
 };
 
-use super::attachments;
+use super::attachments::{self, Quote};
 use super::claude::{self, Claude};
 use super::codex::{self, Codex};
 use super::models::{self, Catalog, Offer, AGENTS};
@@ -32,8 +34,9 @@ use super::transcript::{
     ToolKind, ToolStatus, Transcript, TurnEnd, Update,
 };
 use crate::assets::icon;
+use crate::file_search::{self, Indexed};
 use crate::file_tree::DraggedPath;
-use crate::links::LinkTarget;
+use crate::links::{self, LinkTarget};
 use crate::markdown::{self, Document};
 use crate::platform::keys;
 use crate::scale::{self, px};
@@ -72,6 +75,11 @@ const DIFF_PREVIEW_LINES: usize = 10;
 const LIVE_OUTPUT_LINES: usize = 5;
 /// How long to wait before asking again for what the agent refused for now.
 const RETRY_AFTER: Duration = Duration::from_millis(500);
+/// How many files the list for an `@` mention offers at once.
+const MENTION_HITS: usize = 8;
+/// How long the chat folder's files, listed for `@`, are trusted before
+/// they are listed again: agents add and remove files all the time.
+const FILES_LIFETIME: Duration = Duration::from_secs(30);
 
 /// One of the person's earlier messages being changed.
 struct Editing {
@@ -101,6 +109,18 @@ enum Preview {
 
 /// A changed message waiting for the agent to go back to before the
 /// original.
+/// The list of files offered while an `@` mention is typed in the message
+/// box.
+struct Mentioning {
+    /// The `@` and what is typed after it, in the message box's text.
+    range: Range<usize>,
+    /// The files whose paths hold what is typed, best first, as indexes
+    /// into the chat's list of files.
+    hits: Vec<usize>,
+    /// The file chosen with the arrow keys.
+    highlight: usize,
+}
+
 struct PendingEdit {
     entry: usize,
     message: String,
@@ -455,6 +475,16 @@ pub struct AgentView {
     /// Whether the pointer is on the button that opens the list, so a press
     /// there toggles the list rather than closing it and opening it again.
     model_button_hovered: bool,
+    /// The `@` mention being typed, and the files offered for it.
+    mentioning: Option<Mentioning>,
+    /// Where the `@` of a mention whose list Esc closed is, so that typing
+    /// on does not open it again.
+    mention_dismissed: Option<usize>,
+    /// The files in the chat's folder that `@` offers, listed when first
+    /// wanted, and when they were.
+    files: Arc<Vec<Indexed>>,
+    files_listed: Option<Instant>,
+    listing_files: bool,
     /// The transcript's own focus, for copying what is selected in it.
     focus_handle: FocusHandle,
     composer: Entity<TextInput>,
@@ -521,6 +551,8 @@ impl AgentView {
                 // The arrows step through the list of models while it is open.
                 TextInputEvent::MoveUp if this.model_menu => this.move_model_highlight(false, cx),
                 TextInputEvent::MoveDown if this.model_menu => this.move_model_highlight(true, cx),
+                // Typing `@` offers the folder's files.
+                TextInputEvent::Changed => this.update_mention(cx),
                 _ => {}
             }
         })
@@ -559,6 +591,11 @@ impl AgentView {
             model_scroll: ScrollHandle::new(),
             resumed: options.resume.is_some(),
             model_button_hovered: false,
+            mentioning: None,
+            mention_dismissed: None,
+            files: Arc::new(Vec::new()),
+            files_listed: None,
+            listing_files: false,
             focus_handle: cx.focus_handle(),
             composer,
             attached: Vec::new(),
@@ -1751,7 +1788,7 @@ impl AgentView {
             // its links open pages, and nothing else an address can start.
             markdown::Target::Url(url) if self.remote.is_some() && !is_web_address(&url) => {}
             markdown::Target::Url(url) => cx.open_url(&url),
-            markdown::Target::File(path) => self.open_path(path, None, cx),
+            markdown::Target::File(path) => self.open_path(path, markdown::line_of(address), cx),
             _ => {}
         }
     }
@@ -1880,6 +1917,150 @@ impl AgentView {
         cx.notify();
     }
 
+    /// Puts what ⌘L took from a file or a terminal in the message box at the
+    /// cursor, ready to be asked about: code on lines of its own, a file
+    /// as a mention.
+    pub fn add_quote(&mut self, quote: &Quote, window: &mut Window, cx: &mut Context<Self>) {
+        if quote.text.is_none() {
+            if let Some(machine) = self.machine() {
+                let text = format!("A file on this machine can't be attached to a chat on {machine}.");
+                return self.note(true, text, cx);
+            }
+        }
+        let written = quote.written(&self.cwd);
+        if written.is_empty() {
+            return;
+        }
+        self.composer.update(cx, |composer, cx| {
+            let cursor = composer.cursor();
+            let before = &composer.text()[..cursor];
+            let text = if quote.text.is_some() {
+                let gap = if before.is_empty() || before.ends_with('\n') { "" } else { "\n" };
+                format!("{gap}{written}\n")
+            } else {
+                let gap = if before.is_empty() || before.ends_with(char::is_whitespace) { "" } else { " " };
+                format!("{gap}{written} ")
+            };
+            composer.replace_range(cursor..cursor, &text, cx);
+        });
+        window.focus(&self.composer.focus_handle(cx));
+        cx.notify();
+    }
+
+    // ---- `@` mentions -------------------------------------------------------
+
+    /// Opens, narrows or closes the list of files as an `@` mention is
+    /// typed. A chat on another machine has no files here to offer.
+    fn update_mention(&mut self, cx: &mut Context<Self>) {
+        let (range, query) = {
+            let composer = self.composer.read(cx);
+            let range = attachments::mention_at(composer.text(), composer.cursor())
+                .filter(|_| self.remote.is_none());
+            let query = range
+                .as_ref()
+                .map(|range| composer.text()[range.start + 1..range.end].to_string());
+            (range, query)
+        };
+        let (Some(range), Some(query)) = (range, query) else {
+            self.mention_dismissed = None;
+            if self.mentioning.take().is_some() {
+                cx.notify();
+            }
+            return;
+        };
+        if self.mention_dismissed == Some(range.start) {
+            return;
+        }
+        self.mention_dismissed = None;
+        if self.files_listed.is_none_or(|at| at.elapsed() > FILES_LIFETIME) {
+            self.list_files(cx);
+        }
+        self.close_model_menu(cx);
+        let hits = file_search::name_matches(&self.files, &query, MENTION_HITS);
+        let highlight = match &self.mentioning {
+            Some(mentioning) if mentioning.hits == hits => mentioning.highlight,
+            _ => 0,
+        };
+        self.mentioning = Some(Mentioning {
+            range,
+            hits,
+            highlight,
+        });
+        cx.notify();
+    }
+
+    /// Lists the chat folder's files, off the UI thread, for `@` to offer.
+    fn list_files(&mut self, cx: &mut Context<Self>) {
+        if self.listing_files {
+            return;
+        }
+        self.listing_files = true;
+        let root = self.cwd.clone();
+        cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_spawn(async move { file_search::list_files(&root) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.listing_files = false;
+                this.files_listed = Some(Instant::now());
+                this.files = Arc::new(files);
+                if this.mentioning.is_some() {
+                    this.update_mention(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The list of files for an `@` mention, while the mention is still
+    /// where the cursor is.
+    fn mention_menu(&self, cx: &App) -> Option<&Mentioning> {
+        let mentioning = self.mentioning.as_ref()?;
+        let composer = self.composer.read(cx);
+        let here = attachments::mention_at(composer.text(), composer.cursor());
+        (here.as_ref() == Some(&mentioning.range)).then_some(mentioning)
+    }
+
+    fn move_mention_highlight(&mut self, down: bool, cx: &mut Context<Self>) {
+        let Some(mentioning) = self.mentioning.as_mut() else {
+            return;
+        };
+        let count = mentioning.hits.len();
+        if count == 0 {
+            return;
+        }
+        mentioning.highlight = if down {
+            (mentioning.highlight + 1) % count
+        } else {
+            (mentioning.highlight + count - 1) % count
+        };
+        cx.notify();
+    }
+
+    /// Puts the mention of the file at `index` in the list in place of what
+    /// was typed for it.
+    fn pick_mention(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mentioning) = self.mentioning.take() else {
+            return;
+        };
+        let Some(file) = mentioning.hits.get(index).and_then(|&hit| self.files.get(hit)) else {
+            return;
+        };
+        let written = format!("{} ", attachments::mention(&file.path, &self.cwd));
+        self.composer
+            .update(cx, |composer, cx| composer.replace_range(mentioning.range, &written, cx));
+        window.focus(&self.composer.focus_handle(cx));
+        cx.notify();
+    }
+
+    /// Esc closes the list; it stays closed while the same mention is typed.
+    fn dismiss_mention(&mut self, cx: &mut Context<Self>) {
+        if let Some(mentioning) = self.mentioning.take() {
+            self.mention_dismissed = Some(mentioning.range.start);
+            cx.notify();
+        }
+    }
+
     /// Takes the attachment at `index` off the next message, or off the
     /// earlier one being changed.
     fn detach(&mut self, of: TilesOf, index: usize, cx: &mut Context<Self>) {
@@ -1944,16 +2125,40 @@ impl AgentView {
                 return document.clone();
             }
         }
-        // Code is colored once a reply is whole; until then it keeps changing.
+        // Code is colored, and what it names linked, once a reply is whole;
+        // until then it keeps changing.
         let document = if streaming {
             markdown::parse(text, &|_, _| Vec::new())
         } else {
-            markdown::parse(text, &crate::file_view::highlight_code)
+            let mut document = markdown::parse(text, &crate::file_view::highlight_code);
+            self.add_links(&mut document);
+            document
         };
         let document = Rc::new(document);
         self.documents
             .insert(index, (text.len(), streaming, document.clone()));
         document
+    }
+
+    /// Makes the files and web addresses a reply names, as plain text or
+    /// code, into links.
+    fn add_links(&self, document: &mut Document) {
+        let bases = [self.cwd.clone()];
+        // A file a chat on another machine names is not on this disk.
+        let remote = self.remote.is_some();
+        let probe = |path: &Path| if remote { None } else { links::fs_probe(path) };
+        markdown::add_links(document, &|text, code| {
+            links::find_links(text, code, &bases, &probe)
+                .into_iter()
+                .map(|(range, target)| {
+                    let address = match target {
+                        LinkTarget::Url(url) => url,
+                        LinkTarget::File { path, line, .. } => markdown::address(&path, line),
+                    };
+                    (range, address.into())
+                })
+                .collect()
+        });
     }
 
     fn render_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -3183,6 +3388,9 @@ impl AgentView {
         let working = self.transcript.working;
         let picker = self.render_model_picker(window, cx);
         let menu = self.model_menu.then(|| self.render_model_menu(window, cx));
+        let mention_menu = (focused && !self.model_menu)
+            .then(|| self.render_mention_menu(cx))
+            .flatten();
         let controls = usize::from(working) + usize::from(self.usage.is_some());
         // The text keeps clear of the buttons in the corner.
         let reserved = 28. * controls as f32 + picker.as_ref().map_or(0., |(width, _)| width + 4.);
@@ -3209,6 +3417,32 @@ impl AgentView {
                         if !this.attached.is_empty() && this.composer.read(cx).text().is_empty() {
                             let last = this.attached.len() - 1;
                             this.detach(TilesOf::Next, last, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    // While the list of files for an `@` is open, the arrows
+                    // go through it, Return or Tab picks, and Esc closes it.
+                    .capture_action(cx.listener(|this, _: &text_input::MoveUp, _, cx| {
+                        if this.mention_menu(cx).is_some() {
+                            this.move_mention_highlight(false, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &text_input::MoveDown, _, cx| {
+                        if this.mention_menu(cx).is_some() {
+                            this.move_mention_highlight(true, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &text_input::Submit, window, cx| {
+                        this.pick_highlighted_mention(window, cx);
+                    }))
+                    .capture_action(cx.listener(|this, _: &text_input::Indent, window, cx| {
+                        this.pick_highlighted_mention(window, cx);
+                    }))
+                    .capture_action(cx.listener(|this, _: &text_input::Cancel, _, cx| {
+                        if this.mention_menu(cx).is_some() {
+                            this.dismiss_mention(cx);
                             cx.stop_propagation();
                         }
                     }))
@@ -3246,9 +3480,129 @@ impl AgentView {
                                 })),
                         )
                     })
-                    .children(menu),
+                    .children(menu)
+                    .children(mention_menu),
             )
             .into_any_element()
+    }
+
+    /// Return or Tab with the list of files open picks the one chosen, and
+    /// goes no further. With nothing found, they do what they always do.
+    fn pick_highlighted_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(highlight) = self
+            .mention_menu(cx)
+            .filter(|mentioning| !mentioning.hits.is_empty())
+            .map(|mentioning| mentioning.highlight)
+        else {
+            return;
+        };
+        self.pick_mention(highlight, window, cx);
+        cx.stop_propagation();
+    }
+
+    /// The files offered for the `@` mention being typed, opening upwards
+    /// from above the message box at its left edge.
+    fn render_mention_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let mentioning = self.mention_menu(cx)?;
+        let typed = mentioning.range.len() > 1;
+        let hint = |text: &'static str| {
+            div()
+                .px(px(8.))
+                .py(px(5.))
+                .text_color(theme::text_faint())
+                .child(text)
+                .into_any_element()
+        };
+        let rows: Vec<AnyElement> = if !mentioning.hits.is_empty() {
+            mentioning
+                .hits
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &hit)| {
+                    let file = self.files.get(hit)?;
+                    let name = SharedString::from(file.name().to_string());
+                    let folder = SharedString::from(file.folder().to_string());
+                    Some(
+                        div()
+                            .id(("mention", index))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .when(index == mentioning.highlight, |row| row.bg(theme::bg_active()))
+                            .hover(|style| style.bg(theme::bg_active()))
+                            .child(icon("file", px(13.), theme::text_faint()))
+                            .child(div().flex_none().whitespace_nowrap().child(name))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_color(theme::text_faint())
+                                    .child(folder),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.pick_mention(index, window, cx);
+                            }))
+                            .into_any_element(),
+                    )
+                })
+                .collect()
+        } else if !typed {
+            vec![hint("Type to find a file")]
+        } else if self.listing_files && self.files.is_empty() {
+            vec![hint("Listing files\u{2026}")]
+        } else {
+            vec![hint("No file matches")]
+        };
+        Some(
+            div()
+                .absolute()
+                .bottom(relative(1.))
+                .left_0()
+                .child(
+                    deferred(
+                        anchored()
+                            .anchor(Corner::BottomLeft)
+                            .offset(point(px(0.), px(-6.)))
+                            .snap_to_window_with_margin(px(8.))
+                            .child(
+                                div()
+                                    .occlude()
+                                    .w(px(420.))
+                                    .p(px(4.))
+                                    .flex()
+                                    .flex_col()
+                                    .bg(theme::bg_sidebar())
+                                    .border_1()
+                                    .border_color(theme::border_strong())
+                                    .rounded(px(8.))
+                                    .shadow_lg()
+                                    .font_family(theme::UI_FONT)
+                                    .text_size(theme::ui_text_size())
+                                    .line_height(relative(1.3))
+                                    .text_color(theme::text())
+                                    // A press in the list keeps the cursor in
+                                    // the message box.
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_mention(cx);
+                                    }))
+                                    .children(rows),
+                            ),
+                    )
+                    .with_priority(1),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The button in the message box that names the model the chat runs on
@@ -3636,7 +3990,9 @@ impl Render for AgentView {
                     this.attach(&path, window, cx);
                 }
             }))
+            // What is held over the page, to be dropped on it, lights it up.
             .drag_over::<DraggedPath>(|style, _, _, _| style.bg(theme::bg_hover()))
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(theme::bg_hover()))
             .child(
                 div()
                     .id("agent-transcript")

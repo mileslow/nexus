@@ -38,6 +38,15 @@ searchable list.
   for anything else, and the message shows the same tiles once sent. Click
   one to open it; its `×`, or `Backspace` in an empty box, takes it off.
   The agent is still sent the `@` mention of each path, ahead of the text.
+  Typing `@` in the box lists the chat folder's files, narrowed as you
+  type, as in Cursor: `↑`/`↓` move through them, `Return` or `Tab` puts the
+  one chosen in the message as its `@` mention, and `Esc` closes the list.
+  `⌘L` in a file or a terminal puts what is selected there in the box of
+  the chat showing (or a new one), as code under the file and lines it came
+  from; with nothing selected in a file, it puts in the file's mention.
+  Paths and web addresses in a finished reply, plain or as code, are links:
+  a click opens the file in the viewer, at its line when one is given
+  (`src/main.rs:42`).
   While the agent works, a stop button sits in
   the box's corner; it, `Esc` and `⌃C` stop the agent. Click one of your
   earlier messages to change it, as in Cursor: `Return` sends the new text in
@@ -340,10 +349,12 @@ for Windows. The Windows installer is described in
 | `⌘O` | `Ctrl+Shift+O` | Open a folder as a workspace |
 | `⌘T` | `Ctrl+Shift+T` | New terminal tab |
 | `⌘⇧C` | `Alt+Shift+C` | New chat, as a page, on the model picked last |
+| `⌘L` | `Ctrl+Shift+L` | Put what is selected in a file or terminal in a chat's box, with the file and lines it is from (with nothing selected in a file, the file's `@` mention) |
 | Click a pane's `+` | same | Choose what the new tab runs: a chat page or a terminal; `⇧`-click for a terminal at once |
 | `/model` in a chat's box | same | Open the list of models (`↑`/`↓` to move, `Return` to pick, `Esc` to close); `/model <name>` switches straight to the model the name fits |
 | `/login` in a chat's box | same | Sign the chat's agent in, in a terminal beside the chat, on the machine the chat is on |
 | `/cd <folder>` in a chat's box | same | In a window on another machine, before the chat's first message: run the chat in that folder there |
+| `@` in a chat's box | same | Mention a file of the chat's folder (`↑`/`↓` to move, `Return` or `Tab` to pick, `Esc` to close) |
 | `⌘=` / `⌘-` / `⌘0` | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Make everything bigger / smaller / back to normal, in every window (remembered) |
 | `⌥⌘=` / `⌥⌘-` / `⌥⌘0` | `Alt+=` / `Alt+-` / `Alt+0` | Zoom just the tab's text in / out / back to normal (terminals and files) |
 | Drag a tab's right edge | same | Make the tab wider or narrower; double-click the edge to let it fit its title |

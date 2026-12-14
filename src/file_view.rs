@@ -30,6 +30,7 @@ use syntect::highlighting::Theme;
 use syntect::parsing::SyntaxSet;
 
 use crate::agent::review::{self, FileEdits};
+use crate::agent::attachments::Quote;
 use crate::agent::{style, AgentView};
 use crate::assets::icon;
 use crate::diff::{self, Baseline, Diff, RowKind};
@@ -1670,6 +1671,69 @@ impl FileView {
             }
         }
         Some(out)
+    }
+
+    /// What ⌘L puts in a chat: the text selected and the lines of the file
+    /// it is on, or with nothing selected, the file itself.
+    pub fn quote(&self) -> Quote {
+        let path = Some(self.path.clone());
+        let Some(text) = self.selected_text().filter(|text| !text.trim().is_empty()) else {
+            return Quote {
+                path,
+                lines: None,
+                text: None,
+            };
+        };
+        Quote {
+            path,
+            lines: self.selected_lines(),
+            text: Some(text),
+        }
+    }
+
+    /// The first and last lines of the file the selection is on, counting
+    /// from 1. None on a formatted page, whose rows are not the file's.
+    fn selected_lines(&self) -> Option<(u32, u32)> {
+        let line_of = |text: &str, offset: usize| text[..offset].matches('\n').count() as u32 + 1;
+        if let (true, Some(buffer)) = (self.editing(), &self.buffer) {
+            let text = buffer.text();
+            let selected = buffer.selection();
+            // A selection running to the start of a line ends on the one
+            // before it.
+            let end = if selected.end > selected.start && text[..selected.end].ends_with('\n') {
+                selected.end - 1
+            } else {
+                selected.end
+            };
+            return Some((line_of(text, selected.start), line_of(text, end)));
+        }
+        if self.previewing() {
+            return None;
+        }
+        let selected = self.selection.range()?;
+        let Content::Text(text) = &self.content else {
+            return None;
+        };
+        let changes = self.shown_changes();
+        let rows = changes.map_or(text.lines.len(), |changes| changes.diff.rows.len());
+        let mut lines = (selected.start.row..rows.min(selected.end.row.saturating_add(1)))
+            .filter(|&row| {
+                self.row_text(text, row)
+                    .and_then(|line| selection::part(&selected, row, 0, line))
+                    .is_some_and(|part| !part.range.is_empty() || part.continues)
+            })
+            // A line taken out among the changes is not in the file now.
+            .filter_map(|row| match changes {
+                None => Some(row as u32 + 1),
+                Some(changes) => changes
+                    .diff
+                    .rows
+                    .get(row)
+                    .filter(|shown| shown.kind != RowKind::Removed)
+                    .map(|shown| shown.index + 1),
+            });
+        let first = lines.next()?;
+        Some((first, lines.last().unwrap_or(first)))
     }
 
     fn copy(&mut self, _: &terminal::Copy, _: &mut Window, cx: &mut Context<Self>) {

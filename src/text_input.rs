@@ -412,6 +412,17 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Where the cursor is, as a byte offset into the text.
+    pub fn cursor(&self) -> usize {
+        self.cursor_offset()
+    }
+
+    /// Puts `text` in place of `range`, with the cursor after it.
+    pub fn replace_range(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        self.selected_range = range;
+        self.insert(text, cx);
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         if self.content.is_empty() {
             return;
