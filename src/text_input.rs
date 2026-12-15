@@ -5,15 +5,16 @@ use std::ops::Range;
 
 use gpui::{
     actions, div, fill, point, prelude::*, relative, size, App, AvailableSpace, Bounds,
-    ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ScrollWheelEvent, SharedString, Style, TextAlign, TextRun, TextStyle, UTF16Selection,
-    UnderlineStyle, Window, WrappedLine,
+    ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, ScrollWheelEvent, SharedString, Style, TextAlign,
+    TextRun, TextStyle, UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
 
 use crate::platform::keys;
 use crate::scale::px;
+use crate::selection::{self, Unit};
 use crate::theme;
 
 actions!(
@@ -42,11 +43,19 @@ actions!(
         SelectUp,
         Newline,
         Indent,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        Undo,
+        Redo,
     ]
 );
 
 /// How many rows a wrapping field shows before it scrolls instead of growing.
 const MAX_ROWS: usize = 6;
+/// How many changes a field remembers to undo.
+const UNDO_LIMIT: usize = 200;
 /// What Tab types, and what a pasted tab becomes.
 const INDENT: &str = "    ";
 /// How far a selection reaches past the end of a line whose break it holds.
@@ -77,6 +86,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Cancel, ctx),
         KeyBinding::new("down", MoveDown, ctx),
         KeyBinding::new("up", MoveUp, ctx),
+        KeyBinding::new(keys("cmd-z", "ctrl-z"), Undo, ctx),
+        KeyBinding::new(keys("cmd-shift-z", "ctrl-shift-z"), Redo, ctx),
     ]);
     if cfg!(target_os = "macos") {
         cx.bind_keys([
@@ -86,7 +97,14 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("alt-backspace", DeleteWordBack, ctx),
             KeyBinding::new("alt-delete", DeleteWordForward, ctx),
             KeyBinding::new("cmd-backspace", DeleteToStart, ctx),
+            // Option and the arrows go a word at a time.
+            KeyBinding::new("alt-left", WordLeft, ctx),
+            KeyBinding::new("alt-right", WordRight, ctx),
+            KeyBinding::new("alt-shift-left", SelectWordLeft, ctx),
+            KeyBinding::new("alt-shift-right", SelectWordRight, ctx),
         ]);
+    } else {
+        cx.bind_keys([KeyBinding::new("ctrl-y", Redo, ctx)]);
     }
     // Only a field that wraps has lines to break, indent and select across.
     let ctx = Some("TextInput && multiline");
@@ -214,6 +232,38 @@ fn word_end(content: &str, offset: usize) -> usize {
     end
 }
 
+/// Where Option+Left lands from `offset`, as on a Mac: back past the spaces,
+/// marks and line breaks before it, then to the start of the word there.
+fn previous_word_start(content: &str, offset: usize) -> usize {
+    let mut start = offset;
+    let mut in_word = false;
+    for (at, c) in content[..offset].char_indices().rev() {
+        let word = char_kind(c) == CharKind::Word;
+        if in_word && !word {
+            break;
+        }
+        in_word |= word;
+        start = at;
+    }
+    start
+}
+
+/// Where Option+Right lands from `offset`: the same as
+/// `previous_word_start`, forward to the end of the next word.
+fn next_word_end(content: &str, offset: usize) -> usize {
+    let mut end = offset;
+    let mut in_word = false;
+    for (at, c) in content[offset..].char_indices() {
+        let word = char_kind(c) == CharKind::Word;
+        if in_word && !word {
+            break;
+        }
+        in_word |= word;
+        end = offset + at + c.len_utf8();
+    }
+    end
+}
+
 /// One row of text on screen: a whole line, or a piece of a wrapped one.
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
@@ -322,6 +372,94 @@ impl Layout {
     }
 }
 
+/// A run of edits undone as one step: typing a word, or erasing a
+/// character at a time. Anything else is a step of its own.
+#[derive(Clone, Copy, PartialEq)]
+enum Run {
+    Typing,
+    Erasing,
+}
+
+/// A field's text and selection as they were, to go back to.
+#[derive(Clone, Debug, PartialEq)]
+struct Snapshot {
+    content: String,
+    selected_range: Range<usize>,
+    selection_reversed: bool,
+}
+
+/// Whether typing `text` at `at` in `content` carries on the run of typing
+/// before it: a space after a word starts a new step, so each word is
+/// undone on its own.
+fn continues_typing(content: &str, at: usize, text: &str) -> bool {
+    let after_word = content[..at]
+        .chars()
+        .next_back()
+        .is_some_and(|c| !c.is_whitespace());
+    !(text.starts_with(char::is_whitespace) && after_word)
+}
+
+/// What a field held before each step, to undo, and before each step
+/// undone, to redo.
+#[derive(Default)]
+struct History {
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    /// The run the last edit was part of; moving the cursor ends it.
+    run: Option<Run>,
+}
+
+impl History {
+    /// Whether an edit that puts `text` in place of `range` in `content`,
+    /// as part of `run`, carries on the last step rather than making one
+    /// of its own.
+    fn continues(&self, content: &str, range: &Range<usize>, text: &str, run: Option<Run>) -> bool {
+        run.is_some()
+            && run == self.run
+            && match run {
+                Some(Run::Typing) => {
+                    range.is_empty() && continues_typing(content, range.start, text)
+                }
+                Some(Run::Erasing) => text.is_empty(),
+                None => false,
+            }
+    }
+
+    /// Notes an edit about to be made as part of `run`. `before`, what the
+    /// field held until then, is the step's to go back to; there is none
+    /// when the edit carries on the last step.
+    fn edit(&mut self, before: Option<Snapshot>, run: Option<Run>) {
+        self.redo.clear();
+        if let Some(before) = before {
+            self.undo.push(before);
+            if self.undo.len() > UNDO_LIMIT {
+                self.undo.remove(0);
+            }
+        }
+        self.run = run;
+    }
+
+    /// What to go back to from `now`, which is kept to redo.
+    fn undo(&mut self, now: Snapshot) -> Option<Snapshot> {
+        let before = self.undo.pop()?;
+        self.redo.push(now);
+        self.run = None;
+        Some(before)
+    }
+
+    /// What to go forward to again from `now`, which is kept to undo.
+    fn redo(&mut self, now: Snapshot) -> Option<Snapshot> {
+        let after = self.redo.pop()?;
+        self.undo.push(now);
+        self.run = None;
+        Some(after)
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 pub enum TextInputEvent {
     Changed,
     Submit,
@@ -339,7 +477,9 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<Layout>,
     last_bounds: Option<Bounds<Pixels>>,
-    is_selecting: bool,
+    /// While the mouse is down: what the press selected, and what a drag
+    /// from it goes by, a character, a word or a line at a time.
+    selecting: Option<(Unit, Range<usize>)>,
     /// Wraps long text onto further rows, growing up to [`MAX_ROWS`] of
     /// them, and takes line breaks.
     multiline: bool,
@@ -350,6 +490,8 @@ pub struct TextInput {
     /// How far along its row the cursor was when it set off up or down, so
     /// that passing through a short row does not pull it to the left.
     column: Option<Pixels>,
+    /// The steps that ⌘Z undoes and ⌘⇧Z redoes.
+    history: History,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -365,11 +507,12 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
-            is_selecting: false,
+            selecting: None,
             multiline: false,
             scroll_top: px(0.),
             reveal_cursor: false,
             column: None,
+            history: History::default(),
         }
     }
 
@@ -396,20 +539,14 @@ impl TextInput {
     pub fn select_everything(&mut self, cx: &mut Context<Self>) {
         self.selection_reversed = false;
         self.selected_range = 0..self.content.len();
+        self.history.run = None;
         cx.notify();
     }
 
-    /// Types `text` at the cursor, in place of whatever is selected.
+    /// Types `text` at the cursor, in place of whatever is selected, as a
+    /// step that can be undone.
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
-        let range = self.selected_range.clone();
-        self.content.replace_range(range.clone(), text);
-        let end = range.start + text.len();
-        self.selected_range = end..end;
-        self.marked_range = None;
-        self.reveal_cursor = true;
-        self.column = None;
-        cx.emit(TextInputEvent::Changed);
-        cx.notify();
+        self.replace(self.selected_range.clone(), text, None, cx);
     }
 
     /// Where the cursor is, as a byte offset into the text.
@@ -417,13 +554,30 @@ impl TextInput {
         self.cursor_offset()
     }
 
-    /// Puts `text` in place of `range`, with the cursor after it.
+    /// Puts `text` in place of `range`, with the cursor after it, as a step
+    /// that can be undone.
     pub fn replace_range(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
-        self.selected_range = range;
-        self.insert(text, cx);
+        self.replace(range, text, None, cx);
     }
 
+    /// Starts the field over holding `text`, with the cursor at its end and
+    /// nothing to undo.
+    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.content = text.to_string();
+        self.selected_range = text.len()..text.len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.reveal_cursor = true;
+        self.column = None;
+        self.history.clear();
+        cx.emit(TextInputEvent::Changed);
+        cx.notify();
+    }
+
+    /// Empties the field, forgetting what could be undone: what was sent
+    /// or searched for does not come back with ⌘Z.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.history.clear();
         if self.content.is_empty() {
             return;
         }
@@ -433,6 +587,89 @@ impl TextInput {
         self.scroll_top = px(0.);
         cx.emit(TextInputEvent::Changed);
         cx.notify();
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            content: self.content.clone(),
+            selected_range: self.selected_range.clone(),
+            selection_reversed: self.selection_reversed,
+        }
+    }
+
+    /// Notes an edit about to put `text` in place of `range`, as part of
+    /// `run`, so that it can be undone.
+    fn record(&mut self, range: &Range<usize>, text: &str, run: Option<Run>) {
+        if range.is_empty() && text.is_empty() {
+            // Nothing changes, as with Backspace at the start: no step to
+            // undo, and what was undone can still be redone.
+            return;
+        }
+        let before =
+            (!self.history.continues(&self.content, range, text, run)).then(|| self.snapshot());
+        self.history.edit(before, run);
+    }
+
+    /// Puts `text` in place of `range`, with the cursor after it, as a step
+    /// that can be undone or as part of the `run` of steps before it.
+    fn replace(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        run: Option<Run>,
+        cx: &mut Context<Self>,
+    ) {
+        self.record(&range, text, run);
+        self.splice(range, text, cx);
+    }
+
+    /// Puts `text` in place of `range`, with the cursor after it.
+    fn splice(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        self.content.replace_range(range.clone(), text);
+        let end = range.start + text.len();
+        self.selected_range = end..end;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.reveal_cursor = true;
+        self.column = None;
+        cx.emit(TextInputEvent::Changed);
+        cx.notify();
+    }
+
+    /// Puts back what the field held, from undoing or redoing.
+    fn restore(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+        self.content = snapshot.content;
+        self.selected_range = snapshot.selected_range;
+        self.selection_reversed = snapshot.selection_reversed;
+        self.marked_range = None;
+        self.reveal_cursor = true;
+        self.column = None;
+        cx.emit(TextInputEvent::Changed);
+        cx.notify();
+    }
+
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        let now = self.snapshot();
+        if let Some(before) = self.history.undo(now) {
+            self.restore(before, cx);
+        }
+    }
+
+    fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        let now = self.snapshot();
+        if let Some(after) = self.history.redo(now) {
+            self.restore(after, cx);
+        }
+    }
+
+    /// The selection, or else the cursor and what lies from it to `to`.
+    fn selection_or(&self, to: usize) -> Range<usize> {
+        if self.selected_range.is_empty() {
+            let cursor = self.cursor_offset();
+            cursor.min(to)..cursor.max(to)
+        } else {
+            self.selected_range.clone()
+        }
     }
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
@@ -472,61 +709,80 @@ impl TextInput {
         self.move_to(line_end(&self.content, self.cursor_offset()), cx);
     }
 
-    fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            self.select_to(self.previous_boundary(self.cursor_offset()), cx)
-        }
-        self.replace_text_in_range(None, "", window, cx)
+    /// Option+Left on a Mac: to the start of the word before the cursor.
+    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(
+            previous_word_start(&self.content, self.selected_range.start),
+            cx,
+        );
     }
 
-    fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            self.select_to(self.next_boundary(self.cursor_offset()), cx)
-        }
-        self.replace_text_in_range(None, "", window, cx)
+    /// Option+Right on a Mac: to the end of the word after the cursor.
+    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(next_word_end(&self.content, self.selected_range.end), cx);
     }
 
-    fn delete_to_start(&mut self, _: &DeleteToStart, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(previous_word_start(&self.content, self.cursor_offset()), cx);
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(next_word_end(&self.content, self.cursor_offset()), cx);
+    }
+
+    fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
+        let range = self.selection_or(self.previous_boundary(self.cursor_offset()));
+        self.replace(range, "", Some(Run::Erasing), cx)
+    }
+
+    fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
+        let range = self.selection_or(self.next_boundary(self.cursor_offset()));
+        self.replace(range, "", Some(Run::Erasing), cx)
+    }
+
+    fn delete_to_start(&mut self, _: &DeleteToStart, _: &mut Window, cx: &mut Context<Self>) {
         let cursor = self.cursor_offset();
         let mut start = line_start(&self.content, cursor);
         if start == cursor {
             // Nothing left on this line: take the line break before it.
             start = self.previous_boundary(cursor);
         }
-        self.selected_range = start..cursor;
-        self.selection_reversed = false;
-        self.replace_text_in_range(None, "", window, cx)
+        self.replace(start..cursor, "", None, cx)
     }
 
     /// Ctrl+Delete, and Option+Delete on a Mac: the word before the cursor,
     /// or what is selected.
-    fn delete_word_back(&mut self, _: &DeleteWordBack, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            let cursor = self.cursor_offset();
-            self.selected_range = word_start(&self.content, cursor)..cursor;
-            self.selection_reversed = false;
-        }
-        self.replace_text_in_range(None, "", window, cx)
+    fn delete_word_back(&mut self, _: &DeleteWordBack, _: &mut Window, cx: &mut Context<Self>) {
+        let range = self.selection_or(word_start(&self.content, self.cursor_offset()));
+        self.replace(range, "", Some(Run::Erasing), cx)
     }
 
     /// Ctrl or Option with the forward Delete key: the word after the cursor.
-    fn delete_word_forward(&mut self, _: &DeleteWordForward, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            let cursor = self.cursor_offset();
-            self.selected_range = cursor..word_end(&self.content, cursor);
-            self.selection_reversed = false;
-        }
-        self.replace_text_in_range(None, "", window, cx)
+    fn delete_word_forward(
+        &mut self,
+        _: &DeleteWordForward,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = self.selection_or(word_end(&self.content, self.cursor_offset()));
+        self.replace(range, "", Some(Run::Erasing), cx)
     }
 
-    fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
-        let start = self.selected_range.start;
-        let text = line_break_at(&self.content, start);
-        self.replace_text_in_range(None, &text, window, cx)
+    /// What typing replaces: the text being composed, or else the selection.
+    fn typing_range(&self) -> Range<usize> {
+        self.marked_range
+            .clone()
+            .unwrap_or_else(|| self.selected_range.clone())
     }
 
-    fn indent(&mut self, _: &Indent, window: &mut Window, cx: &mut Context<Self>) {
-        self.replace_text_in_range(None, INDENT, window, cx)
+    fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) {
+        let range = self.typing_range();
+        let text = line_break_at(&self.content, range.start);
+        self.replace(range, &text, Some(Run::Typing), cx)
+    }
+
+    fn indent(&mut self, _: &Indent, _: &mut Window, cx: &mut Context<Self>) {
+        self.replace(self.typing_range(), INDENT, Some(Run::Typing), cx)
     }
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
@@ -612,28 +868,61 @@ impl TextInput {
         cx.notify();
     }
 
+    /// A click puts the cursor there, a second selects the word and a third
+    /// the line; Shift carries the selection there instead.
     fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.is_selecting = true;
+        let offset = self.index_for_mouse_position(event.position);
         if event.modifiers.shift {
-            self.select_to(self.index_for_mouse_position(event.position), cx);
-        } else {
-            self.move_to(self.index_for_mouse_position(event.position), cx)
+            self.select_to(offset, cx);
+            // A drag carries on from the end that stays put.
+            let fixed = if self.selection_reversed {
+                self.selected_range.end
+            } else {
+                self.selected_range.start
+            };
+            self.selecting = Some((Unit::Character, fixed..fixed));
+            return;
         }
+        let unit = Unit::for_clicks(event.click_count);
+        let pressed = unit.at(&self.content, offset);
+        self.selecting = Some((unit, pressed.clone()));
+        self.select_range(pressed, false, cx);
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        self.is_selecting = false;
+        self.selecting = None;
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), cx);
+    /// The mouse, still down, moved to `position`, which may be outside the
+    /// field: the selection reaches from what the press took to the
+    /// character, word or line there.
+    fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some((unit, pressed)) = self.selecting.clone() else {
+            return;
+        };
+        let head = unit.at(&self.content, self.index_for_mouse_position(position));
+        let reversed = head.start < pressed.start;
+        let range = selection::extended(&pressed, head);
+        if range != self.selected_range || reversed != self.selection_reversed {
+            self.select_range(range, reversed, cx);
         }
     }
 
-    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+    /// Selects `range`, with the cursor at its start if `reversed`,
+    /// otherwise at its end.
+    fn select_range(&mut self, range: Range<usize>, reversed: bool, cx: &mut Context<Self>) {
+        self.selection_reversed = reversed && !range.is_empty();
+        self.selected_range = range;
+        self.reveal_cursor = true;
+        self.column = None;
+        self.history.run = None;
+        cx.notify()
+    }
+
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace_text_in_range(None, &pasted(&text, self.multiline), window, cx);
+            let text = pasted(&text, self.multiline);
+            self.replace(self.typing_range(), &text, None, cx);
         }
     }
 
@@ -649,19 +938,22 @@ impl TextInput {
         ));
     }
 
-    fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+    fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
-            self.replace_text_in_range(None, "", window, cx)
+            self.replace(self.selected_range.clone(), "", None, cx)
         }
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
+        self.selection_reversed = false;
         self.reveal_cursor = true;
         self.column = None;
+        // Typing somewhere else is a new step.
+        self.history.run = None;
         cx.notify()
     }
 
@@ -697,6 +989,7 @@ impl TextInput {
         }
         self.reveal_cursor = true;
         self.column = None;
+        self.history.run = None;
         cx.notify()
     }
 
@@ -802,15 +1095,19 @@ impl EntityInputHandler for TextInput {
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
-
-        self.content =
-            self.content[0..range.start].to_owned() + new_text + &self.content[range.end..];
-        self.selected_range = range.start + new_text.len()..range.start + new_text.len();
-        self.marked_range.take();
-        self.reveal_cursor = true;
-        self.column = None;
-        cx.emit(TextInputEvent::Changed);
-        cx.notify();
+        let run = if new_text.is_empty() {
+            Run::Erasing
+        } else {
+            Run::Typing
+        };
+        if self.marked_range.is_some() {
+            // What an input method composed is written out: its step began
+            // when the composing did.
+            self.history.edit(None, Some(run));
+        } else {
+            self.record(&range, new_text, Some(run));
+        }
+        self.splice(range, new_text, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -826,6 +1123,11 @@ impl EntityInputHandler for TextInput {
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        // An input method's tries are one step with what it writes out,
+        // from when it began.
+        if self.marked_range.is_none() {
+            self.record(&range, new_text, Some(Run::Typing));
+        }
 
         self.content =
             self.content[0..range.start].to_owned() + new_text + &self.content[range.end..];
@@ -1117,6 +1419,24 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
+        // A drag goes on selecting wherever the pointer goes, past the
+        // field's edges too, until the button comes up.
+        if self.input.read(cx).selecting.is_some() {
+            let input = self.input.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                input.update(cx, |input, cx| {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        input.drag_to(event.position, cx);
+                    } else {
+                        // Let go of outside the window.
+                        input.selecting = None;
+                    }
+                });
+            });
+        }
         let layout = prepaint.layout.take().unwrap();
         let scroll_top = prepaint.scroll_top;
         let line_height = layout.line_height;
@@ -1175,6 +1495,12 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
@@ -1196,7 +1522,6 @@ impl Render for TextInput {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
             .line_height(px(20.))
             .child(TextElement { input: cx.entity() })
     }
@@ -1265,6 +1590,157 @@ mod tests {
         assert_eq!(forward("   \nnext"), "|\nnext");
         assert_eq!(forward("wörld!"), "|!");
         assert_eq!(forward(""), "|");
+    }
+
+    #[test]
+    fn option_and_the_arrows_go_a_word_at_a_time() {
+        let left = |content: &str, from: usize| {
+            let at = previous_word_start(content, from);
+            format!("{}|{}", &content[..at], &content[at..])
+        };
+        let right = |content: &str, from: usize| {
+            let at = next_word_end(content, from);
+            format!("{}|{}", &content[..at], &content[at..])
+        };
+        assert_eq!(left("fix the parser", 14), "fix the |parser");
+        assert_eq!(left("fix the parser", 8), "fix |the parser");
+        // From inside a word, to its start.
+        assert_eq!(left("fix the parser", 10), "fix the |parser");
+        // Marks and line breaks are passed over, as spaces are.
+        assert_eq!(left("call foo();", 11), "call |foo();");
+        assert_eq!(left("open view.rs", 12), "open view.|rs");
+        assert_eq!(left("first\nsecond", 6), "|first\nsecond");
+        assert_eq!(left("héllo wörld", "héllo wörld".len()), "héllo |wörld");
+        assert_eq!(left("  ", 2), "|  ");
+        assert_eq!(left("", 0), "|");
+
+        assert_eq!(right("fix the parser", 0), "fix| the parser");
+        assert_eq!(right("fix the parser", 3), "fix the| parser");
+        assert_eq!(right("fix the parser", 5), "fix the| parser");
+        assert_eq!(right("();x", 0), "();x|");
+        assert_eq!(right("end\n  next", 3), "end\n  next|");
+        assert_eq!(right("wörld!", 0), "wörld|!");
+        assert_eq!(right("tail ", 4), "tail |");
+    }
+
+    /// A field's text and its history, edited at the end as typing there
+    /// edits it.
+    #[derive(Default)]
+    struct Field {
+        text: String,
+        history: History,
+    }
+
+    impl Field {
+        fn snapshot(&self) -> Snapshot {
+            let end = self.text.len();
+            Snapshot {
+                content: self.text.clone(),
+                selected_range: end..end,
+                selection_reversed: false,
+            }
+        }
+
+        fn edit(&mut self, range: Range<usize>, text: &str, run: Option<Run>) {
+            if range.is_empty() && text.is_empty() {
+                return;
+            }
+            let before =
+                (!self.history.continues(&self.text, &range, text, run)).then(|| self.snapshot());
+            self.history.edit(before, run);
+            self.text.replace_range(range, text);
+        }
+
+        fn type_out(&mut self, text: &str) {
+            for c in text.chars() {
+                let end = self.text.len();
+                self.edit(end..end, &c.to_string(), Some(Run::Typing));
+            }
+        }
+
+        fn erase(&mut self, characters: usize) {
+            for _ in 0..characters {
+                let end = self.text.len();
+                let start = self.text.char_indices().next_back().map_or(0, |(at, _)| at);
+                self.edit(start..end, "", Some(Run::Erasing));
+            }
+        }
+
+        fn undo(&mut self) -> Option<String> {
+            let before = self.history.undo(self.snapshot())?;
+            self.text = before.content;
+            Some(self.text.clone())
+        }
+
+        fn redo(&mut self) -> Option<String> {
+            let after = self.history.redo(self.snapshot())?;
+            self.text = after.content;
+            Some(self.text.clone())
+        }
+    }
+
+    #[test]
+    fn typing_is_undone_a_word_at_a_time_and_redone() {
+        let mut field = Field::default();
+        field.type_out("fix the bug");
+        assert_eq!(field.undo().as_deref(), Some("fix the"));
+        assert_eq!(field.undo().as_deref(), Some("fix"));
+        assert_eq!(field.undo().as_deref(), Some(""));
+        assert_eq!(field.undo(), None);
+        assert_eq!(field.redo().as_deref(), Some("fix"));
+        assert_eq!(field.redo().as_deref(), Some("fix the"));
+        assert_eq!(field.redo().as_deref(), Some("fix the bug"));
+        assert_eq!(field.redo(), None);
+
+        // Something new forgets what was undone.
+        field.undo();
+        field.type_out("!");
+        assert_eq!(field.text, "fix the!");
+        assert_eq!(field.redo(), None);
+        assert_eq!(field.undo().as_deref(), Some("fix the"));
+    }
+
+    #[test]
+    fn erasing_is_one_step_and_moving_ends_a_run() {
+        let mut field = Field::default();
+        field.type_out("hello");
+        field.erase(3);
+        assert_eq!(field.text, "he");
+        assert_eq!(field.undo().as_deref(), Some("hello"));
+        assert_eq!(field.undo().as_deref(), Some(""));
+
+        let mut field = Field::default();
+        field.type_out("ab");
+        // The cursor went somewhere and came back.
+        field.history.run = None;
+        field.type_out("cd");
+        assert_eq!(field.undo().as_deref(), Some("ab"));
+
+        // A paste is a step of its own, even in the middle of typing.
+        let mut field = Field::default();
+        field.type_out("see ");
+        field.edit(4..4, "log.txt", None);
+        field.type_out("now");
+        assert_eq!(field.undo().as_deref(), Some("see log.txt"));
+        assert_eq!(field.undo().as_deref(), Some("see "));
+    }
+
+    #[test]
+    fn deleting_nothing_is_not_a_step() {
+        let mut field = Field::default();
+        field.type_out("hello");
+        // Backspace with the cursor moved to the start.
+        field.history.run = None;
+        field.edit(0..0, "", Some(Run::Erasing));
+        field.history.run = None;
+        field.type_out("!");
+        assert_eq!(field.undo().as_deref(), Some("hello"));
+        // Nor does it forget what was undone.
+        field.edit(0..0, "", Some(Run::Erasing));
+        assert_eq!(field.redo().as_deref(), Some("hello!"));
+        assert_eq!(field.undo().as_deref(), Some("hello"));
+        assert_eq!(field.undo().as_deref(), Some(""));
+        assert_eq!(field.undo(), None);
     }
 
     #[test]

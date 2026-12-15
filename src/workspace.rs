@@ -990,6 +990,41 @@ impl Workspace {
         pane.update(cx, |pane, cx| pane.add_item(PaneItem::Agent(view), window, cx));
     }
 
+    /// `/new` in chat `item`: a new chat in the same folder, on the same
+    /// model and level of thinking, takes its tab. The old chat is stopped
+    /// and stays in the agent's history.
+    fn start_chat_over(
+        &mut self,
+        pane: &Entity<Pane>,
+        item: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(PaneItem::Agent(view)) = pane
+            .read(cx)
+            .items()
+            .iter()
+            .find(|tab| tab.entity_id() == item)
+            .cloned()
+        else {
+            return;
+        };
+        let options = {
+            let view = view.read(cx);
+            AgentOptions {
+                agent: view.agent,
+                remote: view.remote().cloned(),
+                cwd: view.cwd(),
+                resume: None,
+                title: None,
+                model: view.picked_model().map(str::to_owned),
+                effort: view.picked_effort().map(str::to_owned),
+            }
+        };
+        let replacement = cx.new(|cx| AgentView::new(options, window, cx));
+        self.replace_tab(pane, item, PaneItem::Agent(replacement), window, cx);
+    }
+
     /// Shows an agent's chat in a terminal instead of as a page, or as a
     /// page instead of in a terminal, in the same place among the tabs.
     fn switch_view(
@@ -1559,6 +1594,7 @@ impl Workspace {
             PaneEvent::NewChat { agent, model } => {
                 self.spawn_chat(pane, Some((*agent, model.clone())), window, cx)
             }
+            PaneEvent::StartOver { item } => self.start_chat_over(pane, *item, window, cx),
             PaneEvent::SignIn { chat } => self.sign_in(pane, chat.clone(), window, cx),
             PaneEvent::Review { path, line, chat } => {
                 self.review_file(path.clone(), *line, chat.clone(), window, cx)

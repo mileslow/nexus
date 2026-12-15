@@ -86,15 +86,54 @@ pub fn part(selected: &Range<Place>, row: usize, piece: usize, text: &str) -> Op
     })
 }
 
-/// What a drag to `head` covers, when the press that began it covered `anchor`.
-fn extended(anchor: &Range<Place>, head: Place) -> Range<Place> {
-    if head < anchor.start {
-        head..anchor.end
-    } else if head > anchor.end {
-        anchor.start..head
-    } else {
-        anchor.clone()
+/// What a press takes, and a drag from it goes by: a character, or the
+/// word or the line, for one, two or three clicks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Unit {
+    #[default]
+    Character,
+    Word,
+    Line,
+}
+
+impl Unit {
+    pub fn for_clicks(clicks: usize) -> Self {
+        match clicks {
+            0 | 1 => Unit::Character,
+            2 => Unit::Word,
+            _ => Unit::Line,
+        }
     }
+
+    /// What of `text` the unit at the gap `offset` covers: for a character,
+    /// just the gap.
+    pub fn at(self, text: &str, offset: usize) -> Range<usize> {
+        match self {
+            Unit::Character => {
+                let offset = floor(text, offset);
+                offset..offset
+            }
+            Unit::Word => word_at(text, offset),
+            Unit::Line => line_at(text, offset),
+        }
+    }
+}
+
+/// The places that bytes `range` of `place`'s piece of text are at.
+fn within(place: Place, range: Range<usize>) -> Range<Place> {
+    Place {
+        offset: range.start,
+        ..place
+    }..Place {
+        offset: range.end,
+        ..place
+    }
+}
+
+/// What a drag covers when the press that began it covered `anchor` and
+/// the pointer is on `head`, the unit there: both, and all between.
+pub fn extended<T: Ord + Clone>(anchor: &Range<T>, head: Range<T>) -> Range<T> {
+    anchor.start.clone().min(head.start)..anchor.end.clone().max(head.end)
 }
 
 /// The word that the gap at `offset` touches; failing that, one character.
@@ -202,6 +241,8 @@ pub struct Selection {
     /// The end that moves is the front one: the drag went backwards.
     reversed: bool,
     dragging: bool,
+    /// What the drag goes by, as the press that began it took.
+    unit: Unit,
     /// Where to draw a text cursor, in a view that has one.
     cursor: Option<Place>,
     /// The link the press landed on, until the pointer selects something.
@@ -323,27 +364,21 @@ impl Selection {
 
     /// Begins a selection where the mouse went down: at that point, or with
     /// the word or the line there for a second or third click. `extend`
-    /// instead carries the selection there from where it last began.
+    /// instead carries the selection there from where it last began. A
+    /// drag from it goes a word or a line at a time in the same way.
     pub fn press(&mut self, position: Point<Pixels>, clicks: usize, extend: bool) {
         let Some((place, text)) = self.place_at(position) else {
             self.clear();
             return;
         };
-        let within = |range: Range<usize>| {
-            let at = |offset| Place { offset, ..place };
-            at(range.start)..at(range.end)
-        };
-        let pressed = match clicks {
-            0 | 1 => within(place.offset..place.offset),
-            2 => within(word_at(&text, place.offset)),
-            _ => within(line_at(&text, place.offset)),
-        };
+        self.unit = Unit::for_clicks(clicks);
+        let pressed = within(place, self.unit.at(&text, place.offset));
         self.pressed_link = self.link_at(position);
         self.dragging = true;
         match &self.anchor {
             Some(anchor) if extend => {
                 self.reversed = place < anchor.start;
-                self.selected = Some(extended(anchor, place));
+                self.selected = Some(extended(anchor, pressed));
             }
             _ => {
                 self.reversed = false;
@@ -359,13 +394,16 @@ impl Selection {
         if !self.dragging {
             return false;
         }
-        let Some((head, _)) = self.place_at(position) else {
+        let Some((head, text)) = self.place_at(position) else {
             return false;
         };
         let Some(anchor) = &self.anchor else {
             return false;
         };
-        let selected = Some(extended(anchor, head));
+        let selected = Some(extended(
+            anchor,
+            within(head, self.unit.at(&text, head.offset)),
+        ));
         let changed = selected != self.selected;
         self.reversed = head < anchor.start;
         self.selected = selected;
@@ -641,9 +679,37 @@ mod tests {
     #[test]
     fn dragging_extends_what_the_press_selected() {
         let word = place(2, 0, 4)..place(2, 0, 9);
-        assert_eq!(extended(&word, place(2, 0, 6)), word);
-        assert_eq!(extended(&word, place(3, 1, 2)), place(2, 0, 4)..place(3, 1, 2));
-        assert_eq!(extended(&word, place(0, 2, 7)), place(0, 2, 7)..place(2, 0, 9));
+        let gap = |at: Place| at..at;
+        assert_eq!(extended(&word, gap(place(2, 0, 6))), word);
+        assert_eq!(
+            extended(&word, gap(place(3, 1, 2))),
+            place(2, 0, 4)..place(3, 1, 2)
+        );
+        assert_eq!(
+            extended(&word, gap(place(0, 2, 7))),
+            place(0, 2, 7)..place(2, 0, 9)
+        );
+    }
+
+    #[test]
+    fn a_drag_from_a_double_or_triple_click_goes_by_words_or_lines() {
+        let text = "let total_count = 4;\nnext  line";
+        assert_eq!(Unit::for_clicks(1), Unit::Character);
+        assert_eq!(Unit::for_clicks(2), Unit::Word);
+        assert_eq!(Unit::for_clicks(3), Unit::Line);
+        assert_eq!(Unit::Character.at(text, 6), 6..6);
+
+        // Double-clicked "total_count", then dragged back into "let" and
+        // on into "next": the whole of each word comes along.
+        let word = Unit::Word.at(text, 6);
+        assert_eq!(extended(&word, Unit::Word.at(text, 1)), 0..15);
+        assert_eq!(extended(&word, Unit::Word.at(text, 23)), 4..25);
+        // Within the word it stays the word.
+        assert_eq!(extended(&word, Unit::Word.at(text, 10)), 4..15);
+
+        // Triple-clicked the first line, then dragged into the second.
+        let line = Unit::Line.at(text, 6);
+        assert_eq!(extended(&line, Unit::Line.at(text, 23)), 0..31);
     }
 
     #[test]

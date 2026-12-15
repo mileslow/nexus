@@ -106,6 +106,9 @@ pub enum PaneEvent {
     /// A chat in this pane picked a model of the other agent after it had
     /// begun: start a new chat on that model beside it.
     NewChat { agent: Agent, model: String },
+    /// `/new` was typed in chat `item`: a new chat on the same model takes
+    /// its place.
+    StartOver { item: EntityId },
     /// A chat in this pane asked for its agent to be signed in.
     SignIn { chat: WeakEntity<AgentView> },
     /// The `+` was clicked: offer a choice of what the new tab runs, in a
@@ -586,6 +589,9 @@ impl Pane {
                 AgentEvent::NewChat { agent, model } => cx.emit(PaneEvent::NewChat {
                     agent: *agent,
                     model: model.clone(),
+                }),
+                AgentEvent::StartOver => cx.emit(PaneEvent::StartOver {
+                    item: agent.entity_id(),
                 }),
                 AgentEvent::SignIn => cx.emit(PaneEvent::SignIn {
                     chat: agent.downgrade(),

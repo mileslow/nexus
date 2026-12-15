@@ -166,8 +166,9 @@ searchable list.
   the same place.
 - **Text you can copy.** Drag over the text of a file, in the formatted page
   or in the source, to select it. A double-click takes a word, a triple-click
-  a line, and `⇧`-click carries the selection to the pointer; dragging past
-  the top or bottom scrolls. `⌘C` copies it, lists and tables included, and
+  a line, and dragging on from one goes a word or a line at a time, as in a
+  chat's page and its message box; `⇧`-click carries the selection to the
+  pointer, and dragging past the top or bottom scrolls. `⌘C` copies it, lists and tables included, and
   `⌘A` selects everything.
 - **A file viewer of its own.** Every file opens as a tab in the file
   viewer, between the sidebar and the terminals at full height and a third
@@ -352,6 +353,7 @@ for Windows. The Windows installer is described in
 | `⌘L` | `Ctrl+Shift+L` | Put what is selected in a file or terminal in a chat's box, with the file and lines it is from (with nothing selected in a file, the file's `@` mention) |
 | Click a pane's `+` | same | Choose what the new tab runs: a chat page or a terminal; `⇧`-click for a terminal at once |
 | `/model` in a chat's box | same | Open the list of models (`↑`/`↓` to move, `Return` to pick, `Esc` to close); `/model <name>` switches straight to the model the name fits |
+| `/new` in a chat's box | same | Start over: a new chat in the same tab, on the same model and level of thinking; the old one stays under Chats |
 | `/login` in a chat's box | same | Sign the chat's agent in, in a terminal beside the chat, on the machine the chat is on |
 | `/cd <folder>` in a chat's box | same | In a window on another machine, before the chat's first message: run the chat in that folder there |
 | `@` in a chat's box | same | Mention a file of the chat's folder (`↑`/`↓` to move, `Return` or `Tab` to pick, `Esc` to close) |
@@ -380,6 +382,9 @@ for Windows. The Windows installer is described in
 | `⌘↑` / `⌘↓` | `Ctrl+↑` / `Ctrl+↓` | In a chat page: snap the message you sent before / after the top of the view to the top, to step through what you asked; `⌘↓` from the last goes back to the end |
 | `⌃⌫` or `⌥⌫` / `⌃⌦` or `⌥⌦` | `Ctrl+Backspace` / `Ctrl+Delete` | In a text box (a chat's message box, a search field): delete the word before / after the cursor |
 | `⌘⌫` or `⌃U` | `Ctrl+U` | In a text box: delete to the start of the line |
+| `⌥←` / `⌥→` | | In a text box: move a word at a time (`⇧` to select as it goes) |
+| Drag, double-click, triple-click | same | In a text box: select from the pointer, the word, or the line; a drag on from a double- or triple-click goes a word or a line at a time, and keeps selecting past the box's edges |
+| `⌘Z` / `⌘⇧Z` | `Ctrl+Z` / `Ctrl+Shift+Z` or `Ctrl+Y` | In a text box: undo / redo, a word typed or a run of deleting at a time |
 | Right-click a terminal | same | Copy the selected text, split up / right / down / left, or close it; on a file path, show it in Finder (Explorer on Windows) or copy the path |
 | Right-click a tab | same | Bookmark or pin the agent chat it runs, open it in a terminal or as a page, close it, or bookmark and close; for a file's tab, show the file in Finder or copy its path |
 | Click an agent tab's icon | same | Copy the thread ID of the chat it runs (Claude Code's session ID, or Codex's thread ID); the icon turns to a check for a moment |
@@ -451,7 +456,8 @@ streams into a chat page's transcript, asking each for its models and
 finding the model `/model` names, working out what a file held before
 a chat changed it, line diffing and marking the words that changed, the pane layout tree,
 saved-state round trips, theme contrast, find matching, file search, reading
-Markdown, what a text selection covers and copies, editing text and merging
+Markdown, what a text selection covers and copies, moving by word and
+undoing a word at a time in a text box, editing text and merging
 it with changes made on disk, reducing chat logs to text
 for the agent, cutting a long chat down for its summary and reading the
 summary back, version comparison,
@@ -462,7 +468,7 @@ hand-over between two copies of the app. They run on macOS and Windows.
 ## Not yet
 
 - A chat page does not draw the CLIs' own settings menus, or their slash
-  commands other than `/model` and `/login`; **Terminal** opens the same chat in the
+  commands other than `/model`, `/new` and `/login`; **Terminal** opens the same chat in the
   full CLI for those. A chat opened in a terminal runs the CLI's default
   model, not the one picked on the page.
 - A chat on another machine cannot be opened in a terminal, takes no

@@ -196,6 +196,10 @@ pub enum AgentEvent {
     /// other agent's models, picked once this chat had begun, which cannot
     /// carry the conversation over.
     NewChat { agent: Agent, model: String },
+    /// `/new` was typed: put a new chat on the same model, and level of
+    /// thinking, in this one's place. This one stays in the agent's own
+    /// history, to be carried on from the list of chats.
+    StartOver,
     /// Sign the agent in, on the machine the chat runs on: its own command
     /// for that is run in a terminal beside the chat.
     SignIn,
@@ -255,6 +259,11 @@ fn says_signed_out(text: &str) -> bool {
     ]
     .iter()
     .any(|sign| text.contains(sign))
+}
+
+/// Whether the message box holds the command `/new`, and nothing else.
+fn is_new_command(text: &str) -> bool {
+    text.trim() == "/new"
 }
 
 /// Which of the person's messages, the rows `prompts` in order, to bring to
@@ -1066,6 +1075,11 @@ impl AgentView {
             window.focus(&self.composer.focus_handle(cx));
             return;
         }
+        if is_new_command(&text) {
+            self.composer.update(cx, |composer, cx| composer.clear(cx));
+            cx.emit(AgentEvent::StartOver);
+            return;
+        }
         // The agent's own `/login` needs its terminal, which is opened.
         if text == "/login" {
             self.composer.update(cx, |composer, cx| composer.clear(cx));
@@ -1154,7 +1168,8 @@ impl AgentView {
         let text = text.to_string();
         let input = cx.new(|cx| {
             let mut input = TextInput::multiline("", cx);
-            input.insert(&text, cx);
+            // ⌘Z stops at the message as it was sent.
+            input.set_text(&text, cx);
             input
         });
         let subscription = cx.subscribe_in(&input, window, |this, _, event: &TextInputEvent, window, cx| {
@@ -4764,6 +4779,15 @@ mod tests {
         let bare = command("");
         assert_eq!(command_description(&bare), None);
         assert_eq!(command_exit(&bare), None);
+    }
+
+    #[test]
+    fn only_slash_new_starts_over() {
+        assert!(is_new_command("/new"));
+        assert!(is_new_command("  /new \n"));
+        assert!(!is_new_command("/news"));
+        assert!(!is_new_command("/new tests for the parser"));
+        assert!(!is_new_command("start a /new chat"));
     }
 
     #[test]
