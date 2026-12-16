@@ -2121,11 +2121,15 @@ impl FileView {
     }
 
     fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        // With no edit to undo, the window brings back a tab closed by
+        // accident instead.
         let (true, Some(buffer)) = (self.typing(window), self.buffer.as_mut()) else {
+            cx.propagate();
             return;
         };
-        if let Some(edited) = buffer.undo() {
-            self.edited(edited, cx);
+        match buffer.undo() {
+            Some(edited) => self.edited(edited, cx),
+            None => cx.propagate(),
         }
     }
 

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     actions, anchored, deferred, div, point, prelude::*, relative, AnyElement, App, Axis,
@@ -37,6 +37,7 @@ use crate::tab_summary::Summaries;
 use crate::terminal::{shell, SpawnOptions, Status, TerminalEvent, TerminalView};
 use crate::theme;
 use crate::theme_picker::ThemePicker;
+use crate::undo_close::{self, UndoClose};
 use crate::update::UpdateBadge;
 use crate::windows;
 
@@ -76,6 +77,12 @@ actions!(
 );
 
 const TICK: Duration = Duration::from_millis(700);
+/// How long a tab closed by hand keeps running out of sight, so that `⌘Z`
+/// brings it back just as it was. After that it ends, and `⌘Z` starts it
+/// again the way a window's layout is restored.
+const CLOSED_LIVE_FOR: Duration = Duration::from_secs(10);
+/// How many closed tabs a window keeps for `⌘Z`.
+const CLOSED_KEPT: usize = 20;
 /// Save the layout every this many ticks (about two seconds).
 const SAVE_EVERY: usize = 3;
 /// How many ticks apart the window's chats are checked for a summary
@@ -189,6 +196,40 @@ pub struct Workspace {
     pinned_chats: BTreeSet<String>,
     /// What each tab is about, while that panel is open.
     summary_panel: Option<Entity<SummaryPanel>>,
+    /// Tabs closed by hand, the last closed last, for `⌘Z` to bring back.
+    closed: Vec<ClosedTab>,
+}
+
+/// A tab closed by hand, kept so `⌘Z` can put it back where it was.
+struct ClosedTab {
+    id: EntityId,
+    /// When it closed: `⌘Z` undoes whichever close came last.
+    at: Instant,
+    /// The pane it was in, kept even when closing the tab removed it.
+    pane: Entity<Pane>,
+    index: usize,
+    /// The width its tab had been dragged to.
+    width: Option<Pixels>,
+    /// The tab itself, still running, for a short while after it closed:
+    /// the same shell with its scrollback, or the same chat mid-reply.
+    live: Option<PaneItem>,
+    /// How to start it again once the running one has been let go.
+    saved: SavedTab,
+    /// Where its pane was, when closing the tab removed the pane.
+    removed: Option<RemovedPane>,
+    /// Lets the running tab go when its time is up.
+    _let_go: Task<()>,
+}
+
+/// Where a pane was that closing its last tab removed.
+struct RemovedPane {
+    /// The layout just before and just after: while nothing else has
+    /// changed it, going back to the one before is exact.
+    before: Node<Entity<Pane>>,
+    after: Node<Entity<Pane>>,
+    /// A pane that was beside it, and on which side of that pane, for when
+    /// the layout has changed since.
+    beside: Option<(Entity<Pane>, Direction)>,
 }
 
 struct ItemMenu {
@@ -312,6 +353,7 @@ impl Workspace {
             _tick: tick,
             pinned_chats: BTreeSet::new(),
             summary_panel: None,
+            closed: Vec::new(),
         };
 
         // Come back the way this workspace was left, if it has been open before.
@@ -331,6 +373,7 @@ impl Workspace {
         let place = this.place.clone();
         let handle = window.window_handle();
         cx.update_global::<Store, _>(|store, _| store.workspace_opened(&place, handle));
+        undo_close::window_opened(&place, cx);
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             let _ = weak.update(cx, |workspace, cx| workspace.window_closing(cx));
@@ -375,29 +418,40 @@ impl Workspace {
 
     /// The chat running in each agent terminal, so it can be resumed later.
     fn running_chats(&self, cx: &App) -> HashMap<EntityId, SavedChat> {
+        self.chats_among(&self.tiled_items(cx), cx)
+    }
+
+    /// Every tab in the tiled panes: the terminals and chats.
+    fn tiled_items(&self, cx: &App) -> Vec<PaneItem> {
+        self.panes()
+            .iter()
+            .flat_map(|pane| pane.read(cx).items().to_vec())
+            .collect()
+    }
+
+    /// The chat each of `items` has open, where that can be told.
+    fn chats_among(&self, items: &[PaneItem], cx: &App) -> HashMap<EntityId, SavedChat> {
         let mut chats = HashMap::new();
         // A chat shown as a page knows which chat it is.
-        for pane in self.panes() {
-            for item in pane.read(cx).items() {
-                let Some(view) = item.as_agent() else { continue };
-                let page = view.read(cx);
-                if let Some(id) = &page.session_id {
-                    chats.insert(
-                        view.entity_id(),
-                        SavedChat {
-                            agent: page.agent,
-                            id: id.clone(),
-                            title: page.title(),
-                        },
-                    );
-                }
+        for item in items {
+            let Some(view) = item.as_agent() else { continue };
+            let page = view.read(cx);
+            if let Some(id) = &page.session_id {
+                chats.insert(
+                    view.entity_id(),
+                    SavedChat {
+                        agent: page.agent,
+                        id: id.clone(),
+                        title: page.title(),
+                    },
+                );
             }
         }
         let sessions = self.sessions.read(cx);
-        let agents: Vec<_> = self
-            .terminals(cx)
-            .into_iter()
-            .filter_map(|(_, _, entity)| {
+        let agents: Vec<_> = items
+            .iter()
+            .filter_map(|item| {
+                let entity = item.as_terminal()?;
                 let terminal = entity.read(cx);
                 Some((entity.entity_id(), terminal.agent?, entity))
             })
@@ -460,32 +514,7 @@ impl Workspace {
                     .iter()
                     .map(|item| {
                         let width = pane.tab_width(item.entity_id()).map(f32::from);
-                        let zoom = item.zoom(cx).filter(|zoom| !is_normal_zoom(*zoom));
-                        match item {
-                            PaneItem::Terminal(terminal) => SavedTab::Terminal {
-                                cwd: terminal.read(cx).cwd(),
-                                chat: chats.get(&terminal.entity_id()).cloned(),
-                                view: None,
-                                model: None,
-                                effort: None,
-                                width,
-                                zoom,
-                            },
-                            PaneItem::Agent(view) => SavedTab::Terminal {
-                                cwd: view.read(cx).cwd(),
-                                chat: chats.get(&view.entity_id()).cloned(),
-                                view: Some(view.read(cx).agent),
-                                model: view.read(cx).picked_model().map(str::to_owned),
-                                effort: view.read(cx).picked_effort().map(str::to_owned),
-                                width,
-                                zoom,
-                            },
-                            PaneItem::File(file) => SavedTab::File {
-                                path: file.read(cx).path().to_path_buf(),
-                                width,
-                                zoom,
-                            },
-                        }
+                        saved_tab(item, chats.get(&item.entity_id()).cloned(), width, cx)
                     })
                     .collect();
                 SavedNode::Pane {
@@ -525,6 +554,8 @@ impl Workspace {
         self.save_layout(cx);
         let place = self.place.clone();
         cx.update_global::<Store, _>(|store, _| store.workspace_closed(&place));
+        // Another window's `⌘Z` can bring it back, from the layout just saved.
+        undo_close::window_closed(place, cx);
     }
 
     /// Rebuilds panes, tabs and sidebar from a remembered layout. Terminals
@@ -613,6 +644,57 @@ impl Workspace {
         Some(id)
     }
 
+    /// Starts a remembered tab again in `pane`: a terminal in its old
+    /// folder, resuming the chat it ran, or a chat shown as a page. A file
+    /// goes to the file viewer instead.
+    fn restore_tab(
+        &mut self,
+        pane: &Entity<Pane>,
+        tab: &SavedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match tab {
+            SavedTab::Terminal {
+                cwd,
+                chat,
+                view: Some(agent),
+                model,
+                effort,
+                ..
+            } => {
+                let options = AgentOptions {
+                    agent: *agent,
+                    remote: self.remote().cloned(),
+                    cwd: cwd.clone(),
+                    resume: chat.as_ref().map(|chat| chat.id.clone()),
+                    title: chat.as_ref().map(|chat| chat.title.clone()),
+                    model: model.clone(),
+                    effort: effort.clone(),
+                };
+                self.add_agent_view(pane, options, window, cx);
+            }
+            SavedTab::Terminal { cwd, chat, .. } => {
+                let options = SpawnOptions {
+                    cwd: cwd.clone(),
+                    command: chat
+                        .as_ref()
+                        .map(|chat| sessions::resume_command(chat.agent, &chat.id)),
+                    label: chat.as_ref().map(|chat| chat.title.clone()),
+                    agent: chat.as_ref().map(|chat| chat.agent),
+                    session_id: chat.as_ref().map(|chat| chat.id.clone()),
+                    workspace_root: self.root.clone(),
+                    ssh: None,
+                };
+                self.spawn_terminal(pane, Some(options), window, cx);
+            }
+            // Saved before the file viewer: the file goes there.
+            SavedTab::File { .. } => {
+                self.restore_file(tab, window, cx);
+            }
+        }
+    }
+
     fn restore_node(
         &mut self,
         node: &SavedNode,
@@ -624,45 +706,7 @@ impl Workspace {
                 let pane = self.create_pane(window, cx);
                 for tab in tabs {
                     let opened = pane.read(cx).items().len();
-                    match tab {
-                        SavedTab::Terminal {
-                            cwd,
-                            chat,
-                            view: Some(agent),
-                            model,
-                            effort,
-                            ..
-                        } => {
-                            let options = AgentOptions {
-                                agent: *agent,
-                                remote: self.remote().cloned(),
-                                cwd: cwd.clone(),
-                                resume: chat.as_ref().map(|chat| chat.id.clone()),
-                                title: chat.as_ref().map(|chat| chat.title.clone()),
-                                model: model.clone(),
-                                effort: effort.clone(),
-                            };
-                            self.add_agent_view(&pane, options, window, cx);
-                        }
-                        SavedTab::Terminal { cwd, chat, .. } => {
-                            let options = SpawnOptions {
-                                cwd: cwd.clone(),
-                                command: chat
-                                    .as_ref()
-                                    .map(|chat| sessions::resume_command(chat.agent, &chat.id)),
-                                label: chat.as_ref().map(|chat| chat.title.clone()),
-                                agent: chat.as_ref().map(|chat| chat.agent),
-                                session_id: chat.as_ref().map(|chat| chat.id.clone()),
-                                workspace_root: self.root.clone(),
-                                ssh: None,
-                            };
-                            self.spawn_terminal(&pane, Some(options), window, cx);
-                        }
-                        // Saved before the file viewer: the file goes there.
-                        SavedTab::File { .. } => {
-                            self.restore_file(tab, window, cx);
-                        }
-                    }
+                    self.restore_tab(&pane, tab, window, cx);
                     restore_look(&pane, opened, tab, cx);
                 }
                 let active = *active;
@@ -1154,19 +1198,6 @@ impl Workspace {
         }
     }
 
-    /// Every terminal in sidebar order, with the pane and tab that hold it.
-    fn terminals(&self, cx: &App) -> Vec<(Entity<Pane>, usize, Entity<TerminalView>)> {
-        let mut out = Vec::new();
-        for pane in self.panes() {
-            for (index, item) in pane.read(cx).items().iter().enumerate() {
-                if let Some(terminal) = item.as_terminal() {
-                    out.push((pane.clone(), index, terminal.clone()));
-                }
-            }
-        }
-        out
-    }
-
     /// Every terminal and agent chat in sidebar order, with the pane and
     /// tab that hold it.
     fn sidebar_items(&self, cx: &App) -> Vec<(Entity<Pane>, usize, PaneItem)> {
@@ -1536,6 +1567,9 @@ impl Workspace {
             }
             PaneEvent::Emptied if *pane == self.viewer => self.viewer_emptied(window, cx),
             PaneEvent::Emptied => self.remove_pane(pane, window, cx),
+            PaneEvent::Closed { item, index, width } => {
+                self.remember_closed(pane, item, *index, *width, window, cx)
+            }
             PaneEvent::Changed => {
                 self.sync_open_sessions(cx);
                 if *pane == self.active_pane {
@@ -2116,11 +2150,25 @@ impl Workspace {
         let Some(position) = panes.iter().position(|candidate| candidate == pane) else {
             return;
         };
+        let before = self.center.clone();
         if !self.center.remove(pane) {
             // The last pane stays open, showing its empty state.
             pane.read(cx).focus_active(window, cx);
             cx.notify();
             return;
+        }
+        // Closing its last tab emptied it: remember where it was, so `⌘Z`
+        // puts the tab back in it, there.
+        if let Some(closed) = self
+            .closed
+            .last_mut()
+            .filter(|closed| closed.pane == *pane && closed.removed.is_none())
+        {
+            closed.removed = Some(RemovedPane {
+                beside: before.beside(pane),
+                before,
+                after: self.center.clone(),
+            });
         }
         if self.active_pane == *pane {
             let remaining = self.panes();
@@ -2936,6 +2984,184 @@ impl Workspace {
         }
     }
 
+    // ---- bringing back what was closed --------------------------------------
+
+    /// A tab was closed by hand. It keeps running out of sight for a
+    /// moment, so `⌘Z` brings it back as it was; after that it is let go,
+    /// and remembered the way a window's layout is.
+    fn remember_closed(
+        &mut self,
+        pane: &Entity<Pane>,
+        item: &PaneItem,
+        index: usize,
+        width: Option<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Asked now, while a terminal's agent still runs and can say which
+        // chat it has open.
+        let chat = match item {
+            PaneItem::File(_) => None,
+            PaneItem::Terminal(_) | PaneItem::Agent(_) => {
+                let mut items = self.tiled_items(cx);
+                items.push(item.clone());
+                self.chats_among(&items, cx).remove(&item.entity_id())
+            }
+        };
+        let saved = saved_tab(item, chat, width.map(f32::from), cx);
+        let id = item.entity_id();
+        let let_go = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CLOSED_LIVE_FOR).await;
+            let _ = this.update(cx, |this, _| {
+                if let Some(closed) = this.closed.iter_mut().find(|closed| closed.id == id) {
+                    closed.live = None;
+                }
+            });
+        });
+        self.closed.push(ClosedTab {
+            id,
+            at: Instant::now(),
+            pane: pane.clone(),
+            index,
+            width,
+            live: Some(item.clone()),
+            saved,
+            removed: None,
+            _let_go: let_go,
+        });
+        if self.closed.len() > CLOSED_KEPT {
+            self.closed.remove(0);
+        }
+        undo_close::tab_closed(window.window_handle(), cx);
+    }
+
+    /// `⌘Z` with nothing typed to undo brings back the tab closed last, or
+    /// leaves it to the app when a window was closed after that.
+    fn undo_close(&mut self, _: &UndoClose, window: &mut Window, cx: &mut Context<Self>) {
+        let window_closed = undo_close::newest_window(cx);
+        let newest = self
+            .closed
+            .last()
+            .is_some_and(|tab| window_closed.is_none_or(|at| tab.at > at));
+        let Some(tab) = newest.then(|| self.closed.pop()).flatten() else {
+            cx.propagate();
+            return;
+        };
+        self.reopen_tab(tab, window, cx);
+        if self.closed.is_empty() {
+            undo_close::tabs_used_up(window.window_handle(), cx);
+        }
+    }
+
+    /// Puts a closed tab back where it was: the very same tab while it is
+    /// still running, or else one started again the way it was left.
+    fn reopen_tab(&mut self, tab: ClosedTab, window: &mut Window, cx: &mut Context<Self>) {
+        let ClosedTab {
+            pane,
+            index,
+            width,
+            live,
+            saved,
+            removed,
+            ..
+        } = tab;
+        // Opened again since, from the files or the chat list: show that.
+        if self.show_reopened(&saved, window, cx) {
+            return;
+        }
+        let pane = if self.has_pane(&pane) {
+            pane
+        } else if let Some(removed) = removed {
+            self.put_back_pane(&pane, removed);
+            pane
+        } else if matches!(saved, SavedTab::File { .. }) {
+            self.viewer.clone()
+        } else {
+            self.terminal_pane()
+        };
+        // A shell that ended meanwhile is started again instead.
+        let live = live.filter(|item| {
+            !item
+                .as_terminal()
+                .is_some_and(|terminal| terminal.read(cx).has_exited())
+        });
+        match live {
+            Some(item) => {
+                let id = item.entity_id();
+                pane.update(cx, |pane, cx| {
+                    pane.insert_item(index, item, window, cx);
+                    pane.set_tab_width(id, width, cx);
+                });
+            }
+            None => {
+                let opened = pane.read(cx).items().len();
+                if matches!(saved, SavedTab::File { .. }) {
+                    self.restore_file(&saved, window, cx);
+                } else {
+                    self.restore_tab(&pane, &saved, window, cx);
+                    restore_look(&pane, opened, &saved, cx);
+                }
+                // It was added at the end, or after the tab showing, and is
+                // showing now: it goes back to its old place.
+                let added = (pane.read(cx).items().len() > opened)
+                    .then(|| pane.read(cx).active_item().map(PaneItem::entity_id))
+                    .flatten();
+                if let Some(id) = added {
+                    pane.update(cx, |pane, cx| pane.move_item(id, index, window, cx));
+                }
+            }
+        }
+        if self.has_pane(&pane) {
+            self.set_active_pane(&pane, cx);
+        }
+        self.arrange_pinned_tabs(cx);
+        self.sync_open_sessions(cx);
+        pane.read(cx).focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Shows the tab that has `saved`'s file or chat open, if one was opened
+    /// again after it closed. Says whether there was one.
+    fn show_reopened(&mut self, saved: &SavedTab, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let found = match saved {
+            SavedTab::File { path, .. } => self
+                .viewer
+                .read(cx)
+                .index_of_file(path, cx)
+                .map(|index| (self.viewer.clone(), index)),
+            SavedTab::Terminal {
+                chat: Some(chat), ..
+            } => self.panes().into_iter().find_map(|pane| {
+                let index = pane.read(cx).index_of_session(&chat.id, cx)?;
+                Some((pane, index))
+            }),
+            SavedTab::Terminal { chat: None, .. } => None,
+        };
+        let Some((pane, index)) = found else {
+            return false;
+        };
+        pane.update(cx, |pane, cx| pane.activate(index, window, cx));
+        self.set_active_pane(&pane, cx);
+        cx.notify();
+        true
+    }
+
+    /// Puts back a pane that closing its last tab removed: exactly where it
+    /// was while nothing else in the layout has changed since, or else
+    /// beside a pane it was next to.
+    fn put_back_pane(&mut self, pane: &Entity<Pane>, removed: RemovedPane) {
+        if self.center == removed.after {
+            self.center = removed.before;
+            return;
+        }
+        let (beside, direction) = removed
+            .beside
+            .filter(|(beside, _)| self.center.contains(beside))
+            .unwrap_or_else(|| (self.terminal_pane(), Direction::Right));
+        self.center
+            .split(&beside, pane.clone(), direction, &mut self.next_split_id);
+    }
+
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         let pane = self.active_pane.clone();
         if pane.read(cx).is_empty() {
@@ -3034,6 +3260,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ZoomTabOut, _, cx| this.zoom(ZoomChange::Out, cx)))
             .on_action(cx.listener(|this, _: &ResetTabZoom, _, cx| this.zoom(ZoomChange::Reset, cx)))
             .on_action(cx.listener(Self::close_tab))
+            .on_action(cx.listener(Self::undo_close))
             .on_action(cx.listener(Self::find))
             .on_action(cx.listener(|this, _: &FindNext, _, cx| this.find_again(true, cx)))
             .on_action(cx.listener(|this, _: &FindPrevious, _, cx| this.find_again(false, cx)))
@@ -3100,6 +3327,38 @@ impl Render for Workspace {
                     .children(self.summary_panel.clone()),
             )
             .children(self.render_item_menu(cx))
+    }
+}
+
+/// How tab `item` is remembered so it can be started again: `chat` is the
+/// chat it has open, if that is known, and `width` the width its tab was
+/// dragged to, at the normal size.
+fn saved_tab(item: &PaneItem, chat: Option<SavedChat>, width: Option<f32>, cx: &App) -> SavedTab {
+    let zoom = item.zoom(cx).filter(|zoom| !is_normal_zoom(*zoom));
+    match item {
+        PaneItem::Terminal(terminal) => SavedTab::Terminal {
+            cwd: terminal.read(cx).cwd(),
+            chat,
+            view: None,
+            model: None,
+            effort: None,
+            width,
+            zoom,
+        },
+        PaneItem::Agent(view) => SavedTab::Terminal {
+            cwd: view.read(cx).cwd(),
+            chat,
+            view: Some(view.read(cx).agent),
+            model: view.read(cx).picked_model().map(str::to_owned),
+            effort: view.read(cx).picked_effort().map(str::to_owned),
+            width,
+            zoom,
+        },
+        PaneItem::File(file) => SavedTab::File {
+            path: file.read(cx).path().to_path_buf(),
+            width,
+            zoom,
+        },
     }
 }
 

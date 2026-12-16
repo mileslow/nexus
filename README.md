@@ -362,6 +362,7 @@ for Windows. The Windows installer is described in
 | Drag a tab's right edge | same | Make the tab wider or narrower; double-click the edge to let it fit its title |
 | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split right / down |
 | `⌘W` | `Ctrl+Shift+W` | Close tab (closes the pane with its last tab) |
+| `⌘Z` | `Ctrl+Shift+Z` | Undo a close: the tab closed last comes back where it was, its pane too. Within 10 seconds it is the same tab, still running; after that it starts again (a terminal in its folder, resuming its chat). A window closed with its close button comes back from another window. In a text box or a file, `⌘Z` undoes your typing first, unless you closed something since typing |
 | `⌘]` / `⌘[` | `Alt+→` / `Alt+←` | Next / previous pane, the file viewer first |
 | `⌃Tab` / `⌃⇧Tab` | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `⌘1`–`⌘9` | `Alt+1`–`Alt+9` | Jump to the nth terminal in the sidebar |

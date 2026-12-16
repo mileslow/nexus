@@ -154,6 +154,29 @@ impl<T: Clone + PartialEq> Node<T> {
         children.iter_mut().any(|child| child.remove(target))
     }
 
+    /// A leaf next to `target` in the split holding it, and the side of
+    /// that leaf `target` is on, so `split` can put `target` back after
+    /// `remove`. The nearest leaf is picked: the last of what comes before
+    /// it, or failing that the first of what comes after.
+    pub fn beside(&self, target: &T) -> Option<(T, Direction)> {
+        let Node::Split { axis, children, .. } = self else {
+            return None;
+        };
+        let Some(index) = children.iter().position(|child| child.is_leaf(target)) else {
+            return children.iter().find_map(|child| child.beside(target));
+        };
+        let (after, before) = match axis {
+            Axis::Horizontal => (Direction::Right, Direction::Left),
+            Axis::Vertical => (Direction::Down, Direction::Up),
+        };
+        if index > 0 {
+            let leaf = children[index - 1].leaves().pop()?;
+            return Some((leaf, after));
+        }
+        let leaf = children.get(index + 1)?.leaves().into_iter().next()?;
+        Some((leaf, before))
+    }
+
     /// Moves the boundary after child `index` of split `split_id` to
     /// `fraction` of the split's extent.
     pub fn resize(&mut self, split_id: usize, index: usize, fraction: f32) -> bool {
@@ -262,6 +285,30 @@ mod tests {
         tree.split(&1, 3, Direction::Right, &mut next_id);
         tree.remove(&2);
         assert_eq!(sizes(&tree), vec![0.5, 0.5]);
+    }
+
+    #[test]
+    fn a_removed_leaf_goes_back_beside_its_neighbour() {
+        let mut next_id = 0;
+        let mut tree = Node::Leaf(1);
+        tree.split(&1, 2, Direction::Right, &mut next_id);
+        tree.split(&2, 3, Direction::Right, &mut next_id);
+        tree.split(&3, 4, Direction::Down, &mut next_id);
+        assert_eq!(tree.leaves(), vec![1, 2, 3, 4]);
+
+        // After the leaf before it, on the split's own axis.
+        assert_eq!(tree.beside(&2), Some((1, Direction::Right)));
+        assert_eq!(tree.beside(&4), Some((3, Direction::Down)));
+        // The first of a split goes before the leaf after it.
+        assert_eq!(tree.beside(&1), Some((2, Direction::Left)));
+        assert_eq!(tree.beside(&3), Some((4, Direction::Up)));
+        assert_eq!(Node::Leaf(1).beside(&1), None);
+        assert_eq!(tree.beside(&9), None);
+
+        let (leaf, direction) = tree.beside(&2).unwrap();
+        assert!(tree.remove(&2));
+        assert!(tree.split(&leaf, 2, direction, &mut next_id));
+        assert_eq!(tree.leaves(), vec![1, 2, 3, 4]);
     }
 
     #[test]

@@ -650,8 +650,11 @@ impl TextInput {
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
         let now = self.snapshot();
-        if let Some(before) = self.history.undo(now) {
-            self.restore(before, cx);
+        match self.history.undo(now) {
+            Some(before) => self.restore(before, cx),
+            // Nothing typed to undo: the window brings back a tab closed
+            // by accident instead.
+            None => cx.propagate(),
         }
     }
 

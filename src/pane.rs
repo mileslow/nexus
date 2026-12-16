@@ -97,6 +97,14 @@ pub enum PaneEvent {
     Focused,
     /// The last tab closed.
     Emptied,
+    /// Tab `item` was closed by hand, from place `index`, with the width
+    /// its tab had been dragged to. It is handed on still running, so
+    /// `⌘Z` can put it back.
+    Closed {
+        item: PaneItem,
+        index: usize,
+        width: Option<Pixels>,
+    },
     /// Tabs or their titles changed.
     Changed,
     /// A link was Cmd-clicked in one of this pane's terminals.
@@ -552,9 +560,10 @@ impl Pane {
                 terminal,
                 window,
                 |this, terminal, event: &TerminalEvent, window, cx| match event {
+                    // Its shell ended: there is nothing to bring back.
                     TerminalEvent::Closed => {
                         if let Some(index) = this.index_of(terminal.entity_id()) {
-                            this.close_item(index, window, cx);
+                            this.remove_item(index, false, window, cx);
                         }
                     }
                     TerminalEvent::TitleChanged => {
@@ -622,7 +631,7 @@ impl Pane {
         // Added beside the old tab before that is closed: closing it
         // first could empty the pane, which would close the pane too.
         self.insert_item(index + 1, replacement, window, cx);
-        self.close_item(index, window, cx);
+        self.remove_item(index, false, window, cx);
     }
 
     /// Removes a tab without closing what it shows, so it can be placed in
@@ -737,15 +746,35 @@ impl Pane {
         }
     }
 
+    /// Closes tab `index` because the user asked to. The window keeps it
+    /// for a while, so `⌘Z` can bring it back.
     pub fn close_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.remove_item(index, true, window, cx);
+    }
+
+    /// Takes tab `index` away. `by_hand` when the user closed it, which
+    /// hands it on to be kept for `⌘Z`; otherwise it ends here.
+    fn remove_item(
+        &mut self,
+        index: usize,
+        by_hand: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if index >= self.items.len() {
             return;
         }
         let had_focus = self.focus_handle.contains_focused(window, cx);
         let item = self.items.remove(index);
         self.subscriptions.remove(&item.entity_id());
-        self.tab_widths.remove(&item.entity_id());
-        drop(item);
+        let width = self.tab_widths.remove(&item.entity_id());
+        // Said before `Emptied`, so the window knows which tab emptied the
+        // pane when it removes the pane.
+        if by_hand {
+            cx.emit(PaneEvent::Closed { item, index, width });
+        } else {
+            drop(item);
+        }
 
         if self.items.is_empty() {
             self.active = 0;
@@ -764,6 +793,23 @@ impl Pane {
 
     pub fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_item(self.active, window, cx);
+    }
+
+    /// Moves tab `id` to place `index` (clamped to the end), keeping
+    /// pinned tabs first, and shows it.
+    pub fn move_item(
+        &mut self,
+        id: EntityId,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(from) = self.index_of(id) else {
+            return;
+        };
+        // `reorder` places it before the tab now at `before`.
+        let before = if index > from { index + 1 } else { index };
+        self.reorder(id, before, window, cx);
     }
 
     /// Cycles tabs; `delta` is +1 or -1.

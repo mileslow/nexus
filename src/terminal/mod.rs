@@ -465,6 +465,11 @@ impl TerminalView {
         }
     }
 
+    /// Whether its shell has ended.
+    pub fn has_exited(&self) -> bool {
+        self.exited
+    }
+
     pub fn title(&self) -> String {
         // A resumed chat keeps its own name; otherwise prefer whatever title
         // the running program set.

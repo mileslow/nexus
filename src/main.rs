@@ -37,6 +37,7 @@ mod terminal;
 mod text_input;
 mod theme;
 mod theme_picker;
+mod undo_close;
 mod update;
 mod windows;
 mod workspace;
@@ -106,6 +107,10 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(keys("cmd-shift-c", "alt-shift-c"), NewChat, None),
         KeyBinding::new(keys("cmd-l", "ctrl-shift-l"), AddToChat, None),
         KeyBinding::new(keys("cmd-w", "ctrl-shift-w"), CloseTab, None),
+        // Bound in the window's own context, not app-wide: an app-wide
+        // binding would come before a text box's or a file's own undo.
+        KeyBinding::new(undo_close::SHORTCUT, undo_close::UndoClose, Some("Workspace")),
+        KeyBinding::new(undo_close::SHORTCUT, undo_close::UndoClose, Some("Home")),
         KeyBinding::new(keys("cmd-d", "ctrl-shift-d"), SplitRight, None),
         KeyBinding::new(keys("cmd-shift-d", "ctrl-shift-e"), SplitDown, None),
         KeyBinding::new(keys("cmd-shift-]", "ctrl-pagedown"), NextTab, None),
@@ -177,6 +182,7 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("New Chat", NewChat),
                 MenuItem::separator(),
                 MenuItem::action("Close Tab", CloseTab),
+                MenuItem::action("Undo Close", undo_close::UndoClose),
             ],
         },
         Menu {
@@ -335,6 +341,7 @@ fn main() {
             cx.set_dock_menu(vec![MenuItem::action("New Window", NewWindow)]);
         }
         register_app_actions(cx);
+        undo_close::init(cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
