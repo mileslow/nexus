@@ -487,6 +487,11 @@ fn parse_codex(head: &[u8], head_complete: bool) -> Option<CodexParsed> {
     if meta.get("source").and_then(Value::as_str) == Some("exec") {
         return None;
     }
+    // What `/review` asks of Codex runs as a thread of its own, which is
+    // part of the chat it was asked in.
+    if meta.pointer("/source/subagent").and_then(Value::as_str) == Some("review") {
+        return None;
+    }
 
     let mut fallback = None;
     let mut title = None;
@@ -758,6 +763,9 @@ mod tests {
         let exec = br#"{"type":"session_meta","payload":{"id":"abc","cwd":"/w","source":"exec"}}
 "#;
         assert!(parse_codex(exec, true).is_none());
+        let review = br#"{"type":"session_meta","payload":{"id":"abc","cwd":"/w","source":{"subagent":"review"}}}
+"#;
+        assert!(parse_codex(review, true).is_none());
     }
 
     #[test]

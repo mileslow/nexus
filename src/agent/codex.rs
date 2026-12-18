@@ -11,8 +11,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use super::tools;
 use super::transcript::{
-    Answer, Ask, Choice, FileDiff, Model, Todo, TodoState, Tool, ToolKind, TurnEnd, Update,
+    Answer, Ask, Choice, FileDiff, Model, Todo, TodoState, Tool, ToolKind, ToolStatus, TurnEnd,
+    Update,
 };
 
 /// How many past turns of a resumed thread are shown.
@@ -67,6 +69,9 @@ pub struct Codex {
     model: Option<String>,
     /// How hard it was asked to think, which each turn is started with too.
     effort: Option<String>,
+    /// Whether it is offered Nexus's own tools, which work only on the
+    /// files of this machine.
+    tools: bool,
 }
 
 /// How many times to ask for a thread that another program still has open,
@@ -89,7 +94,14 @@ impl Codex {
             history_turn: None,
             model: None,
             effort: None,
+            tools: false,
         }
+    }
+
+    /// Offers it Nexus's own tools, such as opening a file in the viewer.
+    /// A thread is given them when it starts, and keeps them when resumed.
+    pub fn offer_tools(&mut self) {
+        self.tools = true;
     }
 
     /// The folder it turned out to run in, learned before its thread is
@@ -118,7 +130,12 @@ impl Codex {
                 params["excludeTurns"] = json!(true);
                 self.request("thread/resume", params, Sent::Thread)
             }
-            None => self.request("thread/start", params, Sent::Thread),
+            None => {
+                if self.tools {
+                    params["dynamicTools"] = tools::codex_tools();
+                }
+                self.request("thread/start", params, Sent::Thread)
+            }
         }
     }
 
@@ -148,7 +165,8 @@ impl Codex {
             "initialize",
             json!({
                 "clientInfo": {"name": "nexus", "title": "Nexus", "version": version},
-                "capabilities": null,
+                // A thread's own tools are still an experiment of Codex's.
+                "capabilities": if self.tools { json!({"experimentalApi": true}) } else { Value::Null },
             }),
             Sent::Initialize,
         )]
@@ -159,6 +177,12 @@ impl Codex {
             self.queued.push(text.to_string());
             return Vec::new();
         };
+        // Between turns, its commands are asked for as its own app asks.
+        if self.turn.is_none() {
+            if let Some(line) = self.command(&thread, text) {
+                return vec![line];
+            }
+        }
         let input = json!([{"type": "text", "text": text, "text_elements": []}]);
         let line = match &self.turn {
             // Said while it works: the turn takes it in as it goes.
@@ -179,6 +203,30 @@ impl Codex {
             }
         };
         vec![line]
+    }
+
+    /// The request that carries out `text`, when it is one of the commands
+    /// Codex runs when asked by name rather than by message: `/compact`,
+    /// and `/review` of the changes not yet committed, or of what follows
+    /// it. Each runs as a turn.
+    fn command(&mut self, thread: &str, text: &str) -> Option<String> {
+        let text = text.trim();
+        let (name, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let rest = rest.trim();
+        match name {
+            "/compact" if rest.is_empty() => {
+                Some(self.request("thread/compact/start", json!({"threadId": thread}), Sent::Turn))
+            }
+            "/review" => {
+                let target = if rest.is_empty() {
+                    json!({"type": "uncommittedChanges"})
+                } else {
+                    json!({"type": "custom", "instructions": rest})
+                };
+                Some(self.request("review/start", json!({"threadId": thread, "target": target}), Sent::Turn))
+            }
+            _ => None,
+        }
     }
 
     /// Runs the chat on `model` from the next turn on; a turn under way
@@ -590,6 +638,17 @@ impl Codex {
                     updates.push(Update::Tool(tool));
                 }
             }
+            "dynamicToolCall" if str_at(item, "tool") == tools::OPEN_FILE && is_null(item, "namespace") => {
+                let arguments = item.get("arguments").unwrap_or(&Value::Null);
+                let mut tool = tools::open_row(&id, tools::OPEN_FILE, arguments, &self.cwd);
+                if done {
+                    tool = tool.finished(item.get("success") != Some(&Value::Bool(false)));
+                    if tool.status == ToolStatus::Failed {
+                        tool.output = mcp_output(item);
+                    }
+                }
+                updates.push(Update::Tool(tool));
+            }
             "mcpToolCall" | "dynamicToolCall" => {
                 let server = str_at(item, "server");
                 let name = str_at(item, "tool");
@@ -656,6 +715,11 @@ impl Codex {
             other => other.to_string(),
         };
         let (title, detail, legacy) = match method {
+            "item/tool/call" => {
+                let result = self.tool_call(params, updates);
+                replies.push(json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string());
+                return;
+            }
             "item/commandExecution/requestApproval" => {
                 let command = params
                     .get("command")
@@ -735,6 +799,31 @@ impl Codex {
             answered: None,
         }));
     }
+
+    /// Runs one of Nexus's own tools for the thread, and says how it went.
+    fn tool_call(&mut self, params: &Value, updates: &mut Vec<Update>) -> Value {
+        let name = str_at(params, "tool");
+        let outcome = if self.tools && name == tools::OPEN_FILE && is_null(params, "namespace") {
+            let arguments = params.get("arguments").unwrap_or(&Value::Null);
+            tools::opening(arguments, &self.cwd).map(|opening| {
+                let text = tools::opened(&opening, &self.cwd);
+                updates.push(Update::OpenFile(opening));
+                text
+            })
+        } else {
+            Err(format!("Nexus has no tool named {name}."))
+        };
+        let (text, success) = match outcome {
+            Ok(text) => (text, true),
+            Err(why) => (why, false),
+        };
+        json!({"contentItems": [{"type": "inputText", "text": text}], "success": success})
+    }
+}
+
+/// Whether `value` has no `key`, or holds null there.
+fn is_null(value: &Value, key: &str) -> bool {
+    value.get(key).is_none_or(Value::is_null)
 }
 
 /// The models a `model/list` answer lists, leaving out those the server
@@ -969,6 +1058,29 @@ mod tests {
         let mut codex = Codex::new(PathBuf::from("/work"), None);
         codex.thread = Some("th".into());
         codex
+    }
+
+    #[test]
+    fn compact_and_review_are_asked_for_as_codex_asks_for_them() {
+        let mut codex = with_thread();
+        let compact = sent(&codex.send("/compact")[0]);
+        assert_eq!(compact["method"], "thread/compact/start");
+        assert_eq!(compact["params"], json!({"threadId": "th"}));
+        let review = sent(&codex.send(" /review ")[0]);
+        assert_eq!(review["method"], "review/start");
+        assert_eq!(review["params"], json!({"threadId": "th", "target": {"type": "uncommittedChanges"}}));
+        let custom = sent(&codex.send("/review just the parser")[0]);
+        assert_eq!(custom["params"]["target"], json!({"type": "custom", "instructions": "just the parser"}));
+        // Anything else is a message, as is `/compact` with words after it.
+        assert_eq!(sent(&codex.send("/compact now")[0])["method"], "turn/start");
+        assert_eq!(sent(&codex.send("/reviewer")[0])["method"], "turn/start");
+        // A command that fails ends the turn it was shown starting.
+        let id = compact["id"].as_u64().unwrap();
+        let (updates, _) = codex.read_line(&json!({"id": id, "error": {"message": "busy"}}).to_string());
+        assert!(updates.contains(&Update::TurnEnded(TurnEnd::default())));
+        // Said while it works, it is said to the turn.
+        codex.turn = Some("t1".into());
+        assert_eq!(sent(&codex.send("/compact")[0])["method"], "turn/steer");
     }
 
     #[test]
@@ -1339,5 +1451,80 @@ mod tests {
         assert_eq!(models_answer(&json!({"id": 1, "result": {}}).to_string()), None);
         let asking = json!({"id": id, "method": "item/commandExecution/requestApproval", "params": {}});
         assert_eq!(models_answer(&asking.to_string()), None);
+    }
+
+    #[test]
+    fn a_new_thread_is_given_nexus_s_own_tools() {
+        let mut codex = Codex::new(PathBuf::from("/work"), None);
+        codex.offer_tools();
+        let initialize = sent(&codex.start(None, None)[0]);
+        assert_eq!(initialize["params"]["capabilities"]["experimentalApi"], true);
+        let (_, replies) = codex.read_line(&json!({"id": 1, "result": {}}).to_string());
+        let thread = sent(&replies[1]);
+        assert_eq!(thread["method"], "thread/start");
+        assert_eq!(thread["params"]["dynamicTools"][0]["name"], "open_file");
+        assert_eq!(thread["params"]["dynamicTools"][0]["type"], "function");
+
+        // A resumed thread kept them from when it started.
+        let mut resumed = Codex::new(PathBuf::from("/work"), Some("th".into()));
+        resumed.offer_tools();
+        resumed.start(None, None);
+        let (_, replies) = resumed.read_line(&json!({"id": 1, "result": {}}).to_string());
+        let thread = sent(&replies[1]);
+        assert_eq!(thread["method"], "thread/resume");
+        assert!(thread["params"].get("dynamicTools").is_none());
+
+        // A chat on another machine is given none, nor asks for them.
+        let mut remote = Codex::new(PathBuf::from("/work"), None);
+        assert!(sent(&remote.start(None, None)[0])["params"]["capabilities"].is_null());
+        let (_, replies) = remote.read_line(&json!({"id": 1, "result": {}}).to_string());
+        assert!(sent(&replies[1])["params"].get("dynamicTools").is_none());
+    }
+
+    #[test]
+    fn open_file_calls_open_the_file_and_say_so() {
+        let cwd = std::env::temp_dir().join(format!("nexus-codex-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cwd);
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("notes.txt"), "one\ntwo\n").unwrap();
+        let mut codex = Codex::new(cwd.clone(), None);
+        codex.offer_tools();
+        codex.thread = Some("th".into());
+
+        // As Codex 0.172.0 asks.
+        let call = |id: u64, tool: &str, arguments: Value| {
+            json!({"method": "item/tool/call", "id": id, "params": {"threadId": "th", "turnId": "t", "callId": "c", "namespace": null, "tool": tool, "arguments": arguments}}).to_string()
+        };
+        let (updates, replies) = codex.read_line(&call(0, "open_file", json!({"path": "notes.txt", "line": 2})));
+        assert_eq!(
+            updates,
+            [Update::OpenFile(tools::Opening { path: cwd.join("notes.txt"), line: Some(2) })]
+        );
+        let reply = sent(&replies[0]);
+        assert_eq!(reply["id"], 0);
+        assert_eq!(reply["result"]["success"], true);
+        assert_eq!(reply["result"]["contentItems"][0]["type"], "inputText");
+        assert_eq!(reply["result"]["contentItems"][0]["text"], "Opened notes.txt at line 2 in Nexus.");
+
+        let (updates, replies) = codex.read_line(&call(1, "open_file", json!({"path": "gone.txt"})));
+        assert!(updates.is_empty());
+        assert_eq!(sent(&replies[0])["result"]["success"], false);
+
+        let (updates, replies) = codex.read_line(&call(2, "other", json!({})));
+        assert!(updates.is_empty());
+        assert_eq!(sent(&replies[0])["result"]["success"], false);
+
+        // Its row names the file.
+        let item = json!({"type": "dynamicToolCall", "id": "c", "namespace": null, "tool": "open_file", "arguments": {"path": "notes.txt", "line": 2}, "status": "completed", "contentItems": [{"type": "inputText", "text": "Opened notes.txt at line 2 in Nexus."}], "success": true});
+        let (updates, _) = codex.read_line(&json!({"method": "item/completed", "params": {"item": item}}).to_string());
+        let [Update::Tool(tool)] = updates.as_slice() else {
+            panic!("expected a tool row, got {updates:?}");
+        };
+        assert_eq!(tool.kind, ToolKind::Open);
+        assert_eq!(tool.subject, "notes.txt");
+        assert_eq!(tool.detail, "line 2");
+        assert_eq!(tool.status, ToolStatus::Done);
+        assert!(tool.output.is_empty());
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 }

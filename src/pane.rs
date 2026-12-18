@@ -19,7 +19,7 @@ use crate::agent::{AgentEvent, AgentView};
 use crate::assets::icon;
 use crate::file_view::FileView;
 use crate::layout::Direction;
-use crate::links::LinkTarget;
+use crate::links::{LinkTarget, MenuLink};
 use crate::scale::{self, px};
 use crate::sessions::Agent;
 use crate::terminal::{Status, TerminalEvent, TerminalView};
@@ -126,15 +126,23 @@ pub enum PaneEvent {
     ContextMenu {
         position: Point<Pixels>,
         item: EntityId,
-        /// The file or folder named by the text under the pointer.
-        path: Option<PathBuf>,
+        link: Option<MenuLink>,
     },
+    LinkMenu(Point<Pixels>, MenuLink),
     /// An agent chat in this pane asked for a file it changed to be shown
     /// with its changes marked.
     Review {
         path: PathBuf,
         line: Option<u32>,
         chat: WeakEntity<AgentView>,
+    },
+    /// The agent of a chat in this pane asked for a file to be shown,
+    /// leaving the keyboard where it is: with the chat's changes marked,
+    /// when `review` names the chat.
+    Show {
+        path: PathBuf,
+        line: Option<u32>,
+        review: Option<WeakEntity<AgentView>>,
     },
     /// A tab in this pane's header was right-clicked.
     TabMenu {
@@ -571,11 +579,11 @@ impl Pane {
                         cx.notify();
                     }
                     TerminalEvent::Open(target) => cx.emit(PaneEvent::Open(target.clone())),
-                    TerminalEvent::ContextMenu { position, path } => {
+                    TerminalEvent::ContextMenu { position, link } => {
                         cx.emit(PaneEvent::ContextMenu {
                             position: *position,
                             item: terminal.entity_id(),
-                            path: path.clone(),
+                            link: link.clone(),
                         })
                     }
                 },
@@ -590,6 +598,9 @@ impl Pane {
                     cx.notify();
                 }
                 AgentEvent::Open(target) => cx.emit(PaneEvent::Open(target.clone())),
+                AgentEvent::LinkMenu(position, link) => {
+                    cx.emit(PaneEvent::LinkMenu(*position, link.clone()))
+                }
                 AgentEvent::Review { path, line } => cx.emit(PaneEvent::Review {
                     path: path.clone(),
                     line: *line,
@@ -598,6 +609,11 @@ impl Pane {
                 AgentEvent::NewChat { agent, model } => cx.emit(PaneEvent::NewChat {
                     agent: *agent,
                     model: model.clone(),
+                }),
+                AgentEvent::Show { path, line, review } => cx.emit(PaneEvent::Show {
+                    path: path.clone(),
+                    line: *line,
+                    review: review.then(|| agent.downgrade()),
                 }),
                 AgentEvent::StartOver => cx.emit(PaneEvent::StartOver {
                     item: agent.entity_id(),

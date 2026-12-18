@@ -33,20 +33,45 @@ searchable list.
   The files changed so far sit above the box you type in. Pages take their
   colors from the theme, on flat brushed-metal plates. `Return` sends and
   `⇧Return` starts a new line. Drop files or pictures on the page, from
-  Finder or the file explorer, to attach them, as in a chat app: each sits
-  in the box as a tile, a thumbnail for a picture and a card with its name
-  for anything else, and the message shows the same tiles once sent. Click
-  one to open it; its `×`, or `Backspace` in an empty box, takes it off.
-  The agent is still sent the `@` mention of each path, ahead of the text.
+  Finder or the file explorer, and each goes into the box as its `@`
+  mention, in line with your words where the cursor is, just as the agent
+  is sent it; the message shows it the same way once sent.
   Typing `@` in the box lists the chat folder's files, narrowed as you
   type, as in Cursor: `↑`/`↓` move through them, `Return` or `Tab` puts the
   one chosen in the message as its `@` mention, and `Esc` closes the list.
+  Typing `/` at the start of the box lists the agent's commands, as its own
+  `/` does: every command Claude Code says it has (its built-in ones,
+  skills, plugins' and your own), each with what it does, narrowed as you
+  type by name or by another of its names (`/cost` finds `/usage`). `↑`/`↓`
+  move through them, `Return` runs the one chosen (or, for one that needs
+  more, such as `/batch <instruction>`, puts it in the box to finish),
+  `Tab` puts it in the box to type more after, and `Esc` closes the list.
+  Claude Code runs its commands itself and its answer shows as a reply
+  (`/context`, `/usage`); `/clear` starts over as `/new` does. Codex tells
+  other programs nothing of its commands and runs none typed in a message,
+  so its list holds the ones Nexus can ask it for: `/review` (of the
+  changes not yet committed, or of what you type after it) and
+  `/compact`. Nexus's own `/model`, `/new` and `/login` (and `/cd` in a
+  window on another machine) are in both lists.
+  Claude can work your own Chrome, signed in as you are, through the Claude
+  in Chrome extension: ask for it in the message ("open it in Chrome").
+  Nexus starts Claude Code with `--chrome`, since a chat run without its
+  terminal has no Chrome tools otherwise. Not in a window on another
+  machine, where your Chrome is out of reach.
   `⌘L` in a file or a terminal puts what is selected there in the box of
   the chat showing (or a new one), as code under the file and lines it came
   from; with nothing selected in a file, it puts in the file's mention.
   Paths and web addresses in a finished reply, plain or as code, are links:
   a click opens the file in the viewer, at its line when one is given
-  (`src/main.rs:42`).
+  (`src/main.rs:42`). Control-click on a Mac or right-click a local file
+  or web link and choose **Open in Chrome** to view the destination in
+  Google Chrome. The same menu works in rendered Markdown and terminal
+  output. Ask the agent to open a file ("open the config at
+  the retry loop") and it opens it there itself, at the line it picks,
+  leaving the keyboard in the message box; a file the chat changed opens
+  with its changes marked. Nexus gives Claude Code and Codex a tool for it
+  (`open_file`) in chats on this machine; a Codex chat started before this
+  version does not have it.
   While the agent works, a stop button sits in
   the box's corner; it, `Esc` and `⌃C` stop the agent. Click one of your
   earlier messages to change it, as in Cursor: `Return` sends the new text in
@@ -77,6 +102,13 @@ searchable list.
   again, and new chats start on the model picked last (Claude Code's own
   default the first time). The other agent's models are asked for in the
   background, without opening a chat or using a model.
+- **How hard it thinks.** The foot of the same list sets the chat's level
+  of thinking, from the levels the model on it offers (Claude Code's Low to
+  Max, Codex's own), and the button shows it after the model's name.
+  Claude Code takes a new level from its next reply, Codex from its next
+  turn, and the list stays open. The level stays with the chat, goes with
+  it to another model that has it (one that doesn't goes back to its own
+  default), and new chats on the model it was picked for start with it.
 - **Look over a chat's changes.** Click a file the chat changed, or
   **Review** beside the changed files, and it opens in the file viewer with
   the chat's work marked in it, as Cursor shows an agent's: compared with
@@ -97,6 +129,23 @@ searchable list.
   clears when the work is committed. The `Diff` button hides the removed lines
   and leaves a bar beside the added ones. Files outside a git repository are
   compared with how they looked when you opened them.
+- **Git.** The sidebar's Git section, between Files and Chats, is the
+  folder's repository as VS Code's Source Control shows it: the branch and
+  how many files changed in its header, a box for the commit message, and
+  the changed files under Merge Changes, Staged Changes and Changes. Click a
+  file to see what changed in it since the last commit. Point at a file for
+  buttons to stage it, unstage it, discard its changes or mark its conflicts
+  resolved, and at a heading to stage, unstage or discard them all.
+  Discarding asks first; a new file is deleted only when it is discarded on
+  its own. `⌘Enter` in the message box commits what is staged, or, with
+  nothing staged, offers to stage everything and commit that; `Return`
+  starts a new line. Once everything is committed the button syncs: it
+  pulls, only ever as a fast-forward, then pushes. A branch with no
+  upstream yet is published to the repository's remote instead. Commits
+  and pushes run with a terminal's environment, so hooks find their tools.
+  While the window is in front the section reads the repository every few
+  seconds, keeping up with what the agents change and commit. `⌃⇧G` opens
+  it with the keyboard in the message box.
 - **⌘-click paths.** Hold `⌘` over a path an agent printed (`src/main.rs:42`,
   `Update(app/page.tsx)`, `b/src/lib.rs`, quoted paths with spaces, URLs) and
   click to open it at that line. Paths are resolved against the terminal's
@@ -113,12 +162,20 @@ searchable list.
   dragged or opened. Marks are remembered and shared by every window.
 - **Ask for a chat.** Turn on **Ask** in the chat search box, describe what
   the chat was about ("we discussed drawing the cursor in the browser
-  frontend") and press Return. A Codex agent (GPT-6-Luna, medium effort)
-  reads the text of this folder's chats and lists the ones that match, best
-  first, each with the reason it was picked. It needs the Codex CLI installed
-  and signed in, sends the text of those chats to Codex, and runs read-only
-  without leaving a chat of its own behind. Turn off **This folder** to
-  search the 300 most recent chats from everywhere; `Esc` stops a search.
+  frontend") and press Return. GPT-6-Luna weighs the description against
+  a short summary of each chat listed, the 400 most recent, and lists the
+  ones that match, best first, each with the reason it was picked; it
+  matches on meaning, so the words needn't be the chat's own, and answers
+  in seconds. Luna writes those summaries in the background, once a chat
+  has been left alone for ten minutes, and again only after it changes; a
+  chat without one yet is judged by what was first and last asked in it.
+  Chats run by Codex automations are left out. If what you want isn't
+  there, **Search deeper** has a Codex agent (medium effort) search the
+  chats' full text instead, for details a summary leaves out; that takes
+  minutes. Both need the Codex CLI installed and signed in, send the chats'
+  text to Codex, and run read-only without leaving a chat of their own
+  behind. **This folder** limits a search to this folder's chats; `Esc`
+  stops a search.
   Each search is noted in `search-log.jsonl` beside Nexus's saved state
   (`~/Library/Application Support/Nexus` on a Mac): what was asked, what
   was found and why, how long it took, and which chat was opened from the
@@ -146,24 +203,81 @@ searchable list.
   are summarized ahead of time. The arrow keys or `Tab` pick a pane and
   `Return` goes to it, as do `1`–`9` or a click on the pane; `Esc` or `⌘I`
   puts the panes back.
+- **Go to a file.** `⌘P` drops a box down over the top of the window, as in
+  VS Code: type a few letters of a file's path, in order, and it lists the
+  folder's files they fit, best first, with the letters marked. Letters
+  that start a word in the name (`fv` for `file_view.rs`) count most, a
+  name beats a folder, and a file opened lately rises; a `/` matches across
+  folders, and words separated by spaces each have to fit. With nothing
+  typed it lists the files opened lately, with the one opened before the
+  file showing picked, so `⌘P` `Return` goes back to it. `name:42` opens
+  the file at line 42, and `:42` goes to that line of the file showing.
+  Ignored files stay out of it inside a git repository, unless they were
+  opened lately. Chat search, which `⌘P` used to open, is now `⌘⇧P`.
 - **Search the folder.** The box above the file tree (`⌘⇧F`) finds files by
   name as you type, and under them the lines in any file that contain the
-  text, with the match marked. `↑`/`↓` and `Enter` open a file, at the line
-  when a line was picked. Ignored files stay out of it inside a git
-  repository; lowercase searches ignore case.
+  text, as in VS Code: every match marked, a count beside each file and the
+  total above them all. A file's lines fold away under its name, and
+  **Collapse All** folds them all. `↑`/`↓` and `Enter` open a file, at the
+  line when a line was picked. `⌘⇧F` in a file with text selected on one
+  line searches for that text. Beside the box, **Aa** matches
+  case, **ab** whole words only and **.\*** a regular expression (`⌥⌘C`,
+  `⌥⌘W`, `⌥⌘R`); without **Aa**, lowercase searches ignore case. **…** shows
+  the files to include and to exclude, as globs separated by commas
+  (`src/**`, `*.test.ts`, or just a folder's name). The arrow at the left
+  opens a Replace box: the check beside a line or a file replaces there, and
+  **Replace All** (`⌥⌘Enter`) replaces everywhere once you say yes; with a
+  regular expression, `$1` puts back what a group matched. A file that
+  changed since the search is left alone, and the note says so. Ignored
+  files stay out of it inside a git repository.
 - **Markdown, formatted.** A `.md` file opens as a readable page: headings,
   lists and task boxes, tables, quotes, highlighted code blocks, pictures
   kept beside the file, and links that open in the browser or as a tab. The
   **Preview** button beside the path switches to the source, with its diff;
   `⌘F` and jumping to a line do the same.
-- **Markdown you can edit.** **Edit** beside the path shows a `.md` file's
-  source at the part you were reading, with a cursor in it; so does clicking
-  in the source. What you type is saved to the file as you go. Return
-  carries on a list, Tab moves lines in and out, and `⌘Z` takes a change
-  back. If an agent rewrites the file while you type, both sets of changes
-  are kept, unless they are to the same words: then the file's stand, and a
-  note says your last edit was dropped. **Preview** shows the page again at
-  the same place.
+- **Diagrams in Markdown and chats.** A ` ```mermaid ` or ` ```dot `
+  (Graphviz) block, in a `.md` file or in an agent's reply, is drawn as its
+  diagram in the theme's colors once the block is closed. Until then, and
+  when it cannot be drawn, it shows as code; a broken one says why under
+  it. Selecting and copying it gives its source. Mac only for now.
+- **Files shown as they look.** On a Mac, a web page (`.html`), an SVG
+  picture, a PDF, a Mermaid (`.mmd`) or Graphviz (`.dot`, `.gv`) diagram, a
+  table (`.csv`, `.tsv`) or a Jupyter notebook (`.ipynb`) opens drawn rather
+  than as text, and **Preview** switches to the source and back. A web page
+  loads its stylesheets, scripts and pictures as it would from a local web
+  server started in the workspace folder (or in its own folder, for a page
+  outside the workspace): relative addresses and ones from the top
+  (`/css/site.css`) alike, but nothing outside that folder and no hidden
+  file (`.env`, `.git`). A link to another file opens it as a tab, and one
+  to the web in the browser. The page is drawn again when the file, or one
+  it uses, changes. Diagrams, tables and notebooks take the theme's colors.
+- **Files you can edit.** Clicking in a file's text puts a cursor there,
+  and what you type is saved to the file as you go: any text file up to a
+  megabyte and 20,000 lines that you may write to. **Edit** beside the path
+  shows a `.md` file's source at the part you were reading, and **Preview**
+  shows the page again at the same place. `⌘Z` takes a change back. If an
+  agent rewrites the file while you type, both sets of changes are kept,
+  unless they are to the same words: then the file's stand, and a note says
+  your last edit was dropped. In Markdown, Return carries on a list. In
+  code it goes as in VS Code: Return keeps the line's indentation and steps
+  in after an opening bracket; brackets and quotes close themselves, wrap
+  what is selected, and are stepped over when typed again; Tab and `⇧Tab`
+  move lines in and out by the file's own step (a tab, or as many spaces as
+  it uses); `⌥↑`/`⌥↓` move lines, `⇧⌥↑`/`⇧⌥↓` copy them, `⌘⇧K` deletes
+  them, `⌘Enter`/`⌘⇧Enter` start a line below or above, `⌘/` comments lines
+  out and back in the language's own way, and `⌘X` with nothing selected
+  cuts the line.
+- **Go to definition.** Hold `⌘` over a name, a path or an import in a file
+  and it is underlined; click to go to it (`F12` does the same at the
+  cursor). A path (`src/util.rs:2`, a URL) opens at its line; an import
+  (`'./lib'`, `"@/components/button"`, `mod util;`) opens the file it
+  brings in; a name goes to where it is defined (a function, type, class,
+  constant or variable), first in the same file, nearest above, then in the
+  folder's other files of the same language, nearest first. It reads the
+  code's shape rather than asking a language server, so where a name is
+  defined twice it may pick the wrong one; when it finds nothing, a note
+  beside the path says so. Selecting a word marks everywhere else it
+  appears in the file, and `⌃G` goes to a line.
 - **Text you can copy.** Drag over the text of a file, in the formatted page
   or in the source, to select it. A double-click takes a word, a triple-click
   a line, and dragging on from one goes a word or a line at a time, as in a
@@ -179,9 +293,12 @@ searchable list.
   double-click the edge to give it a third again; it hides when its last
   file closes. New terminals, chats and splits go among the terminals even
   while a file has the focus, and `⌘]` / `⌘[` step into and out of the
-  viewer. A file Nexus cannot show (a PDF, an archive, a spreadsheet) opens
-  in the program your computer uses for it instead; a compiled program is
-  shown in the file manager rather than run.
+  viewer. A file Nexus cannot show (an archive, a spreadsheet, or a PDF on
+  Windows) opens in the program your computer uses for it instead; a compiled program is
+  shown in the file manager rather than run. Long lines wrap at the
+  viewer's width, as with soft wrap in VS Code: Markdown and text files
+  open wrapped and code doesn't, and **Wrap** above the file (or `⌥Z`)
+  turns it on or off. Only the view wraps; the file keeps its long lines.
 - **Workspaces that remember.** Each folder you open is a workspace with its
   own window. Nexus saves its panes, splits, tabs, open files, sidebar and the
   chats running in its terminals and pages, and rebuilds them when you come
@@ -237,10 +354,18 @@ searchable list.
   terminal to type its path there. An agent gets an `@` mention relative to
   its folder, which attaches the file to the chat; a shell gets the quoted
   path. Files dragged in from Finder work too.
-- **Find.** `⌘F` searches the terminal's scrollback or the open file, marks
-  every match and counts them. Enter steps through them (upward in a terminal,
-  from the newest output back), `⇧Enter` goes the other way, and `Esc` closes
-  the bar. Lowercase searches ignore case; a capital letter makes them exact.
+- **Find.** `⌘F` searches the current chat, terminal scrollback or open file
+  and highlights and counts matches. In a chat, Find covers your messages,
+  replies, code blocks, plans and notices. In chats and terminals, `Enter`
+  steps from the newest match toward older ones. `⇧Enter` goes the other way
+  and `Esc` closes the bar. Lowercase searches ignore case. A capital letter
+  makes the search exact.
+  **Aa**, **ab** and **.\*** in the bar match case, whole words only or a
+  regular expression (`⌥⌘C`, `⌥⌘W`, `⌥⌘R`). In a chat or file, text selected
+  on one line is what `⌘F` looks for. In a file you can edit, the arrow at the
+  bar's left (or `⌥⌘F`) opens a Replace box: `Enter` there replaces the
+  match picked and moves on to the next, and **All** (`⌥⌘Enter`) replaces
+  every match as one change, which `⌘Z` takes back.
 - **Themes.** Forty-two color themes (thirty-three dark, nine light),
   switched from the palette button in the title bar and applied to every
   window at once: the whole Owlet family (Owlet's code colors and purple on
@@ -340,7 +465,9 @@ To sign with a Developer ID certificate instead of ad hoc, set
 `assets/icon.svg` and the disk image's backdrop in `assets/dmg-background.svg`;
 `scripts/make-icon.sh` rebuilds the images from them, including `Nexus.ico`
 for Windows. The Windows installer is described in
-`scripts/windows/nexus.iss`.
+`scripts/windows/nexus.iss`. The scripts that draw Mermaid and Graphviz
+diagrams are kept compressed in `assets/web/`, whose README says where
+each comes from and how to update it.
 
 ## Keys
 
@@ -353,9 +480,10 @@ for Windows. The Windows installer is described in
 | `⌘L` | `Ctrl+Shift+L` | Put what is selected in a file or terminal in a chat's box, with the file and lines it is from (with nothing selected in a file, the file's `@` mention) |
 | Click a pane's `+` | same | Choose what the new tab runs: a chat page or a terminal; `⇧`-click for a terminal at once |
 | `/model` in a chat's box | same | Open the list of models (`↑`/`↓` to move, `Return` to pick, `Esc` to close); `/model <name>` switches straight to the model the name fits |
-| `/new` in a chat's box | same | Start over: a new chat in the same tab, on the same model and level of thinking; the old one stays under Chats |
+| `/new` (or `/clear`) in a chat's box | same | Start over: a new chat in the same tab, on the same model and level of thinking; the old one stays under Chats |
 | `/login` in a chat's box | same | Sign the chat's agent in, in a terminal beside the chat, on the machine the chat is on |
 | `/cd <folder>` in a chat's box | same | In a window on another machine, before the chat's first message: run the chat in that folder there |
+| `/` in a chat's box | same | List the agent's commands (`↑`/`↓` to move, `Return` to run, `Tab` to put one in the box, `Esc` to close) |
 | `@` in a chat's box | same | Mention a file of the chat's folder (`↑`/`↓` to move, `Return` or `Tab` to pick, `Esc` to close) |
 | `⌘=` / `⌘-` / `⌘0` | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Make everything bigger / smaller / back to normal, in every window (remembered) |
 | `⌥⌘=` / `⌥⌘-` / `⌥⌘0` | `Alt+=` / `Alt+-` / `Alt+0` | Zoom just the tab's text in / out / back to normal (terminals and files) |
@@ -366,17 +494,32 @@ for Windows. The Windows installer is described in
 | `⌘]` / `⌘[` | `Alt+→` / `Alt+←` | Next / previous pane, the file viewer first |
 | `⌃Tab` / `⌃⇧Tab` | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `⌘1`–`⌘9` | `Alt+1`–`Alt+9` | Jump to the nth terminal in the sidebar |
-| `⌘P` | `Ctrl+Shift+P` | Search chats (`↑`/`↓` to move, `Enter` to open, `Esc` to leave) |
+| `⌘P` | `Ctrl+Shift+P` | Go to a file by name, as in VS Code (`↑`/`↓` or `⌘P` again to move, `Enter` to open, `Esc` to close); `name:42` opens at line 42, `:42` goes to that line of the file showing |
+| `⌘⇧P` | `Alt+Shift+P` | Search chats (`↑`/`↓` to move, `Enter` to open, `Esc` to leave) |
 | `⌘I` | `Ctrl+Shift+I` | What each tab is about, on each pane (arrows and `Enter`, `1`–`9`, or a click to go to a pane; `[`/`]` to flip through its tabs; `Esc` to close) |
 | `⌘⇧F` | `Alt+Shift+F` | Search the folder's files by name and by text |
-| `⌘F` | `Ctrl+Shift+F` | Find in the terminal or file (`Enter` / `⇧Enter` to step, `Esc` to close); with nothing open, search the folder |
+| `⌃⇧G` | `Ctrl+Shift+G` | Open the sidebar's Git section with the keyboard in its commit message box (`Esc` to leave) |
+| `⌘Enter` in the commit message box | `Ctrl+Enter` | Commit the staged changes; with none staged, offer to stage and commit everything |
+| `⌘F` | `Ctrl+Shift+F` | Find in the chat, terminal or file (`Enter` / `⇧Enter` to step, `Esc` to close); with nothing open, search the folder |
 | `⌘G` / `⌘⇧G` | `F3` / `Shift+F3` | Next / previous match |
 | `⌘B` | `Ctrl+Shift+B` | Toggle the sidebar |
 | `⌘H` / `⌘M` | | Hide Nexus / minimize the window |
-| `⌘`-click | `Ctrl`-click | Open the path or URL under the pointer |
+| `⌘`-click | `Ctrl`-click | Open the path or URL under the pointer; in a file, also the file an import brings in, or where the name is defined |
+| `F12` | same | In a file: go to where the name at the cursor is defined |
+| `⌃G` | `Ctrl+G` | In a file: go to a line |
+| `⌥⌘F` | `Ctrl+H` | In a file you can edit: find and replace |
+| `⌥⌘C` / `⌥⌘W` / `⌥⌘R` | `Alt+C` / `Alt+W` / `Alt+R` | In find or the folder search: match case / whole words only / regular expression |
+| `⌥⌘Enter` | `Ctrl+Alt+Enter` | In find or the folder search: replace every match |
 | `⌘C` / `⌘V` / `⌘K` | `Ctrl+Shift+C` / `Ctrl+Shift+V` / `Ctrl+Shift+K` | Copy selection / paste / clear the terminal |
 | `⌘C` / `⌘A` | `Ctrl+C` / `Ctrl+A` | In a file: copy the selected text / select all of it |
-| `⌘Z` / `⌘⇧Z` / `⌘X` / `⌘V` | `Ctrl+Z` / `Ctrl+Y` / `Ctrl+X` / `Ctrl+V` | In a Markdown file being edited: undo / redo / cut / paste |
+| `⌘Z` / `⌘⇧Z` / `⌘X` / `⌘V` | `Ctrl+Z` / `Ctrl+Y` / `Ctrl+X` / `Ctrl+V` | In a file being edited: undo / redo / cut (the line, with nothing selected) / paste |
+| `⌥↑` / `⌥↓` | `Alt+↑` / `Alt+↓` | In a file being edited: move the line, or the lines selected, up / down |
+| `⇧⌥↑` / `⇧⌥↓` | `Shift+Alt+↑` / `Shift+Alt+↓` | In a file being edited: copy the lines up / down |
+| `⌘⇧K` | `Ctrl+Shift+K` | In a file being edited: delete the lines |
+| `⌘Enter` / `⌘⇧Enter` | `Ctrl+Enter` / `Ctrl+Shift+Enter` | In a file being edited: start a new line below / above |
+| `⌘/` | `Ctrl+/` | In a file being edited: comment the lines out, or back in |
+| `Tab` / `⇧Tab` | same | In a file being edited: indent / outdent the lines selected |
+| `⌥Z` | `Alt+Z` | In a file: wrap long lines at the width of the view, or stop (Markdown and text files open wrapped) |
 | `⇧PageUp` / `⇧PageDown` | same | Scroll back through terminal history |
 | `⇧Enter` | same | Insert a newline in an agent prompt |
 | `Esc` or `⌃C` | `Esc`, or `Ctrl+C` with nothing selected | In a chat page: stop the agent |
@@ -392,7 +535,7 @@ for Windows. The Windows installer is described in
 | Right-click a file | same | In the sidebar, in search results or above an open file: show it in Finder (Explorer on Windows) or copy its path |
 | Drag a tab | same | Reorder it, move it to another pane, or drop on a pane's edge to split |
 | Drag a file from the sidebar | same | Type its path into the terminal or chat it is dropped on |
-| Drag the line between Files and Chats | same | Give one list more of the sidebar's height |
+| Drag the lines between Files, Git and Chats | same | Give one list more of the sidebar's height |
 | Drag the file viewer's right edge | same | Make the viewer wider or narrower; double-click the edge for its usual third |
 
 On Windows the plain `Ctrl` keys (`Ctrl+C`, `Ctrl+D`, `Ctrl+R`…) go to the
@@ -416,10 +559,15 @@ onto a terminal pastes their paths.
 | `tab_summary.rs`, `summary_panel.rs` | Summaries of each tab's chat, kept until the chat moves on, and the cards that show them over the panes |
 | `file_tree.rs`, `file_view.rs` | File explorer, and the view of one file (the file viewer is a `Pane` that takes only files) |
 | `editor.rs` | The text of a Markdown file being edited: the cursor, what each key changes, undo, and merging with changes made on disk |
+| `wrap.rs` | Where the file viewer's long lines break when they wrap at the width of the view |
 | `file_search.rs` | Finding files by name and lines by text |
 | `markdown.rs` | Reading Markdown and drawing it as a page |
+| `diagrams.rs` | Drawing the Mermaid and Graphviz blocks in Markdown as pictures, in a web page that is never shown |
+| `rendered.rs` | Files shown as they look: the page made for a diagram, table or notebook, and answering a page's requests for the files of its site |
+| `web_view.rs` | The system's web view (WebKit on a Mac) laid over part of a window: placed each frame, and hidden under menus |
 | `selection.rs` | Selecting the text of a file with the mouse: what a press or a drag covers, and painting it |
 | `diff.rs` | Line diff and the git baseline a file is compared against |
+| `git.rs`, `git_panel.rs` | Reading a repository's status and staging, committing and syncing it, and the sidebar's Git section that shows it |
 | `layout.rs`, `pane.rs` | The split tree and tabbed panes |
 | `workspace.rs` | A workspace window: title bar, sidebar, actions, saving and restoring its layout |
 | `home.rs`, `windows.rs` | The home view, and opening windows |
@@ -454,10 +602,13 @@ cargo test
 Unit tests cover the non-UI logic: path detection, key and mouse encoding,
 session-log parsing, chat filtering, reading the Claude Code and Codex
 streams into a chat page's transcript, asking each for its models and
-finding the model `/model` names, working out what a file held before
-a chat changed it, line diffing and marking the words that changed, the pane layout tree,
+finding the model `/model` names, setting and reading back how hard it thinks, working out what a file held before
+a chat changed it, line diffing and marking the words that changed, reading
+a repository's status and staging, committing, discarding and syncing in real
+ones, the pane layout tree and the lines between the sidebar's lists,
 saved-state round trips, theme contrast, find matching, file search, reading
-Markdown, what a text selection covers and copies, moving by word and
+Markdown and the diagrams in it, which files a page shown as it looks may
+load, reading tables and notebooks, what a text selection covers and copies, moving by word and
 undoing a word at a time in a text box, editing text and merging
 it with changes made on disk, reducing chat logs to text
 for the agent, cutting a long chat down for its summary and reading the
@@ -471,7 +622,7 @@ hand-over between two copies of the app. They run on macOS and Windows.
 - A chat page does not draw the CLIs' own settings menus, or their slash
   commands other than `/model`, `/new` and `/login`; **Terminal** opens the same chat in the
   full CLI for those. A chat opened in a terminal runs the CLI's default
-  model, not the one picked on the page.
+  model and level of thinking, not the ones picked on the page.
 - A chat on another machine cannot be opened in a terminal, takes no
   attached files, and does not open or review the files it changes. One
   whose tab was closed is not listed anywhere to reopen as a page: carry
@@ -480,6 +631,11 @@ hand-over between two copies of the app. They run on macOS and Windows.
   the lid is closed.
 - A conversation cannot move between Claude Code and Codex: a model of the
   other agent picked once a chat has begun opens a new chat.
-- Only Markdown files can be edited; other files are shown read-only. The
-  source does not wrap long lines.
+- Files are shown as they look (web pages, SVG, PDFs, diagrams, tables,
+  notebooks), and diagrams in Markdown drawn, only on a Mac; on Windows they
+  show as text, and a PDF opens in another program.
+- Only Markdown files can be edited; other files are shown read-only.
+- The Git section stages whole files, not single lines, and has no
+  branches, stashes or history. It shows the one repository the window's
+  folder is in; a folder that holds several repositories shows none.
 - No Linux build.

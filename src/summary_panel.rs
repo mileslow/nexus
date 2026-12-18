@@ -640,7 +640,9 @@ impl Render for SummaryPanel {
                             .flex_none()
                             .truncate()
                             .child(format!("Summaries by {MODEL_NAME}")),
-                    ),
+                    )
+                    // A file drawn as a page would show through the bar.
+                    .child(crate::web_view::cover()),
             )
     }
 }

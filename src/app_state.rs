@@ -113,6 +113,14 @@ pub struct SavedLayout {
     /// The share of the height Files and Chats divide that goes to Files.
     #[serde(default = "even_share")]
     pub files_share: f32,
+    /// Whether the Git section is folded away. Layouts from before it had
+    /// one show it open.
+    #[serde(default)]
+    pub git_collapsed: bool,
+    /// The share of the height Files, Git and Chats divide that goes to
+    /// Git; Files and Chats divide the rest by `files_share`.
+    #[serde(default = "git_share")]
+    pub git_share: f32,
     /// The terminals and chats. Layouts saved before the file viewer may
     /// have files here too.
     pub tree: SavedNode,
@@ -134,6 +142,10 @@ fn even_share() -> f32 {
 }
 
 fn third() -> f32 {
+    1. / 3.
+}
+
+fn git_share() -> f32 {
     1. / 3.
 }
 
@@ -565,6 +577,8 @@ mod tests {
             sidebar_visible: true,
             collapsed: [false, true, false],
             files_share: 0.3,
+            git_collapsed: true,
+            git_share: 0.2,
             tree: SavedNode::Split {
                 axis: SavedAxis::Horizontal,
                 sizes: vec![0.4, 0.6],
@@ -762,6 +776,9 @@ mod tests {
         );
         let layout = state.layout_for(&folder("/a")).expect("layout");
         assert_eq!(layout.files_share, 0.5);
+        // ... and before the Git section: it shows, as a third.
+        assert!(!layout.git_collapsed);
+        assert!((layout.git_share - 1. / 3.).abs() < 1e-6);
         // ... and one saved before the file viewer: no files in it, and it
         // takes its usual third.
         assert!(layout.files.is_empty());

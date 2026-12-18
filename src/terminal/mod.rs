@@ -158,8 +158,7 @@ pub enum TerminalEvent {
     /// Right-clicked at this window position.
     ContextMenu {
         position: Point<Pixels>,
-        /// The file or folder named by the text that was right-clicked.
-        path: Option<PathBuf>,
+        link: Option<links::MenuLink>,
     },
 }
 
@@ -868,6 +867,8 @@ impl TerminalView {
             FindEvent::Changed => self.set_find_query(cx),
             FindEvent::Next => self.find_step(true, cx),
             FindEvent::Previous => self.find_step(false, cx),
+            // What a terminal printed is not changed.
+            FindEvent::Replace | FindEvent::ReplaceAll => {}
             FindEvent::Dismissed => {
                 self.find_open = false;
                 *self.find_regex.borrow_mut() = None;
@@ -881,10 +882,11 @@ impl TerminalView {
     /// above the bottom of the screen.
     fn set_find_query(&mut self, cx: &mut Context<Self>) {
         let query = self.find_bar.read(cx).query(cx);
+        let options = self.find_bar.read(cx).options();
         *self.find_regex.borrow_mut() = if query.is_empty() {
             None
         } else {
-            RegexSearch::new(&literal_pattern(&query)).ok()
+            RegexSearch::new(&options.pattern(&query)).ok()
         };
         self.find_current = None;
         self.find_step(false, cx);
@@ -1066,6 +1068,15 @@ impl TerminalView {
         window.focus(&self.focus_handle);
         let (point, side) = self.grid_point(event.position);
 
+        if crate::platform::context_click(event) {
+            let link = self.link_at(point).and_then(|link| match link.target {
+                LinkTarget::File { path, .. } => Some(links::MenuLink::file(path)),
+                LinkTarget::Url(url) => links::MenuLink::web(&url),
+            });
+            cx.emit(TerminalEvent::ContextMenu { position: event.position, link });
+            return;
+        }
+
         if event.modifiers.secondary() {
             if let Some(link) = self.link_at(point) {
                 cx.emit(TerminalEvent::Open(link.target));
@@ -1213,15 +1224,6 @@ impl TerminalView {
     }
 
     /// Finds a file path or URL at a grid cell.
-    /// The file or folder named by the text at `position`, if it names one.
-    fn path_at(&self, position: Point<Pixels>) -> Option<PathBuf> {
-        let (point, _) = self.grid_point(position);
-        match self.link_at(point)?.target {
-            LinkTarget::File { path, .. } => Some(path),
-            LinkTarget::Url(_) => None,
-        }
-    }
-
     fn link_at(&self, point: AlacPoint) -> Option<HoveredLink> {
         // Copy the logical line out so no disk access happens under the lock.
         let (chars, positions, index, hyperlink) = {
@@ -1352,16 +1354,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::clear))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    window.focus(&this.focus_handle);
-                    cx.emit(TerminalEvent::ContextMenu {
-                        position: event.position,
-                        path: this.path_at(event.position),
-                    });
-                }),
-            )
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1380,23 +1373,14 @@ impl Render for TerminalView {
                     div()
                         .absolute()
                         .top(px(8.))
+                        .left(px(8.))
                         .right(px(18.))
+                        .flex()
+                        .justify_end()
                         .child(self.find_bar.clone()),
                 )
             })
     }
-}
-
-/// A regular expression that matches `query` as plain text.
-fn literal_pattern(query: &str) -> String {
-    let mut pattern = String::with_capacity(query.len() + 8);
-    for c in query.chars() {
-        if r"\.+*?()|[]{}^$#&-~".contains(c) {
-            pattern.push('\\');
-        }
-        pattern.push(c);
-    }
-    pattern
 }
 
 #[cfg(test)]
@@ -1415,13 +1399,19 @@ mod tests {
     }
 
     #[test]
-    fn find_queries_are_searched_as_plain_text() {
-        assert_eq!(literal_pattern("main.rs"), r"main\.rs");
-        assert_eq!(literal_pattern("f(x) [y]"), r"f\(x\) \[y\]");
-        assert_eq!(literal_pattern(r"a\b"), r"a\\b");
-        assert_eq!(literal_pattern("plain words"), "plain words");
-        // Every escaped pattern compiles.
-        assert!(RegexSearch::new(&literal_pattern("*?+{[(|^$.#&-~")).is_ok());
+    fn find_queries_compile_for_the_scrollback_however_they_are_matched() {
+        use crate::find::FindOptions;
+        let plain = FindOptions::default();
+        // Plain text is escaped, so every character is itself.
+        assert!(RegexSearch::new(&plain.pattern("*?+{[(|^$.#&-~")).is_ok());
+        assert!(RegexSearch::new(&plain.pattern(r"a\b")).is_ok());
+        for options in [
+            FindOptions { match_case: true, ..plain },
+            FindOptions { whole_word: true, ..plain },
+            FindOptions { regex: true, ..plain },
+        ] {
+            assert!(RegexSearch::new(&options.pattern(r"fo+\.rs")).is_ok());
+        }
     }
 
     #[test]

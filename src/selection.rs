@@ -180,6 +180,19 @@ struct Drawn {
     text: SharedString,
     layout: TextLayout,
     links: Links,
+    /// Its long lines were wrapped.
+    wraps: bool,
+}
+
+/// Where a place in a view's text was drawn last time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawnAt {
+    /// The top left of the character there, in the window.
+    pub origin: Point<Pixels>,
+    pub line_height: Pixels,
+    /// The lines of its piece were wrapped. A line that is not can run
+    /// on past what holds it, as in a code block that scrolls across.
+    pub wraps: bool,
 }
 
 impl Drawn {
@@ -357,9 +370,43 @@ impl Selection {
         Some((place, nearest.text.clone()))
     }
 
-    fn link_at(&self, position: Point<Pixels>) -> Option<Arc<str>> {
+    /// The character under `position`, when it is over drawn text: its
+    /// place, and the text of the piece it is in.
+    pub fn hit(&self, position: Point<Pixels>) -> Option<(Place, SharedString)> {
+        let drawn = self.drawn.borrow();
+        drawn.iter().find_map(|piece| {
+            if !piece.layout.bounds().contains(&position) {
+                return None;
+            }
+            let offset = piece.layout.index_for_position(position).ok()?;
+            let place = Place {
+                row: piece.row,
+                piece: piece.piece,
+                offset,
+            };
+            Some((place, piece.text.clone()))
+        })
+    }
+
+    pub fn link_at(&self, position: Point<Pixels>) -> Option<Arc<str>> {
         let drawn = self.drawn.borrow();
         drawn.iter().find_map(|piece| piece.link_at(position)).cloned()
+    }
+
+    /// Where `place` was drawn last time, if its piece was drawn then.
+    pub fn drawn_at(&self, place: Place) -> Option<DrawnAt> {
+        let drawn = self.drawn.borrow();
+        let piece = drawn
+            .iter()
+            .find(|piece| (piece.row, piece.piece) == (place.row, place.piece))?;
+        let origin = piece
+            .layout
+            .position_for_index(floor(&piece.text, place.offset))?;
+        Some(DrawnAt {
+            origin,
+            line_height: piece.layout.line_height(),
+            wraps: piece.wraps,
+        })
     }
 
     /// Begins a selection where the mouse went down: at that point, or with
@@ -561,12 +608,14 @@ impl Element for Selectable {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let wraps = window.text_style().white_space == WhiteSpace::Normal;
         let drawn = Drawn {
             row: self.row,
             piece: self.piece,
             text: self.text.clone(),
             layout: self.styled.layout().clone(),
             links: self.links.clone(),
+            wraps,
         };
 
         let on_link = drawn.link_at(window.mouse_position()).is_some();
@@ -595,7 +644,6 @@ impl Element for Selectable {
         }
 
         if let Some(part) = &self.part {
-            let wraps = window.text_style().white_space == WhiteSpace::Normal;
             let visible = window.content_mask().bounds;
             for quad in selected_quads(&drawn.layout, &self.text, part, wraps, visible) {
                 window.paint_quad(fill(quad, theme::selection()));

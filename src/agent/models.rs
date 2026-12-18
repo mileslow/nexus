@@ -222,7 +222,7 @@ pub fn ask_again(machine: Option<&SshTarget>, cx: &mut App) {
 /// offers. Blocking.
 fn ask_agent(machine: Option<&SshTarget>, agent: Agent, cwd: &Path) -> Option<Vec<Model>> {
     let (args, lines) = match agent {
-        Agent::Claude => (claude::arguments(None, false), vec![claude::models_request()]),
+        Agent::Claude => (claude::arguments(None, claude::Extras::default()), vec![claude::models_request()]),
         Agent::Codex => (codex::arguments(), codex::models_request()),
     };
     // Dropped on the way out, which stops it.

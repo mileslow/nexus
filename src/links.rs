@@ -7,6 +7,52 @@
 
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use url::Url;
+
+/// Snapshot the destination when the menu opens. A file has both a path
+/// for Finder and a URL for Chrome, which may include a query and fragment.
+#[derive(Clone, Debug)]
+pub struct MenuLink {
+    pub path: Option<PathBuf>,
+    pub url: Option<Url>,
+}
+
+impl MenuLink {
+    pub fn file(path: PathBuf) -> Self {
+        Self {
+            url: Url::from_file_path(&path).ok(),
+            path: Some(path),
+        }
+    }
+
+    pub fn web(address: &str) -> Option<Self> {
+        let url = Url::parse(address).ok()?;
+        matches!(url.scheme(), "http" | "https").then_some(Self {
+            path: None,
+            url: Some(url),
+        })
+    }
+
+    pub fn markdown(address: &str, folder: &Path, remote: bool) -> Option<Self> {
+        use crate::markdown::{target, Target};
+        let address = address.trim();
+        match target(address, folder) {
+            Target::Url(url) => Self::web(&url),
+            Target::File(path) if !remote => {
+                let mut link = Self::file(path);
+                if let Some(url) = &mut link.url {
+                    let (before, fragment) = address.split_once('#').map_or(
+                        (address, None), |(before, fragment)| (before, Some(fragment)),
+                    );
+                    url.set_query(before.split_once('?').map(|(_, query)| query));
+                    url.set_fragment(fragment);
+                }
+                Some(link)
+            }
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkTarget {
@@ -34,6 +80,10 @@ pub fn fs_probe(path: &Path) -> Option<bool> {
     std::fs::metadata(path).ok().map(|m| m.is_dir())
 }
 
+/// Finds the file a relative path names when no base has it, as a bare
+/// `main.rs` or a path that starts below the base, from how its path ends.
+pub type Elsewhere<'a> = &'a dyn Fn(&str) -> Option<PathBuf>;
+
 const MAX_CANDIDATES: usize = 96;
 
 fn is_hard_delimiter(c: char) -> bool {
@@ -49,6 +99,16 @@ fn is_soft_delimiter(c: char) -> bool {
 
 /// Finds the link under `index` (a char offset into `line`).
 pub fn find_link_at(line: &[char], index: usize, bases: &[PathBuf], probe: Probe) -> Option<Link> {
+    find_link(line, index, bases, probe, None)
+}
+
+fn find_link(
+    line: &[char],
+    index: usize,
+    bases: &[PathBuf],
+    probe: Probe,
+    elsewhere: Option<Elsewhere>,
+) -> Option<Link> {
     if index >= line.len() || is_hard_delimiter(line[index]) {
         return None;
     }
@@ -64,24 +124,26 @@ pub fn find_link_at(line: &[char], index: usize, bases: &[PathBuf], probe: Probe
     if let Some(link) = find_url(line, start, end, index) {
         return Some(link);
     }
-    if let Some(link) = find_path_in_token(line, start, end, index, bases, probe) {
+    if let Some(link) = find_path_in_token(line, start, end, index, bases, probe, elsewhere) {
         return Some(link);
     }
-    find_quoted_path(line, index, bases, probe)
+    find_quoted_path(line, index, bases, probe, elsewhere)
 }
 
 /// Finds every file path and URL in `text`, as byte ranges, for text that is
 /// read rather than pointed at, such as a chat reply. `code` says the text
-/// was written as code, so it may be one path with spaces in it.
+/// was written as code, so it may be one path with spaces in it. A relative
+/// path no base has is looked for `elsewhere`.
 pub fn find_links(
     text: &str,
     code: bool,
     bases: &[PathBuf],
     probe: Probe,
+    elsewhere: Elsewhere,
 ) -> Vec<(Range<usize>, LinkTarget)> {
     let trimmed = text.trim();
     if code && trimmed.contains(char::is_whitespace) {
-        if let Some((path, is_dir)) = resolve(trimmed, bases, probe) {
+        if let Some((path, is_dir)) = resolve(trimmed, bases, probe, Some(elsewhere)) {
             let start = text.len() - text.trim_start().len();
             let target = LinkTarget::File {
                 path,
@@ -110,7 +172,7 @@ pub fn find_links(
             end += 1;
         }
         let link = aim(&chars[at..end])
-            .and_then(|offset| find_link_at(&chars, at + offset, bases, probe))
+            .and_then(|offset| find_link(&chars, at + offset, bases, probe, Some(elsewhere)))
             .filter(|link| link.range.start >= floor && link.range.end > at);
         match link {
             Some(link) => {
@@ -190,6 +252,7 @@ fn find_path_in_token(
     index: usize,
     bases: &[PathBuf],
     probe: Probe,
+    elsewhere: Option<Elsewhere>,
 ) -> Option<Link> {
     let mut starts = vec![start];
     for i in start..=index {
@@ -220,7 +283,7 @@ fn find_path_in_token(
                 return None;
             }
             let candidate: String = line[s..e].iter().collect();
-            if let Some((path, is_dir)) = resolve(&candidate, bases, probe) {
+            if let Some((path, is_dir)) = resolve(&candidate, bases, probe, elsewhere) {
                 let (line_no, column, suffix_len) = parse_position(&line[e..]);
                 return Some(Link {
                     range: s..e + suffix_len,
@@ -238,7 +301,13 @@ fn find_path_in_token(
 }
 
 /// Handles paths containing spaces when they are wrapped in quotes or backticks.
-fn find_quoted_path(line: &[char], index: usize, bases: &[PathBuf], probe: Probe) -> Option<Link> {
+fn find_quoted_path(
+    line: &[char],
+    index: usize,
+    bases: &[PathBuf],
+    probe: Probe,
+    elsewhere: Option<Elsewhere>,
+) -> Option<Link> {
     for quote in ['`', '"', '\''] {
         let Some(open) = line[..index].iter().rposition(|&c| c == quote) else {
             continue;
@@ -251,7 +320,7 @@ fn find_quoted_path(line: &[char], index: usize, bases: &[PathBuf], probe: Probe
             continue;
         }
         let candidate: String = line[open + 1..close].iter().collect();
-        if let Some((path, is_dir)) = resolve(&candidate, bases, probe) {
+        if let Some((path, is_dir)) = resolve(&candidate, bases, probe, elsewhere) {
             return Some(Link {
                 range: open + 1..close,
                 target: LinkTarget::File {
@@ -266,7 +335,12 @@ fn find_quoted_path(line: &[char], index: usize, bases: &[PathBuf], probe: Probe
     None
 }
 
-fn resolve(candidate: &str, bases: &[PathBuf], probe: Probe) -> Option<(PathBuf, bool)> {
+fn resolve(
+    candidate: &str,
+    bases: &[PathBuf],
+    probe: Probe,
+    elsewhere: Option<Elsewhere>,
+) -> Option<(PathBuf, bool)> {
     let trimmed = candidate.trim();
     if trimmed.is_empty()
         || trimmed.len() > 1024
@@ -295,6 +369,8 @@ fn resolve(candidate: &str, bases: &[PathBuf], probe: Probe) -> Option<(PathBuf,
         }
     }
 
+    // The relative ones no base has.
+    let mut unplaced = Vec::new();
     for variant in variants {
         let in_home = variant
             .strip_prefix("~/")
@@ -321,8 +397,11 @@ fn resolve(candidate: &str, bases: &[PathBuf], probe: Probe) -> Option<(PathBuf,
                 return Some((normalize(&path), is_dir));
             }
         }
+        unplaced.push(variant);
     }
-    None
+    let elsewhere = elsewhere?;
+    let path = unplaced.into_iter().find_map(elsewhere)?;
+    Some((normalize(&path), false))
 }
 
 /// Parses `:12`, `:12:5`, `:12-20`, `#L12` and `(12, 5)` suffixes.
@@ -430,6 +509,52 @@ fn percent_decode(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_link_uses_the_destination_and_keeps_the_case() {
+        use crate::markdown::{parse, Block};
+        let doc = parse(
+            "[Open the updated viewer](reports/My%20Replay%20%231.html?model=low%20sol#case-90)",
+            &|_, _| Vec::new(),
+        );
+        let Block::Paragraph(text) = &doc.blocks[0] else { panic!("expected a reply") };
+        let address = text.spans[0].style.link.as_deref().unwrap();
+        let folder = std::env::temp_dir();
+        let link = MenuLink::markdown(address, &folder, false).unwrap();
+        let url = link.url.unwrap();
+        assert_eq!(link.path.unwrap(), folder.join("reports/My Replay #1.html"));
+        assert!(url.as_str().ends_with("/reports/My%20Replay%20%231.html?model=low%20sol#case-90"));
+        let explicit = MenuLink::markdown(url.as_str(), &folder, false).unwrap();
+        assert_eq!(explicit.url.unwrap(), url);
+        assert_eq!(explicit.path.unwrap(), url.to_file_path().unwrap());
+    }
+
+    #[test]
+    fn file_menu_escapes_literal_percent_and_hash_once() {
+        let path = std::env::temp_dir().join("100% #90.html");
+        let address = crate::markdown::address(&path, None);
+        let link = MenuLink::markdown(&address, Path::new(""), false).unwrap();
+        assert_eq!(link.path.unwrap(), path);
+        assert!(link.url.unwrap().as_str().ends_with("/100%25%20%2390.html"));
+    }
+
+    #[test]
+    fn chrome_only_receives_local_files_and_web_links() {
+        let folder = std::env::temp_dir();
+        for remote in [false, true] {
+            for address in ["https://example.com/view?a=1&b=2#90", "http://localhost:8080/report"] {
+                let link = MenuLink::markdown(address, &folder, remote).unwrap();
+                assert_eq!(link.url.unwrap().as_str(), address);
+                assert!(link.path.is_none());
+            }
+            for address in ["", "#here", "mailto:me@example.com", "javascript:alert(1)", "ssh://host"] {
+                assert!(MenuLink::markdown(address, &folder, remote).is_none());
+            }
+        }
+        for address in ["report.html", "/tmp/report.html", "file:///tmp/report.html"] {
+            assert!(MenuLink::markdown(address, &folder, true).is_none());
+        }
+    }
 
     fn probe_for(
         files: &'static [&'static str],
@@ -549,7 +674,16 @@ mod tests {
     }
 
     fn links_in(text: &str, code: bool, probe: Probe) -> Vec<(String, LinkTarget)> {
-        find_links(text, code, &[PathBuf::from("/repo")], probe)
+        links_found_elsewhere(text, code, probe, &|_| None)
+    }
+
+    fn links_found_elsewhere(
+        text: &str,
+        code: bool,
+        probe: Probe,
+        elsewhere: Elsewhere,
+    ) -> Vec<(String, LinkTarget)> {
+        find_links(text, code, &[PathBuf::from("/repo")], probe, elsewhere)
             .into_iter()
             .map(|(range, target)| (text[range].to_string(), target))
             .collect()
@@ -614,6 +748,52 @@ mod tests {
             )]
         );
         assert!(links_in("my notes/todo list.md", false, &probe).is_empty());
+    }
+
+    #[test]
+    fn a_path_no_base_has_is_looked_for_elsewhere() {
+        let probe = probe_for(&["/repo/README.md"], &[]);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let elsewhere = |tail: &str| {
+            asked.borrow_mut().push(tail.to_string());
+            match tail {
+                "source-processing.ts" => Some(PathBuf::from("/repo/svc/tasks/source-processing.ts")),
+                "tasks/prompt.ts" => Some(PathBuf::from("/repo/svc/tasks/prompt.ts")),
+                _ => None,
+            }
+        };
+        let found = links_found_elsewhere(
+            "Schema at source-processing.ts:57, then tasks/prompt.ts and README.md.",
+            false,
+            &probe,
+            &elsewhere,
+        );
+        assert_eq!(
+            found,
+            vec![
+                (
+                    "source-processing.ts:57".to_string(),
+                    file("/repo/svc/tasks/source-processing.ts", Some(57), None)
+                ),
+                ("tasks/prompt.ts".to_string(), file("/repo/svc/tasks/prompt.ts", None, None)),
+                ("README.md".to_string(), file("/repo/README.md", None, None)),
+            ]
+        );
+        // What a base has is not looked for elsewhere, nor are absolute
+        // paths and paths in the home folder.
+        asked.borrow_mut().clear();
+        links_found_elsewhere("See /etc/nope.rs and ~/nope.rs", false, &probe, &elsewhere);
+        assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+    }
+
+    #[test]
+    fn a_diff_prefix_finds_the_file_in_a_base_before_elsewhere() {
+        let probe = probe_for(&["/repo/src/lib.rs"], &[]);
+        let elsewhere = |_: &str| Some(PathBuf::from("/repo/vendor/b/src/lib.rs"));
+        assert_eq!(
+            links_found_elsewhere("+++ b/src/lib.rs", false, &probe, &elsewhere),
+            vec![("b/src/lib.rs".to_string(), file("/repo/src/lib.rs", None, None))]
+        );
     }
 
     #[test]

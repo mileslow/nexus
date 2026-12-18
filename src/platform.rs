@@ -105,6 +105,38 @@ pub fn reveal_label() -> &'static str {
     }
 }
 
+/// macOS may deliver a Control-click as either a right or a modified left click.
+pub fn context_click(event: &gpui::MouseDownEvent) -> bool {
+    event.button == gpui::MouseButton::Right
+        || (cfg!(target_os = "macos") && event.button == gpui::MouseButton::Left && event.modifiers.control)
+}
+
+/// Ask the installed Chrome to open one URL in the user's usual profile.
+/// Run off the UI thread because Launch Services can take a moment.
+#[cfg(target_os = "macos")]
+pub fn open_in_chrome(url: &url::Url) -> std::io::Result<()> {
+    let result = command("/usr/bin/open")
+        .args(["-b", "com.google.Chrome", "-u", url.as_str()])
+        .output()?;
+    if result.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(String::from_utf8_lossy(&result.stderr).trim().to_owned()))
+    }
+}
+
+#[cfg(windows)]
+pub fn open_in_chrome(url: &url::Url) -> std::io::Result<()> {
+    let chrome = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|base| PathBuf::from(base).join(r"Google\Chrome\Application\chrome.exe"))
+        .find(|path| path.is_file())
+        .ok_or_else(|| std::io::Error::other("Google Chrome could not be found."))?;
+    command(chrome).arg(url.as_str()).spawn()?;
+    Ok(())
+}
+
 /// A command for a helper program. On Windows it gets no console window,
 /// which would otherwise flash up each time one runs.
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -252,6 +284,21 @@ pub fn show_about_panel() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_clicks_leave_plain_and_command_clicks_alone() {
+        use gpui::{MouseButton, MouseDownEvent};
+        let mut event = MouseDownEvent { button: MouseButton::Left, ..Default::default() };
+        assert!(!context_click(&event));
+        event.modifiers.platform = true;
+        assert!(!context_click(&event));
+        event.modifiers.platform = false;
+        event.modifiers.control = true;
+        assert_eq!(context_click(&event), cfg!(target_os = "macos"));
+        event.modifiers.control = false;
+        event.button = MouseButton::Right;
+        assert!(context_click(&event));
+    }
 
     #[test]
     fn locales_come_from_the_system_language() {

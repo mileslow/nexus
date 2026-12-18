@@ -171,6 +171,12 @@ pub struct Buffer {
     undo: Vec<Change>,
     redo: Vec<Change>,
     run: Option<Run>,
+    /// The text is code rather than prose: Return keeps the indentation
+    /// and steps in after an opening bracket, rather than carrying on a
+    /// list, and brackets are typed in pairs.
+    code: bool,
+    /// One step of indentation.
+    unit: String,
 }
 
 fn is_word(c: char) -> bool {
@@ -222,13 +228,67 @@ fn continuation(before: &str) -> Option<String> {
     Some(format!("\n{indent}{mark}"))
 }
 
-/// How much of the start of `line` moving it out one step takes off.
-fn outdent(line: &str) -> usize {
+/// How much of the start of `line` moving it out one step of `width`
+/// spaces takes off.
+fn outdent(line: &str, width: usize) -> usize {
     if line.starts_with('\t') {
         return 1;
     }
     let spaces = line.len() - line.trim_start_matches(' ').len();
-    spaces.min(INDENT.len())
+    spaces.min(width.max(1))
+}
+
+/// The indentation at the start of `line`.
+fn indentation(line: &str) -> &str {
+    &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
+}
+
+/// What one step of indentation is in `text`: a tab where its lines start
+/// with tabs, or else the number of spaces its lines most often step by.
+pub fn detect_indent(text: &str) -> String {
+    let (mut tabs, mut spaced) = (0, 0);
+    let mut steps = [0usize; 9];
+    let mut previous = 0;
+    for line in text.lines().take(10_000) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with('\t') {
+            tabs += 1;
+            continue;
+        }
+        let spaces = line.len() - line.trim_start_matches(' ').len();
+        if spaces > 0 {
+            spaced += 1;
+        }
+        let step = spaces.abs_diff(previous);
+        if (2..steps.len()).contains(&step) {
+            steps[step] += 1;
+        }
+        previous = spaces;
+    }
+    if tabs > spaced {
+        return "\t".to_string();
+    }
+    // Four wins a tie: it is the commonest.
+    match steps
+        .iter()
+        .enumerate()
+        .max_by_key(|&(step, count)| (*count, step == 4))
+    {
+        Some((step, &count)) if count > 0 => " ".repeat(step),
+        _ => INDENT.to_string(),
+    }
+}
+
+/// The brackets and quotes a code editor types in pairs.
+const PAIRS: [(char, char); 4] = [('(', ')'), ('[', ']'), ('{', '}'), ('"', '"')];
+
+/// What typing a character did, when it was not simply put in.
+pub enum Typed {
+    /// The cursor stepped over the closing bracket already there.
+    Moved,
+    Edited(Edited),
 }
 
 /// What differs between two texts: the part of `old` that changed and the
@@ -289,10 +349,23 @@ impl Buffer {
             undo: Vec::new(),
             redo: Vec::new(),
             run: None,
+            code: false,
+            unit: INDENT.to_string(),
         };
         buffer.index();
         buffer
     }
+
+    /// Treats the text as code, indented as it already is, or as prose.
+    pub fn set_code(&mut self, code: bool) {
+        self.code = code;
+        self.unit = if code {
+            detect_indent(&self.text)
+        } else {
+            INDENT.to_string()
+        };
+    }
+
 
     /// Finds where the lines begin.
     fn index(&mut self) {
@@ -684,6 +757,32 @@ impl Buffer {
         edited
     }
 
+    /// Puts `text` in place of `at` as one step of its own, with the
+    /// cursor after it.
+    pub fn replace(&mut self, at: Range<usize>, text: &str) -> Edited {
+        let text = self.foreign(text);
+        self.change(at, &text, None, None)
+    }
+
+    /// Takes `text` as the whole text, as one step that can be undone. Only
+    /// the part that differs is changed. `None` when nothing does.
+    pub fn rewrite(&mut self, text: &str) -> Option<Edited> {
+        let (old, new) = changed_span(&self.text, text);
+        if old.is_empty() && new.is_empty() {
+            return None;
+        }
+        let head = self.head;
+        let moved = if head <= old.start {
+            head
+        } else if head >= old.end {
+            head + new.len() - old.len()
+        } else {
+            new.end
+        };
+        let edited = self.change(old, &text[new], Some((moved, moved)), None);
+        Some(edited)
+    }
+
     /// Puts in text from the clipboard.
     pub fn paste(&mut self, text: &str) -> Edited {
         let text = self.foreign(text);
@@ -718,6 +817,9 @@ impl Buffer {
     /// What Return does: a new line that carries on the indentation and
     /// any list of the one before it.
     pub fn newline(&mut self) -> Edited {
+        if self.code {
+            return self.code_newline();
+        }
         let at = self.selection();
         let line = self.line_range(self.line_of(at.start));
         match continuation(&self.text[line.start..at.start]) {
@@ -734,25 +836,40 @@ impl Buffer {
     /// selected, moving in types the step at the cursor.
     pub fn indent(&mut self, out: bool) -> Option<Edited> {
         let selected = self.selection();
+        if !out && self.line_of(selected.start) == self.line_of(selected.end) {
+            let unit = self.unit.clone();
+            return Some(self.change(selected, &unit, None, None));
+        }
+        self.shift_lines(out)
+    }
+
+    /// The lines the selection is on. One that it stops at the start of is
+    /// left out.
+    fn selected_lines(&self) -> (usize, usize) {
+        let selected = self.selection();
         let first = self.line_of(selected.start);
         let mut last = self.line_of(selected.end);
-        if !out && first == last {
-            return Some(self.change(selected, INDENT, None, None));
-        }
-        // A selection that stops at the start of a line leaves that line be.
         if last > first && selected.end == self.starts[last] {
             last -= 1;
         }
+        (first, last)
+    }
+
+    /// Moves the lines the selection is on in by one step, or back out,
+    /// however much of them is selected (`Tab` over several lines, `⇧Tab`).
+    pub fn shift_lines(&mut self, out: bool) -> Option<Edited> {
+        let (first, last) = self.selected_lines();
+        let width = self.unit.len();
         let block = self.starts[first]..self.line_range(last).end;
         let mut moved = String::new();
         for line in first..=last {
             let range = self.line_range(line);
             let text = &self.text[range.clone()];
             if out {
-                moved.push_str(&text[outdent(text)..]);
+                moved.push_str(&text[outdent(text, width)..]);
             } else {
                 if !text.is_empty() {
-                    moved.push_str(INDENT);
+                    moved.push_str(&self.unit);
                 }
                 moved.push_str(text);
             }
@@ -783,12 +900,275 @@ impl Buffer {
             let text = &self.text[range.clone()];
             if out {
                 // An end inside what is cut lands where the cut began.
-                by -= outdent(text).min(end - range.start) as isize;
+                by -= outdent(text, self.unit.len()).min(end - range.start) as isize;
             } else if !text.is_empty() {
-                by += INDENT.len() as isize;
+                by += self.unit.len() as isize;
             }
         }
         (end as isize + by).max(0) as usize
+    }
+
+    // ---- the line commands of a code editor -----------------------------------
+
+    /// What Return does in code: a new line with the indentation of this
+    /// one, a step further in after an opening bracket. Between a pair of
+    /// brackets the closing one goes on a line of its own.
+    fn code_newline(&mut self) -> Edited {
+        let at = self.selection();
+        let line = self.line_range(self.line_of(at.start));
+        let before = &self.text[line.start..at.start];
+        let indent = indentation(before).to_string();
+        let line_break = self.line_break();
+        let opener = before.trim_end().chars().next_back();
+        let opens = opener.is_some_and(|c| matches!(c, '{' | '[' | '('));
+        let end_line = self.line_range(self.line_of(at.end));
+        let next = self.text[at.end..end_line.end].trim_start().chars().next();
+        let closes = matches!(
+            (opener, next),
+            (Some('{'), Some('}')) | (Some('['), Some(']')) | (Some('('), Some(')'))
+        );
+        if closes {
+            let inner = format!("{line_break}{indent}{}", self.unit);
+            let text = format!("{inner}{line_break}{indent}");
+            let cursor = at.start + inner.len();
+            return self.change(at, &text, Some((cursor, cursor)), None);
+        }
+        let text = if opens {
+            format!("{line_break}{indent}{}", self.unit)
+        } else {
+            format!("{line_break}{indent}")
+        };
+        self.change(at, &text, None, None)
+    }
+
+    /// Moves the lines the selection is on up or down past the line next
+    /// to them (`⌥↑`, `⌥↓`). `None` at the top or bottom.
+    pub fn move_lines(&mut self, up: bool) -> Option<Edited> {
+        let (first, last) = self.selected_lines();
+        if (up && first == 0) || (!up && last + 1 >= self.starts.len()) {
+            return None;
+        }
+        let block = self.starts[first]..self.line_range(last).end;
+        let lines = &self.text[block.clone()];
+        let (region, text, by) = if up {
+            let other = self.line_range(first - 1);
+            let gap = &self.text[other.end..block.start];
+            let text = format!("{lines}{gap}{}", &self.text[other.clone()]);
+            let by = -((other.len() + gap.len()) as isize);
+            (other.start..block.end, text, by)
+        } else {
+            let other = self.line_range(last + 1);
+            let gap = &self.text[block.end..other.start];
+            let text = format!("{}{gap}{lines}", &self.text[other.clone()]);
+            let by = (other.len() + gap.len()) as isize;
+            (block.start..other.end, text, by)
+        };
+        let shift = |at: usize| at.saturating_add_signed(by);
+        let after = (shift(self.anchor), shift(self.head));
+        Some(self.change(region, &text, Some(after), None))
+    }
+
+    /// Copies the lines the selection is on to just below them, leaving the
+    /// selection on the upper copy (`⇧⌥↑`) or the lower (`⇧⌥↓`).
+    pub fn copy_lines(&mut self, up: bool) -> Edited {
+        let (first, last) = self.selected_lines();
+        let block = self.starts[first]..self.line_range(last).end;
+        let copy = format!("{}{}", self.line_break(), &self.text[block.clone()]);
+        let by = if up { 0 } else { copy.len() };
+        let after = (self.anchor + by, self.head + by);
+        self.change(block.end..block.end, &copy, Some(after), None)
+    }
+
+    /// Takes away the lines the selection is on (`⌘⇧K`), leaving the cursor
+    /// as far along the line that takes their place.
+    pub fn delete_lines(&mut self) -> Edited {
+        let (first, last) = self.selected_lines();
+        let head_line = self.line_of(self.head);
+        let column = column_of(self.line(head_line), self.head - self.starts[head_line]);
+        let (region, landing) = if last + 1 < self.starts.len() {
+            let next = self.line(last + 1);
+            let landing = self.starts[first] + offset_at_column(next, column);
+            (self.starts[first]..self.starts[last + 1], landing)
+        } else if first > 0 {
+            let previous = self.line_range(first - 1);
+            let landing = previous.start + offset_at_column(&self.text[previous.clone()], column);
+            (previous.end..self.line_range(last).end, landing)
+        } else {
+            (0..self.line_range(last).end, 0)
+        };
+        self.change(region, "", Some((landing, landing)), None)
+    }
+
+    /// Starts a new line below this one (`⌘↵`) or above it (`⌘⇧↵`) with its
+    /// indentation, wherever the cursor is along it.
+    pub fn insert_line(&mut self, above: bool) -> Edited {
+        let line = self.line_range(self.line_of(self.head));
+        let text = &self.text[line.clone()];
+        let mut indent = indentation(text).to_string();
+        let line_break = self.line_break();
+        if above {
+            let cursor = line.start + indent.len();
+            let inserted = format!("{indent}{line_break}");
+            return self.change(line.start..line.start, &inserted, Some((cursor, cursor)), None);
+        }
+        let opens = text.trim_end().ends_with(['{', '[', '(']);
+        if self.code && opens {
+            indent.push_str(&self.unit);
+        }
+        let inserted = format!("{line_break}{indent}");
+        let cursor = line.end + inserted.len();
+        self.change(line.end..line.end, &inserted, Some((cursor, cursor)), None)
+    }
+
+    /// Comments out the lines the selection is on, with `prefix` (and
+    /// `suffix`, for comments that are closed), or takes the comment away
+    /// when every one of them has it already (`⌘/`). Blank lines are left
+    /// be.
+    pub fn toggle_comment(&mut self, prefix: &str, suffix: &str) -> Option<Edited> {
+        let (first, last) = self.selected_lines();
+        let filled: Vec<Range<usize>> = (first..=last)
+            .map(|line| self.line_range(line))
+            .filter(|range| !self.text[range.clone()].trim().is_empty())
+            .collect();
+        if filled.is_empty() {
+            return None;
+        }
+        let commented = |text: &str| {
+            let text = text.trim();
+            text.len() >= prefix.len() + suffix.len()
+                && text.starts_with(prefix)
+                && text.ends_with(suffix)
+        };
+        let remove = filled
+            .iter()
+            .all(|range| commented(&self.text[range.clone()]));
+        let indent = filled
+            .iter()
+            .map(|range| indentation(&self.text[range.clone()]).len())
+            .min()
+            .unwrap_or(0);
+        // Each edit: where, how much it takes away, what it puts in, and
+        // whether a cursor right there moves along with what is put in.
+        let mut edits: Vec<(usize, usize, String, bool)> = Vec::new();
+        for range in &filled {
+            let text = &self.text[range.clone()];
+            let lead = indentation(text).len();
+            let body_end = text.trim_end().len();
+            if remove {
+                let mut cut = prefix.len();
+                if text[lead + cut..].starts_with(' ') {
+                    cut += 1;
+                }
+                edits.push((range.start + lead, cut, String::new(), false));
+                if !suffix.is_empty() {
+                    let mut start = body_end - suffix.len();
+                    if start > lead + cut && text[..start].ends_with(' ') {
+                        start -= 1;
+                    }
+                    if start >= lead + cut {
+                        edits.push((range.start + start, body_end - start, String::new(), false));
+                    }
+                }
+            } else {
+                edits.push((range.start + indent, 0, format!("{prefix} "), true));
+                if !suffix.is_empty() {
+                    edits.push((range.start + body_end, 0, format!(" {suffix}"), false));
+                }
+            }
+        }
+        let block = self.starts[first]..self.line_range(last).end;
+        let mut out = String::new();
+        let mut at = block.start;
+        for (place, taken, put, _) in &edits {
+            out.push_str(&self.text[at..*place]);
+            out.push_str(put);
+            at = place + taken;
+        }
+        out.push_str(&self.text[at..block.end]);
+        // A selection grows to take in a comment put at its start; a
+        // cursor there moves along past it.
+        let selected = self.selection();
+        let moved = |offset: usize| {
+            let grows = !selected.is_empty() && offset == selected.start;
+            let mut moved = offset as isize;
+            for (place, taken, put, pushes) in &edits {
+                if offset > *place || (offset == *place && *pushes && !grows) {
+                    let cut = (*taken).min(offset - place);
+                    moved += put.len() as isize - cut as isize;
+                }
+            }
+            moved.max(0) as usize
+        };
+        let after = (moved(self.anchor), moved(self.head));
+        Some(self.change(block, &out, Some(after), None))
+    }
+
+    /// Types `typed` as a code editor does when it is one bracket or quote:
+    /// an opening one comes with its closing one, around the selection if
+    /// there is one, and a closing one already next to the cursor is
+    /// stepped over. `None` when it is to be put in as it is.
+    pub fn type_paired(&mut self, typed: &str) -> Option<Typed> {
+        if !self.code || self.marked.is_some() {
+            return None;
+        }
+        let mut chars = typed.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            return None;
+        };
+        let selected = self.selection();
+        let next = self.text[selected.end..].chars().next();
+        let previous = self.text[..selected.start].chars().next_back();
+        let closes = PAIRS.iter().any(|&(_, close)| close == c);
+        if selected.is_empty() && closes && next == Some(c) {
+            let at = selected.end + c.len_utf8();
+            self.select(at, at);
+            return Some(Typed::Moved);
+        }
+        let &(open, close) = PAIRS.iter().find(|&&(open, _)| open == c)?;
+        if !selected.is_empty() {
+            let inner = self.text[selected.clone()].to_string();
+            let text = format!("{open}{inner}{close}");
+            let (start, end) = (selected.start + 1, selected.start + 1 + inner.len());
+            let after = if self.reversed() {
+                (end, start)
+            } else {
+                (start, end)
+            };
+            return Some(Typed::Edited(self.change(selected, &text, Some(after), None)));
+        }
+        // Only where nothing would be closed off by mistake.
+        let room = next.is_none_or(|next| next.is_whitespace() || ")]};,".contains(next));
+        let quote = open == close;
+        if !room || (quote && previous.is_some_and(|c| is_word(c) || c == open || c == '\\')) {
+            return None;
+        }
+        let at = selected.start;
+        let cursor = at + open.len_utf8();
+        let text = format!("{open}{close}");
+        Some(Typed::Edited(self.change(
+            at..at,
+            &text,
+            Some((cursor, cursor)),
+            Some(Run::Typing),
+        )))
+    }
+
+    /// Backspace between a pair of brackets with nothing in them takes both
+    /// away. `None` anywhere else.
+    pub fn erase_pair(&mut self) -> Option<Edited> {
+        let selected = self.selection();
+        if !self.code || !selected.is_empty() || self.marked.is_some() {
+            return None;
+        }
+        let previous = self.text[..selected.start].chars().next_back()?;
+        let next = self.text[selected.start..].chars().next()?;
+        PAIRS
+            .iter()
+            .any(|&(open, close)| open == previous && close == next)
+            .then(|| {
+                let at = selected.start - previous.len_utf8()..selected.start + next.len_utf8();
+                self.change(at, "", None, Some(Run::Erasing))
+            })
     }
 
     /// Undoes or redoes one change.
@@ -900,6 +1280,168 @@ mod tests {
         let new = (edited.first..edited.first + edited.new).map(|line| buffer.line(line).to_string());
         shown.splice(edited.first..edited.first + edited.old, new);
         assert_eq!(*shown, lines(buffer), "after {edited:?}");
+    }
+
+    /// A code buffer from `text`, where `|` marks the cursor, or `[` and
+    /// `]` what is selected.
+    fn code(text: &str) -> Buffer {
+        let plain: String = text.chars().filter(|c| !"|[]".contains(*c)).collect();
+        let mut buffer = Buffer::new(plain);
+        buffer.set_code(true);
+        match (text.find('|'), text.find('['), text.find(']')) {
+            (Some(at), _, _) => buffer.select(at, at),
+            (_, Some(start), Some(end)) => buffer.select(start, end - 1),
+            _ => {}
+        }
+        buffer
+    }
+
+    /// The buffer's text with its cursor or selection marked as in `code`.
+    fn marked(buffer: &Buffer) -> String {
+        let mut text = buffer.text().to_string();
+        let selected = buffer.selection();
+        if selected.is_empty() {
+            text.insert(selected.start, '|');
+        } else {
+            text.insert(selected.end, ']');
+            text.insert(selected.start, '[');
+        }
+        text
+    }
+
+    /// Runs `command` on a code buffer made from `before`, checks the lines
+    /// it reports changed, and gives back the result marked.
+    fn after(before: &str, command: impl FnOnce(&mut Buffer) -> Option<Edited>) -> String {
+        let mut buffer = code(before);
+        let mut shown = lines(&buffer);
+        if let Some(edited) = command(&mut buffer) {
+            follow(&mut shown, &buffer, edited);
+        }
+        marked(&buffer)
+    }
+
+    #[test]
+    fn indentation_is_read_from_the_file() {
+        assert_eq!(detect_indent("fn a() {\n  b();\n  if c {\n    d();\n  }\n}\n"), "  ");
+        assert_eq!(detect_indent("a:\n    b\n    c:\n        d\n"), "    ");
+        assert_eq!(detect_indent("a {\n\tb;\n\tc;\n}\n"), "\t");
+        assert_eq!(detect_indent("flat\ntext\n"), INDENT);
+    }
+
+    #[test]
+    fn lines_move_and_copy_up_and_down() {
+        let move_up = |b: &mut Buffer| b.move_lines(true);
+        let move_down = |b: &mut Buffer| b.move_lines(false);
+        assert_eq!(after("a\nb|b\nc\n", move_up), "b|b\na\nc\n");
+        assert_eq!(after("a\nb|b\nc\n", move_down), "a\nc\nb|b\n");
+        assert_eq!(after("a|\nb", move_up), "a|\nb");
+        assert_eq!(after("a\nb|", move_down), "a\nb|");
+        // Every line the selection is on, but not one it only reaches the
+        // start of.
+        assert_eq!(after("x\n[a\nb\n]c\n", move_down), "x\nc\n[a\nb\n]\n");
+        assert_eq!(after("x\r\n[a\r\nb]\r\n", move_up), "[a\r\nb]\r\nx\r\n");
+
+        assert_eq!(after("a|b\nc", |b| Some(b.copy_lines(false))), "ab\na|b\nc");
+        assert_eq!(after("a|b\nc", |b| Some(b.copy_lines(true))), "a|b\nab\nc");
+        assert_eq!(after("[a\nb]", |b| Some(b.copy_lines(false))), "a\nb\n[a\nb]");
+    }
+
+    #[test]
+    fn deleting_lines_keeps_the_column() {
+        let delete = |b: &mut Buffer| Some(b.delete_lines());
+        assert_eq!(after("one\ntw|o\nthree\n", delete), "one\nth|ree\n");
+        assert_eq!(after("one\ntw|o", delete), "on|e");
+        assert_eq!(after("on|ly", delete), "|");
+        assert_eq!(after("[a\nb]\nc", delete), "c|");
+    }
+
+    #[test]
+    fn new_lines_above_and_below_keep_the_indentation() {
+        assert_eq!(after("    a|b\nc", |b| Some(b.insert_line(false))), "    ab\n    |\nc");
+        assert_eq!(after("    a|b\nc", |b| Some(b.insert_line(true))), "    |\n    ab\nc");
+        assert_eq!(after("  if x {|", |b| Some(b.insert_line(false))), "  if x {\n    |");
+    }
+
+    #[test]
+    fn return_in_code_keeps_the_indentation_and_opens_brackets() {
+        let enter = |b: &mut Buffer| Some(b.newline());
+        assert_eq!(after("    let a = 1;|", enter), "    let a = 1;\n    |");
+        assert_eq!(after("fn a() {|", enter), "fn a() {\n    |");
+        assert_eq!(after("fn a() {|}", enter), "fn a() {\n    |\n}");
+        assert_eq!(after("  call(|)", enter), "  call(\n    |\n  )");
+        // A list in a comment is not carried on, as it is in Markdown.
+        assert_eq!(after("// - item|", enter), "// - item\n|\n");
+        // Two-space files step in by two.
+        assert_eq!(after("a {\n  b {|}\n}", enter), "a {\n  b {\n    |\n  }\n}");
+    }
+
+    #[test]
+    fn comments_go_on_and_come_off_together() {
+        let slashes = |b: &mut Buffer| b.toggle_comment("//", "");
+        assert_eq!(after("    a|();", slashes), "    // a|();");
+        assert_eq!(after("    // a|();", slashes), "    a|();");
+        assert_eq!(after("    //a|();", slashes), "    a|();");
+        // At the shallowest indentation of the lines, and past blank ones.
+        assert_eq!(
+            after("[  a\n\n    b]", slashes),
+            "[  // a\n\n  //   b]"
+        );
+        // One line without the comment puts it on all of them.
+        assert_eq!(after("[// a\nb]", slashes), "[// // a\n// b]");
+        assert_eq!(after("[// // a\n// b]", slashes), "[// a\nb]");
+        let html = |b: &mut Buffer| b.toggle_comment("<!--", "-->");
+        assert_eq!(after("<p>|</p>", html), "<!-- <p>|</p> -->");
+        assert_eq!(after("<!-- <p>|</p> -->", html), "<p>|</p>");
+        assert_eq!(after("|\n", slashes), "|\n");
+    }
+
+    #[test]
+    fn brackets_and_quotes_come_in_pairs() {
+        let typed = |before: &str, c: &str| {
+            let mut buffer = code(before);
+            let mut shown = lines(&buffer);
+            match buffer.type_paired(c) {
+                Some(Typed::Edited(edited)) => follow(&mut shown, &buffer, edited),
+                Some(Typed::Moved) => {}
+                None => {
+                    let edited = buffer.insert(None, c);
+                    follow(&mut shown, &buffer, edited);
+                }
+            }
+            marked(&buffer)
+        };
+        assert_eq!(typed("call|", "("), "call(|)");
+        assert_eq!(typed("call(|)", ")"), "call()|");
+        assert_eq!(typed("|word", "("), "(|word");
+        assert_eq!(typed("a = [x]", "{"), "a = {[x]}");
+        assert_eq!(typed("let s = |;", "\""), "let s = \"|\";");
+        assert_eq!(typed("don|", "\""), "don\"|");
+        assert_eq!(typed("x|", "a"), "xa|");
+        // Prose is typed as it is.
+        let mut prose = Buffer::new("a".into());
+        assert!(prose.type_paired("(").is_none());
+
+        let back = |b: &mut Buffer| b.erase_pair();
+        assert_eq!(after("call(|)", back), "call|");
+        assert_eq!(after("call(|x)", back), "call(|x)");
+    }
+
+    #[test]
+    fn whole_lines_shift_in_and_out_by_the_files_own_step() {
+        assert_eq!(after("a {\n  b|\n}", |b| b.shift_lines(false)), "a {\n    b|\n}");
+        assert_eq!(after("a {\n  b|\n}", |b| b.shift_lines(true)), "a {\nb|\n}");
+        assert_eq!(after("a {\n  b|\n}", |b| b.indent(false)), "a {\n  b  |\n}");
+    }
+
+    #[test]
+    fn a_rewrite_changes_only_what_differs_as_one_step() {
+        let mut buffer = code("one two one|");
+        let edited = buffer.rewrite("1 two 1").unwrap();
+        assert_eq!(edited, Edited { first: 0, old: 1, new: 1 });
+        assert_eq!(marked(&buffer), "1 two 1|");
+        buffer.undo();
+        assert_eq!(buffer.text(), "one two one");
+        assert!(buffer.rewrite("one two one").is_none());
     }
 
     #[test]

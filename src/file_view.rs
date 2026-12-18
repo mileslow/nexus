@@ -4,7 +4,9 @@
 //! be looked over as Cursor shows an agent's work: compared with how it was
 //! before the chat, with a bar that steps through the changes and on to the
 //! chat's other files. A Markdown file can also be edited in place; what is
-//! typed is written to the file as it is typed.
+//! typed is written to the file as it is typed. Web pages, SVG pictures,
+//! PDFs, diagrams, tables and notebooks are drawn as they look, in a web
+//! view (see `rendered` and `web_view`), with their source a click away.
 
 use std::fs;
 use std::ops::Range;
@@ -21,9 +23,9 @@ use gpui::{
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     HighlightStyle, Hsla, KeyBinding, KeyDownEvent, ListAlignment,
     ListHorizontalSizingBehavior, ListOffset, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Rgba, ScrollStrategy, SharedString,
-    StyledText, Subscription, Task, UTF16Selection, UnderlineStyle, UniformListScrollHandle,
-    WeakEntity, Window,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Rgba, ScrollStrategy,
+    SharedString, StyledText, Subscription, Task, UTF16Selection, UnderlineStyle,
+    UniformListScrollHandle, WeakEntity, Window,
 };
 use syntect::easy::HighlightLines;
 use syntect::highlighting::Theme;
@@ -34,16 +36,43 @@ use crate::agent::attachments::Quote;
 use crate::agent::{style, AgentView};
 use crate::assets::icon;
 use crate::diff::{self, Baseline, Diff, RowKind};
-use crate::editor::{self, Buffer, Edited, Motion, Reach};
-use crate::find::{self, FindBar, FindEvent};
+use crate::editor::{self, Buffer, Edited, Motion, Reach, Typed};
+use crate::definition;
+use crate::diagrams;
+use crate::file_search;
+use crate::find::{self, FindBar, FindEvent, Found, MatchReveal};
+use crate::links::{self, LinkTarget};
 use crate::markdown::{self, Target};
 use crate::platform::keys;
+use crate::rendered::{self, PageColors, Site};
 use crate::scale::{self, px};
 use crate::selection::{self, Place, Selection};
 use crate::terminal;
 use crate::theme;
+use crate::web_view::{self, EditCommand, PageEvent, Surface};
+use crate::wrap::{self, Wraps};
 
-actions!(file_view, [SelectAll, Cut, Undo, Redo, Save]);
+actions!(
+    file_view,
+    [
+        SelectAll,
+        Cut,
+        Undo,
+        Redo,
+        Save,
+        ToggleWrap,
+        FindReplace,
+        MoveLineUp,
+        MoveLineDown,
+        CopyLineUp,
+        CopyLineDown,
+        DeleteLine,
+        InsertLineBelow,
+        InsertLineAbove,
+        ToggleComment,
+        GoToDefinition,
+    ]
+);
 
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some("FileView");
@@ -56,6 +85,18 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(keys("cmd-z", "ctrl-z"), Undo, ctx),
         KeyBinding::new(keys("cmd-shift-z", "ctrl-shift-z"), Redo, ctx),
         KeyBinding::new(keys("cmd-s", "ctrl-s"), Save, ctx),
+        // As in VS Code.
+        KeyBinding::new("alt-z", ToggleWrap, ctx),
+        KeyBinding::new(keys("alt-cmd-f", "ctrl-h"), FindReplace, ctx),
+        KeyBinding::new("alt-up", MoveLineUp, ctx),
+        KeyBinding::new("alt-down", MoveLineDown, ctx),
+        KeyBinding::new("shift-alt-up", CopyLineUp, ctx),
+        KeyBinding::new("shift-alt-down", CopyLineDown, ctx),
+        KeyBinding::new(keys("cmd-shift-k", "ctrl-shift-k"), DeleteLine, ctx),
+        KeyBinding::new(keys("cmd-enter", "ctrl-enter"), InsertLineBelow, ctx),
+        KeyBinding::new(keys("cmd-shift-enter", "ctrl-shift-enter"), InsertLineAbove, ctx),
+        KeyBinding::new(keys("cmd-/", "ctrl-/"), ToggleComment, ctx),
+        KeyBinding::new("f12", GoToDefinition, ctx),
     ]);
     if !cfg!(target_os = "macos") {
         cx.bind_keys([KeyBinding::new("ctrl-y", Redo, ctx)]);
@@ -69,6 +110,10 @@ const HIGHLIGHT_CHUNK: usize = 400;
 const LINE_HEIGHT: f32 = 19.;
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"];
 const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd", "mdx"];
+/// Files of prose besides Markdown, whose long lines wrap when they open.
+const PROSE_EXTENSIONS: &[&str] = &["txt", "text", "rst", "adoc", "asciidoc", "org"];
+/// Room left after the end of the text before a long line wraps.
+const WRAP_MARGIN: f32 = 24.;
 /// A Markdown file bigger than this opens as its source; the formatted
 /// page lays out all of it at once.
 const MAX_PREVIEW_BYTES: u64 = 1024 * 1024;
@@ -86,8 +131,12 @@ const EDIT_LOST: &str = "The file changed as you typed; your last edit was dropp
 pub enum FileViewEvent {
     /// A link in the file points at this file or folder.
     OpenPath(PathBuf),
+    /// Open this file at this line (counted from 1): a path or a
+    /// definition `⌘`-clicked in the file.
+    OpenAt(PathBuf, u32),
     /// The file's path, above its content, was right-clicked here.
     PathMenu(gpui::Point<Pixels>),
+    LinkMenu(gpui::Point<Pixels>, links::MenuLink),
     /// Go on to another file the chat being looked over changed, at its
     /// first change, or at its `last`.
     ReviewStep { path: PathBuf, last: bool },
@@ -146,6 +195,8 @@ enum Content {
     Loading,
     Text(TextContent),
     Image,
+    /// A file that is only ever drawn as a page, such as a PDF.
+    Page,
     Message(SharedString),
 }
 
@@ -157,6 +208,7 @@ enum Loaded {
         raw: Option<String>,
     },
     Image,
+    Page,
     Message(SharedString),
 }
 
@@ -172,8 +224,42 @@ struct Snapshot {
     git_stamp: Option<SystemTime>,
 }
 
+/// What the pointer is over while `⌘` is held: underlined, and gone to
+/// when clicked, as in VS Code.
+#[derive(Clone, Debug, PartialEq)]
+struct Pointed {
+    /// The row of the source it is on, and its bytes there, as drawn.
+    row: usize,
+    range: Range<usize>,
+    target: Goes,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Goes {
+    Link(LinkTarget),
+    /// A name, to go to where it is defined: on a line of the file,
+    /// counted from 0, at a byte of it as drawn.
+    Definition { name: String, line: usize, at: usize },
+}
+
+/// A file drawn as it looks, in a web view.
+struct WebPage {
+    site: Arc<Site>,
+    /// `None` when the page could not be opened, and `problem` says why.
+    surface: Option<Surface>,
+    problem: Option<SharedString>,
+    /// The theme the page was made in.
+    theme: usize,
+    /// Whether the files the page was made from are being looked at.
+    checking: bool,
+    _events: Task<()>,
+    _keyboard: [Subscription; 2],
+}
+
 pub struct FileView {
     path: PathBuf,
+    /// The workspace's folder, the top of the site a page is shown from.
+    root: PathBuf,
     /// Shown above the content; relative to the workspace when possible.
     display_path: SharedString,
     focus_handle: FocusHandle,
@@ -200,7 +286,16 @@ pub struct FileView {
     find_open: bool,
     /// Every match of the find query: its line and byte range, in order.
     find_matches: Vec<(usize, Range<usize>)>,
+    /// The same on the formatted page of a Markdown file, while that is
+    /// what was searched: where each match starts and ends on the page.
+    page_matches: Vec<Range<Place>>,
     find_current: Option<usize>,
+    /// The matches were looked for on the formatted page, not the source.
+    find_in_page: bool,
+    /// How many diagram answers had come in when the page was searched: a
+    /// diagram drawn since then no longer shows its code.
+    find_answers: u64,
+    page_reveal: MatchReveal,
     /// Measured while drawing, to bring a match on a long line into view.
     gutter_width: Pixels,
     char_width: Pixels,
@@ -220,9 +315,28 @@ pub struct FileView {
     markdown: Option<markdown::Document>,
     /// The formatted page: one row for each top-level block.
     page: ListState,
+    /// What the file is drawn as in a web view, when this system has one.
+    page_kind: Option<rendered::Kind>,
+    /// That drawing, once it has been shown.
+    web: Option<WebPage>,
     /// The text selected with the mouse, in whichever of the page and the
     /// source is showing.
     selection: Selection,
+    /// Long lines of the source wrap at the width of the view.
+    wrap: bool,
+    /// The rows on screen that the source's rows wrap onto, while they do
+    /// and the width is known.
+    wraps: Option<Wraps>,
+    /// The source's rows changed since `wraps` was worked out.
+    wraps_stale: bool,
+    /// How wide the text's part of the view was when last drawn.
+    body_width: Pixels,
+    /// A scroll waiting for the rows on screen to be known: to a row of the
+    /// source, the part of it with a given byte, and where in the view.
+    row_scroll: Option<(usize, usize, ScrollStrategy)>,
+    /// The cursor's place after going up or down wrapped rows, and the
+    /// column it keeps to while it goes on doing that.
+    wrap_goal: Option<(usize, usize)>,
     /// The file's own text, when it can be edited here.
     buffer: Option<Buffer>,
     /// That text as it was last read from the file or written to it.
@@ -233,6 +347,15 @@ pub struct FileView {
     unsaved: bool,
     /// Why the file could not be written, or what became of an edit.
     save_note: Option<SharedString>,
+    /// What became of the last `⌘`-click or `F12`, when it went nowhere.
+    nav_note: Option<SharedString>,
+    /// What `⌘` held over the text points at, and the place of the
+    /// character it was worked out for.
+    pointed: Option<Pointed>,
+    pointed_place: Option<Place>,
+    /// Looking for a definition, until it is found or given up.
+    stop_definition: Arc<AtomicBool>,
+    _definition: Option<Task<()>>,
     /// The text has a cursor in it: it was clicked in, or Edit was.
     cursor: bool,
     /// Bring the cursor into view when the text is next drawn.
@@ -413,10 +536,82 @@ pub fn highlight_code(language: &str, text: &str) -> Vec<(Range<usize>, Hsla)> {
     spans
 }
 
+/// What `path` is drawn as in a web view, when this system has one.
+fn page_kind(path: &Path) -> Option<rendered::Kind> {
+    rendered::Kind::of(path).filter(|_| web_view::SUPPORTED)
+}
+
 fn is_markdown(path: &Path) -> bool {
-    path.extension().is_some_and(|extension| {
-        MARKDOWN_EXTENSIONS.contains(&extension.to_string_lossy().to_lowercase().as_str())
+    has_extension(path, MARKDOWN_EXTENSIONS)
+}
+
+/// Whether the file is code rather than prose, for how it is edited.
+fn is_code(path: &Path) -> bool {
+    !is_markdown(path) && !has_extension(path, PROSE_EXTENSIONS)
+}
+
+/// How a line is commented out in the file's language: what goes before
+/// it, and after it for comments that are closed.
+fn comment_marks(path: &Path) -> Option<(&'static str, &'static str)> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if matches!(name.as_str(), "dockerfile" | "makefile" | "gnumakefile" | ".gitignore" | ".env")
+        || name.starts_with(".env.")
+        || name.starts_with("dockerfile.")
+    {
+        return Some(("#", ""));
+    }
+    let extension = path
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_lowercase())?;
+    Some(match extension.as_str() {
+        "rs" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "c" | "h" | "cc"
+        | "cpp" | "cxx" | "hpp" | "hh" | "cs" | "java" | "kt" | "kts" | "swift" | "go"
+        | "scala" | "dart" | "php" | "groovy" | "gradle" | "zig" | "proto" | "jsonc"
+        | "json5" | "sol" | "scss" | "less" | "glsl" | "wgsl" | "hlsl" | "metal" | "m"
+        | "mm" | "fs" | "fsx" | "v" | "d" | "graphql" | "gql" | "prisma" => ("//", ""),
+        "py" | "pyi" | "rb" | "sh" | "bash" | "zsh" | "fish" | "yaml" | "yml" | "toml"
+        | "pl" | "pm" | "r" | "ps1" | "psm1" | "conf" | "cfg" | "cmake" | "tf" | "hcl"
+        | "nix" | "ex" | "exs" | "jl" | "mk" | "gitignore" | "dockerignore" | "env"
+        | "properties" | "nim" | "cr" | "coffee" | "tcl" | "awk" => ("#", ""),
+        "sql" | "lua" | "hs" | "elm" | "ada" | "adb" | "ads" => ("--", ""),
+        "clj" | "cljs" | "cljc" | "edn" | "lisp" | "el" | "scm" | "rkt" | "ini" | "asm"
+        | "s" => (";", ""),
+        "tex" | "sty" | "cls" | "erl" | "hrl" => ("%", ""),
+        "vim" => ("\"", ""),
+        "bat" | "cmd" => ("REM", ""),
+        "html" | "htm" | "xhtml" | "xml" | "svg" | "vue" | "svelte" | "md" | "markdown"
+        | "mdx" | "plist" | "xaml" | "csproj" => ("<!--", "-->"),
+        "css" => ("/*", "*/"),
+        _ => return None,
     })
+}
+
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension().is_some_and(|extension| {
+        extensions.contains(&extension.to_string_lossy().to_lowercase().as_str())
+    })
+}
+
+/// The text of each row of the source: the lines of the file and, among
+/// inline changes, the lines removed from it.
+fn row_texts<'a>(
+    text: &'a TextContent,
+    changes: Option<&'a Changes>,
+) -> Box<dyn Iterator<Item = &'a str> + 'a> {
+    match changes {
+        Some(changes) => Box::new(changes.diff.rows.iter().map(move |row| {
+            let index = row.index as usize;
+            let line = match row.kind {
+                RowKind::Removed => changes.base.get(index),
+                _ => text.lines.get(index),
+            };
+            line.map_or("", |line| &line[..])
+        })),
+        None => Box::new(text.lines.iter().map(|line| &line[..])),
+    }
 }
 
 /// Where a file opens.
@@ -438,6 +633,10 @@ const RUNNABLE_EXTENSIONS: &[&str] = &["msi", "msp", "lnk", "pif", "jar", "appre
 /// first bytes.
 fn opening(extension: &str, head: &[u8]) -> Opening {
     if IMAGE_EXTENSIONS.contains(&extension) || !head.contains(&0) {
+        return Opening::Here;
+    }
+    // Drawn as a page where there are pages.
+    if web_view::SUPPORTED && extension == "pdf" {
         return Opening::Here;
     }
     // Compiled programs and libraries: Windows, Linux, and the Mac's
@@ -489,10 +688,10 @@ fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
-/// The text of a file that can be edited here: Markdown the user may write
-/// to, in UTF-8, and small enough to work on whole.
-fn editable_text(path: &Path, meta: &fs::Metadata, bytes: &[u8]) -> Option<String> {
-    if !is_markdown(path) || meta.permissions().readonly() || bytes.len() > MAX_EDIT_BYTES {
+/// The text of a file that can be edited here, as in VS Code: text the
+/// user may write to, in UTF-8, and small enough to work on whole.
+fn editable_text(meta: &fs::Metadata, bytes: &[u8]) -> Option<String> {
+    if meta.permissions().readonly() || bytes.len() > MAX_EDIT_BYTES {
         return None;
     }
     let text = std::str::from_utf8(bytes).ok()?;
@@ -568,8 +767,14 @@ fn load(path: &Path) -> (Loaded, Option<SystemTime>) {
         .extension()
         .map(|ext| ext.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    if IMAGE_EXTENSIONS.contains(&extension.as_str()) {
+    // An SVG picture is text, shown as a page as well as its source where
+    // there are pages.
+    if IMAGE_EXTENSIONS.contains(&extension.as_str()) && !(web_view::SUPPORTED && extension == "svg")
+    {
         return (Loaded::Image, mtime);
+    }
+    if page_kind(path).is_some_and(|kind| !kind.has_source()) {
+        return (Loaded::Page, mtime);
     }
     if meta.len() > MAX_FILE_BYTES {
         let megabytes = meta.len() as f64 / (1024. * 1024.);
@@ -588,7 +793,7 @@ fn load(path: &Path) -> (Loaded, Option<SystemTime>) {
         }
     };
     // A file being edited is drawn as it is, however long its lines.
-    let raw = editable_text(path, &meta, &bytes);
+    let raw = editable_text(&meta, &bytes);
     let limit = if raw.is_some() {
         usize::MAX
     } else {
@@ -834,17 +1039,34 @@ impl FileView {
         cx.subscribe(&find_bar, Self::on_find_event).detach();
         let is_markdown = is_markdown(&path);
         let small = fs::metadata(&path).is_ok_and(|meta| meta.len() <= MAX_PREVIEW_BYTES);
+        let page_kind = page_kind(&path);
+        let wrap = is_markdown || has_extension(&path, PROSE_EXTENSIONS);
         let mut this = Self {
+            wrap,
+            wraps: None,
+            wraps_stale: false,
+            body_width: px(0.),
+            row_scroll: None,
+            wrap_goal: None,
             is_markdown,
-            preview: is_markdown && small,
+            // A file that can be drawn opens drawn.
+            preview: (is_markdown && small) || page_kind.is_some(),
             markdown: None,
             page: ListState::new(0, ListAlignment::Top, px(600.)),
+            page_kind,
+            web: None,
+            root: root.to_path_buf(),
             selection: Selection::default(),
             buffer: None,
             saved: String::new(),
             stamp: None,
             unsaved: false,
             save_note: None,
+            nav_note: None,
+            pointed: None,
+            pointed_place: None,
+            stop_definition: Arc::new(AtomicBool::new(false)),
+            _definition: None,
             cursor: false,
             reveal_cursor: false,
             page_stale: false,
@@ -872,7 +1094,11 @@ impl FileView {
             find_bar,
             find_open: false,
             find_matches: Vec::new(),
+            page_matches: Vec::new(),
             find_current: None,
+            find_in_page: false,
+            find_answers: 0,
+            page_reveal: MatchReveal::default(),
             gutter_width: px(0.),
             char_width: px(7.5),
             zoom: 1.,
@@ -967,10 +1193,268 @@ impl FileView {
         }
     }
 
-    /// The list row currently at the top of the viewport.
+    /// The list row currently at the top of the viewport: a row on screen,
+    /// which while lines wrap may be part of a row of the source.
     fn top_row(&self) -> usize {
         let offset = self.scroll.0.borrow().base_handle.offset().y;
         (-f32::from(offset) / self.line_height()).max(0.).round() as usize
+    }
+
+    /// The row of the source at the top of the viewport.
+    fn top_source_row(&self) -> usize {
+        self.locate(self.top_row()).0
+    }
+
+    // ---- wrapping long lines ---------------------------------------------------
+
+    /// How many rows the source has: the file's lines and, among inline
+    /// changes, the lines removed from it.
+    fn source_rows(&self) -> usize {
+        match (&self.content, self.shown_changes()) {
+            (_, Some(changes)) => changes.diff.rows.len(),
+            (Content::Text(text), None) => text.lines.len(),
+            _ => 0,
+        }
+    }
+
+    /// The row on screen that part `part` of `row` of the source is on.
+    fn screen_row(&self, row: usize, part: usize) -> usize {
+        self.wraps
+            .as_ref()
+            .map_or(row, |wraps| wraps.screen_row(row, part))
+    }
+
+    /// The row of the source on row `screen` of the screen, and which of
+    /// its parts that is.
+    fn locate(&self, screen: usize) -> (usize, usize) {
+        self.wraps
+            .as_ref()
+            .map_or((screen, 0), |wraps| wraps.locate(screen))
+    }
+
+    /// `place`, a byte of the part of a row on one row on screen, as a byte
+    /// of the whole row.
+    fn unwrapped(&self, place: Place) -> Place {
+        match &self.wraps {
+            Some(wraps) if place.row < wraps.rows() => Place {
+                row: place.row,
+                piece: 0,
+                offset: wraps.start(place.row, place.piece) + place.offset,
+            },
+            _ => place,
+        }
+    }
+
+    /// `place`, a byte of a whole row, as a byte of the part of the row
+    /// it is drawn in.
+    fn wrapped(&self, place: Place) -> Place {
+        match &self.wraps {
+            Some(wraps) if place.row < wraps.rows() => {
+                let piece = wraps.part_at(place.row, place.offset);
+                Place {
+                    row: place.row,
+                    piece,
+                    offset: place.offset - wraps.start(place.row, piece),
+                }
+            }
+            _ => place,
+        }
+    }
+
+    /// The columns long lines wrap at: none unless they wrap, nor before
+    /// the view has been drawn and its width is known.
+    fn wrap_columns(&self) -> Option<usize> {
+        let text = matches!(self.content, Content::Text(_));
+        if !self.wrap || !text || self.body_width <= px(0.) || self.char_width <= px(0.) {
+            return None;
+        }
+        let room = self.body_width - self.gutter_width - px(WRAP_MARGIN);
+        Some((room / self.char_width).floor().max(1.) as usize)
+    }
+
+    /// Breaks the source's rows to fit the width of the view while lines
+    /// wrap, or joins them again when they stop. Unless the text itself
+    /// changed, the same part of the file stays at the top of the view.
+    fn fit_rows(&mut self) {
+        let columns = self.wrap_columns();
+        let stale = std::mem::take(&mut self.wraps_stale);
+        match (&self.wraps, columns) {
+            (None, None) => return,
+            (Some(wraps), Some(columns))
+                if !stale && wraps.columns == columns && wraps.rows() == self.source_rows() =>
+            {
+                return
+            }
+            _ => {}
+        }
+        let top = (!stale).then(|| self.locate(self.top_row()));
+        // What the mouse selected in the source was counted in parts of rows.
+        let source_showing = !self.previewing() && !self.showing_page();
+        let selected = self
+            .selection
+            .ends()
+            .filter(|_| !stale && source_showing && !self.selection.is_dragging())
+            .map(|(ends, reversed)| {
+                (self.unwrapped(ends.start)..self.unwrapped(ends.end), reversed)
+            });
+        self.wraps = match (columns, &self.content) {
+            (Some(columns), Content::Text(text)) => {
+                Some(Wraps::new(columns, row_texts(text, self.shown_changes())))
+            }
+            _ => None,
+        };
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let offset = handle.offset();
+        // Wrapped lines never run past the right edge to scroll to.
+        let x = if self.wraps.is_some() { px(0.) } else { offset.x };
+        let y = match top {
+            Some((row, part)) => -gpui::px(self.screen_row(row, part) as f32 * self.line_height()),
+            None => offset.y,
+        };
+        handle.set_offset(point(x, y));
+        if let Some((ends, reversed)) = selected {
+            self.selection
+                .set(self.wrapped(ends.start)..self.wrapped(ends.end), reversed);
+        }
+    }
+
+    /// Scrolls to `row` of the source, to the part of it that holds byte
+    /// `offset`, once the rows on screen are known.
+    fn scroll_to_row(&mut self, row: usize, offset: usize, strategy: ScrollStrategy) {
+        self.row_scroll = Some((row, offset, strategy));
+    }
+
+    /// Makes the scroll [`FileView::scroll_to_row`] asked for, once lines
+    /// that wrap have been broken to the width of the view.
+    fn take_row_scroll(&mut self) {
+        let text = matches!(self.content, Content::Text(_));
+        let ready = text && (!self.wrap || self.wraps.is_some());
+        if !ready {
+            return;
+        }
+        if let Some((row, offset, strategy)) = self.row_scroll.take() {
+            let part = self.wraps.as_ref().map_or(0, |wraps| wraps.part_at(row, offset));
+            self.scroll
+                .scroll_to_item_strict(self.screen_row(row, part), strategy);
+        }
+    }
+
+    /// Wraps long lines at the width of the view, or stops.
+    fn toggle_wrap(&mut self, _: &ToggleWrap, _: &mut Window, cx: &mut Context<Self>) {
+        self.wrap = !self.wrap;
+        cx.notify();
+    }
+
+    /// A triple click on a line that wraps takes the whole line, not just
+    /// the row of it clicked.
+    fn select_wrapped_line(&mut self) {
+        let (Some(wraps), Some((ends, _))) = (&self.wraps, self.selection.ends()) else {
+            return;
+        };
+        let row = ends.start.row;
+        let one_row = row >= wraps.rows() || wraps.parts(row) == 1 || ends.end.row != row;
+        if self.previewing() || one_row {
+            return;
+        }
+        let Content::Text(text) = &self.content else {
+            return;
+        };
+        let Some(len) = self.row_text(text, row).map(|line| line.len()) else {
+            return;
+        };
+        let line = Place { row, piece: 0, offset: 0 }..Place { row, piece: 0, offset: len };
+        let line = self.wrapped(line.start)..self.wrapped(line.end);
+        self.selection.set(line, false);
+    }
+
+    /// Moves the cursor `rows` rows down the screen, or up for less than
+    /// none, while lines wrap: by the rows drawn, keeping to the column it
+    /// set out from. False when lines do not wrap, to go by the file's own.
+    fn go_rows(&mut self, rows: isize, select: bool) -> bool {
+        let Some(head) = self.wrapped_target(rows) else {
+            return false;
+        };
+        let Some(buffer) = self.buffer.as_mut() else {
+            return false;
+        };
+        let (new_head, goal) = head;
+        let anchor = if !select {
+            new_head
+        } else if buffer.reversed() {
+            buffer.selection().end
+        } else {
+            buffer.selection().start
+        };
+        buffer.select(anchor, new_head);
+        self.wrap_goal = Some((buffer.head(), goal));
+        true
+    }
+
+    /// Where [`FileView::go_rows`] takes the cursor, and the column it
+    /// keeps to.
+    fn wrapped_target(&self, rows: isize) -> Option<(usize, usize)> {
+        let (Some(wraps), Some(buffer), Content::Text(text)) =
+            (&self.wraps, &self.buffer, &self.content)
+        else {
+            return None;
+        };
+        let head = buffer.head();
+        let place = self.place_of(head)?;
+        let shown = self.row_text(text, place.row)?;
+        let start = wraps.start(place.row, place.piece).min(shown.len());
+        let before = shown.get(start..(start + place.offset).min(shown.len()))?;
+        let column = wraps.indent(place.row, place.piece) + wrap::columns(before);
+        let goal = match self.wrap_goal {
+            Some((at, goal)) if at == head => goal,
+            _ => column,
+        };
+        let here = wraps.screen_row(place.row, place.piece);
+        let last = wraps.screen_rows().saturating_sub(1);
+        let changes = self.shown_changes();
+        // A line taken out of the file is no place for the cursor.
+        let removed = |screen: usize| {
+            changes.is_some_and(|changes| {
+                changes
+                    .diff
+                    .rows
+                    .get(wraps.locate(screen).0)
+                    .is_some_and(|row| row.kind == RowKind::Removed)
+            })
+        };
+        let mut target = here.saturating_add_signed(rows).min(last);
+        while removed(target) {
+            // On past them, the way it was going.
+            let next = if rows < 0 {
+                target.checked_sub(1)
+            } else {
+                (target < last).then_some(target + 1)
+            };
+            target = next.unwrap_or(here);
+        }
+        if target == here {
+            // Already on the first or last row: on to the very start or end.
+            let at = if rows < 0 { 0 } else { buffer.end() };
+            return Some((at, goal));
+        }
+        let (row, part) = wraps.locate(target);
+        let shown = self.row_text(text, row)?;
+        let span = wraps.range(row, part, shown.len());
+        let along = goal.saturating_sub(wraps.indent(row, part));
+        let mut offset = span.start + wrap::offset_at_column(&shown[span.clone()], along);
+        // The end of a part that goes on below is drawn at the start of
+        // the next one, so stop short of it.
+        if span.end < shown.len() && offset >= span.end {
+            offset = shown[span.clone()]
+                .char_indices()
+                .last()
+                .map_or(span.start, |(at, _)| span.start + at);
+        }
+        let at = self.offset_at(Place {
+            row,
+            piece: 0,
+            offset,
+        })?;
+        Some((at, goal))
     }
 
     /// Scrolls to and highlights a 1-based line number.
@@ -983,8 +1467,7 @@ impl FileView {
         self.set_preview(false);
         self.highlighted_line = Some(index);
         if matches!(self.content, Content::Text(_)) {
-            self.scroll
-                .scroll_to_item_strict(self.row_for_line(index), ScrollStrategy::Center);
+            self.scroll_to_row(self.row_for_line(index), 0, ScrollStrategy::Center);
         } else {
             self.pending_scroll = Some(index);
         }
@@ -995,11 +1478,46 @@ impl FileView {
 
     /// Opens the find bar, or returns to it if it is already open.
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Find searches the source, and marks what it finds there.
-        self.set_preview(false);
+        if matches!(self.content, Content::Page) {
+            return;
+        }
+        // A Markdown file's formatted page is searched as it reads. Other
+        // files drawn as they look are searched in their source.
+        if !(self.is_markdown && self.preview) {
+            self.set_preview(false);
+        }
         self.find_open = true;
-        self.find_bar.update(cx, |bar, cx| bar.focus(window, cx));
+        let seed = self.find_seed();
+        let editable = self.editable();
+        self.find_bar.update(cx, |bar, cx| {
+            bar.set_can_replace(editable, cx);
+            // What is selected is what to look for, as in VS Code.
+            if let Some(seed) = &seed {
+                bar.set_query(seed, cx);
+            }
+            bar.focus(window, cx);
+        });
         self.refresh_find(true, cx);
+    }
+
+    /// Opens the find bar with its row for replacing (`⌥⌘F`).
+    fn open_replace(&mut self, _: &FindReplace, window: &mut Window, cx: &mut Context<Self>) {
+        // Matches are replaced in the source, which a formatted page gives
+        // way to when the file can be edited. What was selected on the page
+        // is still what to look for.
+        let seed = self.find_seed();
+        if self.previewing() && self.buffer.is_some() {
+            self.show_source(window, cx);
+        }
+        self.open_find(window, cx);
+        if self.find_open {
+            self.find_bar.update(cx, |bar, cx| {
+                if let Some(seed) = &seed {
+                    bar.set_query(seed, cx);
+                }
+                bar.focus_replace(window, cx)
+            });
+        }
     }
 
     fn on_find_event(&mut self, _: Entity<FindBar>, event: &FindEvent, cx: &mut Context<Self>) {
@@ -1007,24 +1525,45 @@ impl FileView {
             FindEvent::Changed => self.refresh_find(true, cx),
             FindEvent::Next => self.find_step(true, cx),
             FindEvent::Previous => self.find_step(false, cx),
+            FindEvent::Replace => self.replace_match(cx),
+            FindEvent::ReplaceAll => self.replace_all(cx),
             FindEvent::Dismissed => {
                 self.find_open = false;
                 self.find_matches.clear();
+                self.page_matches.clear();
                 self.find_current = None;
+                self.page_reveal.cancel();
                 cx.notify();
             }
         }
     }
 
-    /// Searches the file again. `jump` moves to the first match at or below
-    /// the top of the view; without it the view stays where it is.
+    /// Searches the file again: its formatted page when that is showing,
+    /// or else its source. `jump` moves to the first match at or below the
+    /// top of the view; without it the view stays where it is.
     fn refresh_find(&mut self, jump: bool, cx: &mut Context<Self>) {
-        let query = self.find_bar.read(cx).query(cx);
+        let in_page = self.previewing();
+        // Switched between the page and the source: the match that was
+        // current is not one of these.
+        let moved = in_page != self.find_in_page;
+        self.find_in_page = in_page;
+        let editable = self.editable();
+        self.find_bar
+            .update(cx, |bar, cx| bar.set_can_replace(editable, cx));
+        if in_page {
+            self.find_matches.clear();
+            self.refresh_page_find(jump, moved, cx);
+            return;
+        }
+        self.page_matches.clear();
+        self.page_reveal.cancel();
+        let matcher = self.find_bar.read(cx).matcher(cx);
         let mut matches = Vec::new();
-        if let (true, Content::Text(text)) = (self.find_open, &self.content) {
-            let case_sensitive = find::is_case_sensitive(&query);
+        if let (true, Content::Text(text), Some(matcher)) =
+            (self.find_open, &self.content, &matcher)
+        {
             'lines: for (index, line) in text.lines.iter().enumerate() {
-                for range in find::find_in_line(line, &query, case_sensitive) {
+                for range in matcher.find_in(line) {
                     matches.push((index, range));
                     if matches.len() >= find::MAX_MATCHES {
                         break 'lines;
@@ -1035,8 +1574,8 @@ impl FileView {
         self.find_matches = matches;
         self.find_current = if self.find_matches.is_empty() {
             None
-        } else if jump {
-            let top = self.top_row();
+        } else if jump || moved {
+            let top = self.top_source_row();
             let below = self
                 .find_matches
                 .iter()
@@ -1057,13 +1596,170 @@ impl FileView {
         if !self.find_open {
             return;
         }
-        self.find_current = find::step(self.find_current, self.find_matches.len(), forward);
+        self.sync_find(cx);
+        self.find_current = find::step(self.find_current, self.find_total(), forward);
+        if self.find_in_page {
+            self.page_reveal.start();
+        } else {
+            self.reveal_current_match();
+        }
+        self.report_find(cx);
+    }
+
+    /// How many matches were found, where they were looked for.
+    fn find_total(&self) -> usize {
+        if self.find_in_page {
+            self.page_matches.len()
+        } else {
+            self.find_matches.len()
+        }
+    }
+
+    /// Searches again if what was searched has changed under the matches:
+    /// the page gave way to the source or the other way round, or a
+    /// diagram on the page has been drawn where its code was.
+    fn sync_find(&mut self, cx: &mut Context<Self>) {
+        if !self.find_open {
+            return;
+        }
+        let in_page = self.previewing();
+        if in_page != self.find_in_page || (in_page && diagrams::answers() != self.find_answers) {
+            self.refresh_find(false, cx);
+        }
+    }
+
+    /// [`FileView::refresh_find`] on the formatted page. `moved` says the
+    /// source was searched before.
+    fn refresh_page_find(&mut self, jump: bool, moved: bool, cx: &mut Context<Self>) {
+        let matcher = self.find_bar.read(cx).matcher(cx);
+        let folder = self.path.parent().unwrap_or(Path::new(""));
+        self.find_answers = diagrams::answers();
+        self.page_matches = match (&self.markdown, &matcher) {
+            (Some(document), Some(matcher)) if self.find_open => document.find(matcher, folder),
+            _ => Vec::new(),
+        };
+        let current = self.find_current.filter(|_| !moved);
+        self.find_current = if self.page_matches.is_empty() {
+            None
+        } else if jump || current.is_none() {
+            Some(self.first_match_on_page())
+        } else {
+            current.map(|current| current.min(self.page_matches.len() - 1))
+        };
+        if jump {
+            self.page_reveal.start();
+        }
+        self.report_find(cx);
+    }
+
+    /// The first match at or below the top of the page as it is scrolled,
+    /// or else the first of all.
+    fn first_match_on_page(&self) -> usize {
+        let top = self.page.logical_scroll_top();
+        let view_top = self.page.viewport_bounds().top();
+        self.page_matches
+            .iter()
+            .position(|found| {
+                found.start.row > top.item_ix
+                    || (found.start.row == top.item_ix
+                        && self
+                            .selection
+                            .drawn_at(found.start)
+                            .is_none_or(|at| at.origin.y >= view_top))
+            })
+            .unwrap_or(0)
+    }
+
+    /// Replaces the match the find bar is on, then moves on to the next
+    /// one after what took its place.
+    fn replace_match(&mut self, cx: &mut Context<Self>) {
+        if !self.editable() {
+            return;
+        }
+        let Some(matcher) = self.find_bar.read(cx).matcher(cx) else {
+            return;
+        };
+        let with = self.find_bar.read(cx).replacement(cx);
+        let Some((line, shown)) = self
+            .find_current
+            .and_then(|current| self.find_matches.get(current))
+            .cloned()
+        else {
+            self.find_step(true, cx);
+            return;
+        };
+        let Some(buffer) = self.buffer.as_mut() else {
+            return;
+        };
+        if line >= buffer.line_count() {
+            return;
+        }
+        let text = buffer.line(line);
+        let range = editor::from_shown(text, shown.start)..editor::from_shown(text, shown.end);
+        // The match is still there as found, or it is not replaced.
+        if !matcher.find_in(text).contains(&range) {
+            self.refresh_find(true, cx);
+            return;
+        }
+        let start = buffer.line_start(line);
+        let replacement = matcher.replacement(&text[range.clone()], &with);
+        let edited = buffer.replace(start + range.start..start + range.end, &replacement);
+        // Go on from the end of what was put in, so a replacement that
+        // matches is not replaced again.
+        let after = buffer.head();
+        let after_line = buffer.line_of(after);
+        let after_shown = editor::to_shown(buffer.line(after_line), after - buffer.line_start(after_line));
+        self.edited(edited, cx);
+        let next = self
+            .find_matches
+            .iter()
+            .position(|(line, range)| (*line, range.start) >= (after_line, after_shown));
+        self.find_current = match next {
+            Some(next) => Some(next),
+            None if self.find_matches.is_empty() => None,
+            None => Some(0),
+        };
         self.reveal_current_match();
         self.report_find(cx);
     }
 
+    /// Replaces every match of the find bar's query, as one step.
+    fn replace_all(&mut self, cx: &mut Context<Self>) {
+        if !self.editable() {
+            return;
+        }
+        let Some(matcher) = self.find_bar.read(cx).matcher(cx) else {
+            return;
+        };
+        let with = self.find_bar.read(cx).replacement(cx);
+        let Some(buffer) = self.buffer.as_mut() else {
+            return;
+        };
+        let text = buffer.text();
+        let mut out = String::with_capacity(text.len());
+        let mut changed = false;
+        for piece in text.split_inclusive('\n') {
+            let line = piece.strip_suffix('\n').unwrap_or(piece);
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let mut at = 0;
+            for range in matcher.find_in(line) {
+                out.push_str(&line[at..range.start]);
+                out.push_str(&matcher.replacement(&line[range.clone()], &with));
+                at = range.end;
+                changed = true;
+            }
+            out.push_str(&piece[at..]);
+        }
+        if !changed {
+            return;
+        }
+        if let Some(edited) = buffer.rewrite(&out) {
+            self.edited(edited, cx);
+        }
+    }
+
     fn report_find(&mut self, cx: &mut Context<Self>) {
-        let (current, total) = (self.find_current, self.find_matches.len());
+        let (current, total) = (self.find_current, self.find_total());
         self.find_bar
             .update(cx, |bar, cx| bar.set_results(current, total, cx));
         cx.notify();
@@ -1086,11 +1782,16 @@ impl FileView {
         let offset = handle.offset();
 
         let row = self.row_for_line(line);
+        let part = self.wraps.as_ref().map_or(0, |wraps| wraps.part_at(row, range.start));
+        let screen = self.screen_row(row, part);
         let top = self.top_row();
         let visible_rows = (f32::from(viewport.height) / self.line_height()).floor() as usize;
-        if row < top || row + 1 >= top + visible_rows.max(1) {
-            self.scroll
-                .scroll_to_item_strict(row, ScrollStrategy::Center);
+        if screen < top || screen + 1 >= top + visible_rows.max(1) {
+            self.row_scroll = Some((row, range.start, ScrollStrategy::Center));
+        }
+        // A line that wraps is all in view across.
+        if self.wrap {
+            return;
         }
 
         // The font is monospaced, so columns are a matter of counting.
@@ -1129,7 +1830,7 @@ impl FileView {
         let Some(changes) = &text.changes else {
             return;
         };
-        let top = self.top_row();
+        let top = self.top_source_row();
         let new_top = if self.show_diff {
             changes.diff.line_of_row(top)
         } else {
@@ -1137,10 +1838,10 @@ impl FileView {
             changes.diff.row_of_line[line] as usize
         };
         self.show_diff = !self.show_diff;
+        self.wraps_stale = true;
         // The rows it was made on are not the rows showing now.
         self.selection.clear();
-        self.scroll
-            .scroll_to_item_strict(new_top, ScrollStrategy::Top);
+        self.scroll_to_row(new_top, 0, ScrollStrategy::Top);
         cx.notify();
     }
 
@@ -1168,8 +1869,7 @@ impl FileView {
             changes.diff.line_of_row(row)
         };
         self.hunk_cursor = Some(next);
-        self.scroll
-            .scroll_to_item_strict(target, ScrollStrategy::Center);
+        self.scroll_to_row(target, 0, ScrollStrategy::Center);
         cx.notify();
     }
 
@@ -1228,6 +1928,7 @@ impl FileView {
         // The changes are marked in the source, not the formatted page.
         self.set_preview(false);
         self.show_diff = true;
+        self.wraps_stale = true;
         self.reload(cx);
     }
 
@@ -1426,11 +2127,17 @@ impl FileView {
                 this.page.reset(document.blocks.len());
                 this.page.scroll_to(top);
                 this.markdown = Some(document);
+                // Its rows and pieces may be other blocks now.
+                this.page_reveal = MatchReveal::default();
                 if let Some(line) = this.page_line.take() {
                     this.show_page_at(line);
                 }
                 if this.preview {
                     this.selection.clear();
+                }
+                // The page's matches are of the page as it reads now.
+                if this.find_open && this.previewing() {
+                    this.refresh_find(false, cx);
                 }
                 cx.notify();
             });
@@ -1442,20 +2149,38 @@ impl FileView {
             return div().into_any_element();
         };
         let folder = self.path.parent().unwrap_or(Path::new(""));
-        markdown::render_block(document, index, folder, &self.selection, self.zoom)
+        let found = Found {
+            matches: &self.page_matches,
+            current: self.find_current,
+            scroll: self.page_reveal.scroll(),
+        };
+        markdown::render_block(document, index, folder, &self.selection, found, self.zoom)
     }
 
     /// Shows the formatted page or the source. A selection made in one
-    /// means nothing in the other.
+    /// means nothing in the other, nor does where its text was drawn.
     fn set_preview(&mut self, preview: bool) {
         if self.preview != preview {
             self.preview = preview;
             self.selection.clear();
+            self.selection.begin_frame();
         }
     }
 
     /// Switches a Markdown file between the formatted page and its source.
     fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page_kind.is_some() {
+            self.set_preview(!self.preview);
+            if let Some(surface) = self.surface() {
+                if self.preview {
+                    surface.focus();
+                } else {
+                    surface.unfocus();
+                }
+            }
+            cx.notify();
+            return;
+        }
         if self.preview {
             self.show_source(window, cx);
         } else {
@@ -1465,7 +2190,7 @@ impl FileView {
 
     /// The line of the file at the top of the source as it is scrolled.
     fn top_line(&self) -> usize {
-        let top = self.top_row();
+        let top = self.top_source_row();
         match self.shown_changes() {
             Some(changes) => changes.diff.line_of_row(top),
             None => top,
@@ -1556,8 +2281,7 @@ impl FileView {
         self.page_place = None;
         self.set_preview(false);
         if let Some(line) = line {
-            self.scroll
-                .scroll_to_item_strict(self.row_for_line(line), ScrollStrategy::Top);
+            self.scroll_to_row(self.row_for_line(line), 0, ScrollStrategy::Top);
         }
         if let Some(buffer) = self.buffer.as_mut() {
             if !self.cursor {
@@ -1574,13 +2298,38 @@ impl FileView {
 
     /// Whether the formatted page, rather than the source, is showing.
     fn previewing(&self) -> bool {
-        self.preview && matches!(self.content, Content::Text(_))
+        self.is_markdown && self.preview && matches!(self.content, Content::Text(_))
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::platform::context_click(event) {
+            if self.previewing() {
+                let folder = self.path.parent().unwrap_or(Path::new(""));
+                if let Some(link) = self.selection.link_at(event.position)
+                    .and_then(|address| links::MenuLink::markdown(&address, folder, false))
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    cx.emit(FileViewEvent::LinkMenu(event.position, link));
+                }
+            }
+            return;
+        }
         window.focus(&self.focus_handle);
+        self.nav_note = None;
+        // `⌘`-click goes where a path, a link or a name points.
+        if event.modifiers.secondary() && event.click_count == 1 && !event.modifiers.shift {
+            if let Some(pointed) = self.pointed_at(event.position) {
+                self.go_to_pointed(pointed.target, cx);
+                self.clear_pointed(cx);
+                return;
+            }
+        }
         self.selection
             .press(event.position, event.click_count, event.modifiers.shift);
+        if event.click_count >= 3 && !event.modifiers.shift {
+            self.select_wrapped_line();
+        }
         self.take_selection();
         cx.notify();
     }
@@ -1627,6 +2376,255 @@ impl FileView {
         cx.notify();
     }
 
+    // ---- ⌘-click and Go to Definition -------------------------------------------
+
+    /// What the text under `position` points at: a path or URL, the file
+    /// an import or `mod` line names, or else a name to look up.
+    fn pointed_at(&self, position: Point<Pixels>) -> Option<Pointed> {
+        if self.previewing() || self.showing_page() {
+            return None;
+        }
+        let Content::Text(text) = &self.content else {
+            return None;
+        };
+        let (place, _) = self.selection.hit(position)?;
+        let place = self.unwrapped(place);
+        let row = place.row;
+        let shown = self.row_text(text, row)?;
+        let offset = place.offset.min(shown.len());
+        let line = match self.shown_changes() {
+            Some(changes) => changes
+                .diff
+                .rows
+                .get(row)
+                .filter(|shown| shown.kind != RowKind::Removed)
+                .map(|shown| shown.index as usize),
+            None => Some(row),
+        };
+        let folder = self.path.parent().unwrap_or(&self.root).to_path_buf();
+        let link = |range: Range<usize>, target: LinkTarget| Pointed {
+            row,
+            range,
+            target: Goes::Link(target),
+        };
+        let file = |path: PathBuf| LinkTarget::File {
+            is_dir: path.is_dir(),
+            path,
+            line: None,
+            column: None,
+        };
+
+        let chars: Vec<char> = shown.chars().collect();
+        let index = shown[..offset].chars().count();
+        let bases = [folder.clone(), self.root.clone()];
+        if let Some(found) = links::find_link_at(&chars, index, &bases, &links::fs_probe) {
+            let byte = |char_index: usize| {
+                shown
+                    .char_indices()
+                    .nth(char_index)
+                    .map_or(shown.len(), |(at, _)| at)
+            };
+            return Some(link(byte(found.range.start)..byte(found.range.end), found.target));
+        }
+        if let Some((range, spec)) = definition::quoted_at(shown, offset) {
+            if let Some(path) = definition::import_target(spec, &folder, &links::fs_probe) {
+                return Some(link(range, file(path)));
+            }
+        }
+        if let Some((range, path)) = definition::rust_module(shown, &self.path, &links::fs_probe) {
+            if range.contains(&offset) {
+                return Some(link(range, file(path)));
+            }
+        }
+        let (range, name) = definition::name_at(shown, offset)?;
+        Some(Pointed {
+            row,
+            target: Goes::Definition {
+                name: name.to_string(),
+                line: line?,
+                at: range.start,
+            },
+            range,
+        })
+    }
+
+    /// Underlines what the pointer is over while `⌘` is held.
+    fn point_at(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let place = self.selection.hit(position).map(|(place, _)| place);
+        if place.is_some() && place == self.pointed_place {
+            return;
+        }
+        self.pointed_place = place;
+        let pointed = place.and_then(|_| self.pointed_at(position));
+        if pointed != self.pointed {
+            self.pointed = pointed;
+            cx.notify();
+        }
+    }
+
+    fn clear_pointed(&mut self, cx: &mut Context<Self>) {
+        self.pointed_place = None;
+        if self.pointed.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Follows the pointer while it moves over the text, for `⌘`-hover.
+    fn on_pointer_move(&mut self, event: &MouseMoveEvent, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        if event.modifiers.secondary()
+            && event.pressed_button.is_none()
+            && bounds.contains(&event.position)
+        {
+            self.point_at(event.position, cx);
+        } else if self.pointed.is_some() || self.pointed_place.is_some() {
+            self.clear_pointed(cx);
+        }
+    }
+
+    fn on_modifiers_changed(
+        &mut self,
+        event: &gpui::ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.modifiers.secondary() {
+            self.point_at(window.mouse_position(), cx);
+        } else {
+            self.clear_pointed(cx);
+        }
+    }
+
+    fn go_to_pointed(&mut self, target: Goes, cx: &mut Context<Self>) {
+        match target {
+            Goes::Link(LinkTarget::Url(url)) => cx.open_url(&url),
+            Goes::Link(LinkTarget::File { path, line, .. }) => {
+                let path = links::normalize(&path);
+                match line {
+                    Some(line) if path == self.path => self.go_to_line(Some(line), cx),
+                    Some(line) => cx.emit(FileViewEvent::OpenAt(path, line)),
+                    None if path == self.path => {}
+                    None => cx.emit(FileViewEvent::OpenPath(path)),
+                }
+            }
+            Goes::Definition { name, line, at } => self.find_definition(name, line, at, cx),
+        }
+    }
+
+    /// `F12`: goes to where the name at the cursor, or selected, is
+    /// defined.
+    fn go_to_definition(&mut self, _: &GoToDefinition, _: &mut Window, cx: &mut Context<Self>) {
+        let Content::Text(text) = &self.content else {
+            return;
+        };
+        let place = match (&self.buffer, self.editing()) {
+            (Some(buffer), true) => self.place_of(buffer.head()),
+            _ => self.selection.range().map(|range| range.start),
+        };
+        let Some(place) = place.map(|place| self.unwrapped(place)) else {
+            return;
+        };
+        let line = match self.shown_changes() {
+            Some(changes) => changes
+                .diff
+                .rows
+                .get(place.row)
+                .filter(|shown| shown.kind != RowKind::Removed)
+                .map(|shown| shown.index as usize),
+            None => Some(place.row),
+        };
+        let Some(shown) = self.row_text(text, place.row) else {
+            return;
+        };
+        let (Some(line), Some((range, name))) = (line, definition::name_at(shown, place.offset))
+        else {
+            return;
+        };
+        let name = name.to_string();
+        self.find_definition(name, line, range.start, cx);
+    }
+
+    /// Looks for where `name`, used at byte `at` of `line` (counted from 0)
+    /// as drawn, is defined, and goes there: in this file, or in a tab of
+    /// its own.
+    fn find_definition(&mut self, name: String, line: usize, at: usize, cx: &mut Context<Self>) {
+        let Content::Text(text) = &self.content else {
+            return;
+        };
+        self.stop_definition.store(true, Ordering::Relaxed);
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop_definition = stop.clone();
+        let lines = text.lines.clone();
+        let path = self.path.clone();
+        let root = self.root.clone();
+        self._definition = Some(cx.spawn(async move |this, cx| {
+            let looked_for = name.clone();
+            let found = cx
+                .background_spawn(async move {
+                    let text = lines.join("\n");
+                    let here = definition::find(&name, &path, &text, (line, at), &[], &stop);
+                    if here.is_some() || stop.load(Ordering::Relaxed) {
+                        return here;
+                    }
+                    let files = if root.is_dir() {
+                        file_search::list_files(&root)
+                    } else {
+                        Vec::new()
+                    };
+                    definition::find(&name, &path, &text, (line, at), &files, &stop)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match found {
+                    Some(found) if found.path == this.path => {
+                        this.go_to_line(Some(found.line as u32 + 1), cx);
+                        this.select_on_line(found.line, found.range);
+                    }
+                    Some(found) => cx.emit(FileViewEvent::OpenAt(found.path, found.line as u32 + 1)),
+                    None => {
+                        this.nav_note = Some(format!("No definition found for {looked_for}").into());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The text selected, to mark wherever else it is: on one line, not
+    /// blank, and not long. A word is only marked where it is whole.
+    fn echo(&self) -> Option<find::Matcher> {
+        let selected = self.selection.range()?;
+        if self.unwrapped(selected.start).row != self.unwrapped(selected.end).row {
+            return None;
+        }
+        let text = self.selected_text()?;
+        if text.trim().is_empty() || text.chars().count() > 200 || text.contains('\n') {
+            return None;
+        }
+        let options = find::FindOptions {
+            match_case: true,
+            whole_word: text.chars().all(find::is_word_char),
+            regex: false,
+        };
+        find::Matcher::new(&text, options).ok().flatten()
+    }
+
+    /// Selects bytes `range` of `line` (counted from 0) as drawn.
+    fn select_on_line(&mut self, line: usize, range: Range<usize>) {
+        let row = self.row_for_line(line);
+        let start = self.wrapped(Place {
+            row,
+            piece: 0,
+            offset: range.start,
+        });
+        let end = self.wrapped(Place {
+            row,
+            piece: 0,
+            offset: range.end,
+        });
+        self.selection.set(start..end, false);
+        self.take_selection();
+    }
+
     /// The text of a row of the source: a line of the file or, among its
     /// changes, one that was removed from it.
     fn row_text<'a>(&'a self, text: &'a TextContent, row: usize) -> Option<&'a SharedString> {
@@ -1650,9 +2648,10 @@ impl FileView {
         let Content::Text(text) = &self.content else {
             return None;
         };
-        if self.preview {
+        if self.previewing() {
             return Some(self.markdown.as_ref()?.text_between(&selected));
         }
+        let selected = self.unwrapped(selected.start)..self.unwrapped(selected.end);
         let rows = match self.shown_changes() {
             Some(changes) => changes.diff.rows.len(),
             None => text.lines.len(),
@@ -1671,6 +2670,13 @@ impl FileView {
             }
         }
         Some(out)
+    }
+
+    /// What `⌘F` and `⌘⇧F` look for when they open, as in VS Code: the
+    /// text selected, when it is on one line.
+    pub fn find_seed(&self) -> Option<String> {
+        self.selected_text()
+            .filter(|text| !text.trim().is_empty() && !text.contains('\n'))
     }
 
     /// What ⌘L puts in a chat: the text selected and the lines of the file
@@ -1711,6 +2717,7 @@ impl FileView {
             return None;
         }
         let selected = self.selection.range()?;
+        let selected = self.unwrapped(selected.start)..self.unwrapped(selected.end);
         let Content::Text(text) = &self.content else {
             return None;
         };
@@ -1737,12 +2744,18 @@ impl FileView {
     }
 
     fn copy(&mut self, _: &terminal::Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.page_edit(EditCommand::Copy) {
+            return;
+        }
         if let Some(text) = self.selected_text().filter(|text| !text.is_empty()) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if self.page_edit(EditCommand::SelectAll) {
+            return;
+        }
         if !matches!(self.content, Content::Text(_)) {
             return;
         }
@@ -1772,17 +2785,18 @@ impl FileView {
     fn place_of(&self, offset: usize) -> Option<Place> {
         let buffer = self.buffer.as_ref()?;
         let line = buffer.line_of(offset);
-        Some(Place {
+        Some(self.wrapped(Place {
             row: self.row_for_line(line),
             piece: 0,
             offset: editor::to_shown(buffer.line(line), offset - buffer.line_start(line)),
-        })
+        }))
     }
 
     /// The byte of the file's text drawn at `place`. A place among lines
     /// that were removed from the file is the start of the next line in it.
     fn offset_at(&self, place: Place) -> Option<usize> {
         let buffer = self.buffer.as_ref()?;
+        let place = self.unwrapped(place);
         let (line, shown) = match self.shown_changes() {
             Some(changes) => match changes.diff.rows.get(place.row) {
                 Some(row) if row.kind != RowKind::Removed => (row.index as usize, place.offset),
@@ -1843,12 +2857,24 @@ impl FileView {
         self.selection.set_cursor(focused.then_some(head));
     }
 
-    /// The row the cursor is on, and how many columns along it.
+    /// The row on screen the cursor is on, and how many columns along it.
     fn cursor_cell(&self) -> Option<(usize, usize)> {
         let buffer = self.buffer.as_ref()?;
-        let line = buffer.line_of(buffer.head());
-        let column = editor::column_of(buffer.line(line), buffer.head() - buffer.line_start(line));
-        Some((self.row_for_line(line), column))
+        let Some(wraps) = &self.wraps else {
+            let line = buffer.line_of(buffer.head());
+            let column =
+                editor::column_of(buffer.line(line), buffer.head() - buffer.line_start(line));
+            return Some((self.row_for_line(line), column));
+        };
+        let place = self.place_of(buffer.head())?;
+        let Content::Text(text) = &self.content else {
+            return None;
+        };
+        let shown = self.row_text(text, place.row)?;
+        let start = wraps.start(place.row, place.piece).min(shown.len());
+        let before = shown.get(start..(start + place.offset).min(shown.len()))?;
+        let column = wraps.indent(place.row, place.piece) + wrap::columns(before);
+        Some((wraps.screen_row(place.row, place.piece), column))
     }
 
     /// How many rows of the source fit in the view.
@@ -1880,7 +2906,7 @@ impl FileView {
         let across = self.gutter_width + self.char_width * column as f32;
         let margin = self.char_width * 4.;
         let mut x = -offset.x;
-        if column == 0 {
+        if column == 0 || self.wraps.is_some() {
             x = px(0.);
         } else if across + margin > x + viewport.width {
             x = across + margin - viewport.width;
@@ -1927,6 +2953,7 @@ impl FileView {
             text.highlights[edited.first] = Some(fit_spans(&kept, line));
         }
         text.longest = longest_of(lines);
+        self.wraps_stale = true;
         text.changes = text
             .base
             .clone()
@@ -1948,6 +2975,7 @@ impl FileView {
         text.highlights = vec![None; lines.len()];
         text.lines = Arc::new(lines);
         text.longest = longest;
+        self.wraps_stale = true;
         text.changes = text
             .base
             .clone()
@@ -2016,7 +3044,11 @@ impl FileView {
                 buffer.set_text(theirs.clone())
             }
             Some(_) => {}
-            None => self.buffer = Some(Buffer::new(theirs.clone())),
+            None => {
+                let mut buffer = Buffer::new(theirs.clone());
+                buffer.set_code(is_code(&self.path));
+                self.buffer = Some(buffer);
+            }
         }
         self.unsaved = self
             .buffer
@@ -2095,6 +3127,9 @@ impl FileView {
     }
 
     fn paste(&mut self, _: &terminal::Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page_edit(EditCommand::Paste) {
+            return;
+        }
         let text = cx.read_from_clipboard().and_then(|item| item.text());
         let (true, Some(buffer), Some(text)) = (self.typing(window), self.buffer.as_mut(), text)
         else {
@@ -2105,11 +3140,19 @@ impl FileView {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page_edit(EditCommand::Cut) {
+            return;
+        }
         let (true, Some(buffer)) = (self.typing(window), self.buffer.as_mut()) else {
             return;
         };
         let selected = buffer.selection();
         if selected.is_empty() {
+            // With nothing selected, the whole line, as in VS Code.
+            let line = buffer.line(buffer.line_of(buffer.head())).to_string();
+            cx.write_to_clipboard(ClipboardItem::new_string(line + "\n"));
+            let edited = buffer.delete_lines();
+            self.edited(edited, cx);
             return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(
@@ -2120,7 +3163,64 @@ impl FileView {
         }
     }
 
+    /// Runs one of the line commands on the text being edited. Elsewhere
+    /// the keys go on to whatever else has them.
+    fn line_command(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        command: impl FnOnce(&mut Buffer) -> Option<Edited>,
+    ) {
+        let (true, Some(buffer)) = (self.typing(window), self.buffer.as_mut()) else {
+            cx.propagate();
+            return;
+        };
+        if let Some(edited) = command(buffer) {
+            self.edited(edited, cx);
+        }
+    }
+
+    fn move_line_up(&mut self, _: &MoveLineUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.line_command(window, cx, |buffer| buffer.move_lines(true));
+    }
+
+    fn move_line_down(&mut self, _: &MoveLineDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.line_command(window, cx, |buffer| buffer.move_lines(false));
+    }
+
+    fn copy_line_up(&mut self, _: &CopyLineUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.line_command(window, cx, |buffer| Some(buffer.copy_lines(true)));
+    }
+
+    fn copy_line_down(&mut self, _: &CopyLineDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.line_command(window, cx, |buffer| Some(buffer.copy_lines(false)));
+    }
+
+    fn delete_line(&mut self, _: &DeleteLine, window: &mut Window, cx: &mut Context<Self>) {
+        self.line_command(window, cx, |buffer| Some(buffer.delete_lines()));
+    }
+
+    fn insert_line_below(&mut self, _: &InsertLineBelow, window: &mut Window, cx: &mut Context<Self>) {
+        self.line_command(window, cx, |buffer| Some(buffer.insert_line(false)));
+    }
+
+    fn insert_line_above(&mut self, _: &InsertLineAbove, window: &mut Window, cx: &mut Context<Self>) {
+        self.line_command(window, cx, |buffer| Some(buffer.insert_line(true)));
+    }
+
+    fn toggle_comment(&mut self, _: &ToggleComment, window: &mut Window, cx: &mut Context<Self>) {
+        let marks = comment_marks(&self.path);
+        self.line_command(window, cx, |buffer| {
+            let (prefix, suffix) = marks?;
+            buffer.toggle_comment(prefix, suffix)
+        });
+    }
+
+
     fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page_edit(EditCommand::Undo) {
+            return;
+        }
         // With no edit to undo, the window brings back a tab closed by
         // accident instead.
         let (true, Some(buffer)) = (self.typing(window), self.buffer.as_mut()) else {
@@ -2134,6 +3234,9 @@ impl FileView {
     }
 
     fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page_edit(EditCommand::Redo) {
+            return;
+        }
         let (true, Some(buffer)) = (self.typing(window), self.buffer.as_mut()) else {
             return;
         };
@@ -2188,7 +3291,13 @@ impl FileView {
             _ => None,
         };
         if let Some(motion) = motion {
-            buffer.go(motion, held.shift);
+            match motion {
+                // Up and down go by the rows drawn, while lines wrap.
+                Motion::Lines(rows) if self.wraps.is_some() => {
+                    self.go_rows(rows, held.shift);
+                }
+                motion => buffer.go(motion, held.shift),
+            }
             self.reveal_cursor = true;
             cx.stop_propagation();
             cx.notify();
@@ -2202,6 +3311,9 @@ impl FileView {
             Reach::Character
         };
         let edited = match key {
+            "backspace" if reach == Reach::Character => buffer
+                .erase_pair()
+                .or_else(|| buffer.erase(reach, false)),
             "backspace" => buffer.erase(reach, false),
             "delete" => buffer.erase(reach, true),
             "enter" if !far && !word => Some(buffer.newline()),
@@ -2244,11 +3356,16 @@ impl FileView {
         self._highlight = None;
         // What was selected may not be there any more.
         self.selection.clear();
+        self.wraps_stale = true;
         let mut editable = true;
         self.content = match snapshot.loaded {
             Loaded::Image => {
                 editable = false;
                 Content::Image
+            }
+            Loaded::Page => {
+                editable = false;
+                Content::Page
             }
             Loaded::Message(message) => {
                 editable = false;
@@ -2301,8 +3418,7 @@ impl FileView {
         }
         if matches!(self.content, Content::Text(_)) {
             if let Some(index) = self.pending_scroll.take() {
-                self.scroll
-                    .scroll_to_item_strict(self.row_for_line(index), ScrollStrategy::Center);
+                self.scroll_to_row(self.row_for_line(index), 0, ScrollStrategy::Center);
             }
         }
         // A file opened to look over a chat's changes starts at one.
@@ -2354,6 +3470,7 @@ impl FileView {
     /// Reloads if the file changed on disk, or if a commit, checkout or
     /// reset moved the baseline it is compared against.
     pub fn check_for_changes(&mut self, cx: &mut Context<Self>) {
+        self.check_page(cx);
         if self.checking || matches!(self.content, Content::Loading) {
             return;
         }
@@ -2383,6 +3500,180 @@ impl FileView {
         ));
     }
 
+    // ---- pages ----------------------------------------------------------------
+
+    /// Whether the file is being drawn as it looks, in a web view.
+    fn showing_page(&self) -> bool {
+        let Some(kind) = self.page_kind else {
+            return false;
+        };
+        match &self.content {
+            Content::Page => true,
+            Content::Text(_) => self.preview || !kind.has_source(),
+            _ => false,
+        }
+    }
+
+    fn surface(&self) -> Option<&Surface> {
+        self.web.as_ref()?.surface.as_ref()
+    }
+
+    /// Hands an Edit menu command to the page, when it is showing.
+    fn page_edit(&self, command: EditCommand) -> bool {
+        match self.surface().filter(|_| self.showing_page()) {
+            Some(surface) => {
+                surface.edit(command);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Opens the web view the file is drawn in.
+    fn open_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kind) = self.page_kind else {
+            return;
+        };
+        let site = Arc::new(Site::new(&self.path, &self.root, kind, PageColors::current()));
+        let (events, mut received) = unbounded::<PageEvent>();
+        let (surface, problem) = match Surface::new(window, site.clone(), events) {
+            Ok(surface) => (Some(surface), None),
+            Err(error) => (None, Some(format!("{error:#}").into())),
+        };
+        let listen = cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = received.next().await {
+                let heard = this.update_in(cx, |this, window, cx| {
+                    this.on_page_event(event, window, cx)
+                });
+                if heard.is_err() {
+                    break;
+                }
+            }
+        });
+        // The page has the keyboard while the viewer does.
+        let keyboard = [
+            cx.on_focus(&self.focus_handle, window, |this, _, _| {
+                if let Some(surface) = this.surface().filter(|_| this.showing_page()) {
+                    surface.focus();
+                }
+            }),
+            cx.on_blur(&self.focus_handle, window, |this, _, _| {
+                if let Some(surface) = this.surface() {
+                    surface.unfocus();
+                }
+            }),
+        ];
+        self.web = Some(WebPage {
+            site,
+            surface,
+            problem,
+            theme: theme::active_index(),
+            checking: false,
+            _events: listen,
+            _keyboard: keyboard,
+        });
+    }
+
+    fn on_page_event(&mut self, event: PageEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            PageEvent::Focus => window.focus(&self.focus_handle),
+            PageEvent::Open(address) => {
+                let file = self.web.as_ref().and_then(|web| web.site.file_at(&address));
+                match file {
+                    Some(path) if path.exists() => cx.emit(FileViewEvent::OpenPath(path)),
+                    Some(_) => {}
+                    None => {
+                        let web = ["http://", "https://", "mailto:"];
+                        if web.iter().any(|start| address.starts_with(start)) {
+                            cx.open_url(&address);
+                        }
+                    }
+                }
+            }
+            // The file's page has nothing else to say to Nexus.
+            PageEvent::Message(_) => {}
+        }
+    }
+
+    /// Draws the page again when a file it was made from has changed: the
+    /// file itself, or a stylesheet, script or picture it uses.
+    fn check_page(&mut self, cx: &mut Context<Self>) {
+        let Some(web) = self.web.as_mut().filter(|web| web.surface.is_some()) else {
+            return;
+        };
+        if web.checking {
+            return;
+        }
+        let served = web.site.served();
+        if served.is_empty() {
+            return;
+        }
+        web.checking = true;
+        cx.spawn(async move |this, cx| {
+            let changed = cx
+                .background_spawn(async move {
+                    served.iter().any(|(path, written)| file_mtime(path) != *written)
+                })
+                .await;
+            let _ = this.update(cx, |this, _| {
+                let Some(web) = this.web.as_mut() else {
+                    return;
+                };
+                web.checking = false;
+                if changed {
+                    web.site.forget_served();
+                    if let Some(surface) = &web.surface {
+                        surface.reload();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The page, placed where the file's text would be.
+    fn render_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.web.is_none() {
+            self.open_page(window, cx);
+        }
+        let zoom = self.zoom * scale::get();
+        let Some(web) = self.web.as_mut() else {
+            return div().into_any_element();
+        };
+        // A page made here is made in the theme's colors.
+        if web.theme != theme::active_index() {
+            web.theme = theme::active_index();
+            if web.site.themed() {
+                web.site.set_colors(PageColors::current());
+                if let Some(surface) = &web.surface {
+                    surface.reload();
+                }
+            }
+        }
+        let Some(surface) = web.surface.clone() else {
+            let problem = web.problem.clone().unwrap_or_default();
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme::text_faint())
+                .child(problem)
+                .into_any_element();
+        };
+        surface.zoom(zoom);
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                // Only what is not cut off around it; the page cannot be.
+                let shown = bounds.intersect(&window.content_mask().bounds);
+                surface.place(shown);
+            },
+        )
+        .size_full()
+        .into_any_element()
+    }
+
     fn render_lines(
         &self,
         range: Range<usize>,
@@ -2393,8 +3684,21 @@ impl FileView {
         };
         let shown = self.shown_changes();
         let composing = self.composing();
+        let echo = self.echo();
+        let echo_style = HighlightStyle {
+            background_color: Some(
+                Rgba {
+                    a: 0.45,
+                    ..theme::selection()
+                }
+                .into(),
+            ),
+            ..Default::default()
+        };
         range
-            .map(|row_index| {
+            .map(|screen| {
+                // While lines wrap, a row on screen is part of a row of the source.
+                let (row_index, part) = self.locate(screen);
                 // Resolve the row to a kind, a line number and its text.
                 let (kind, line_index, number, content) = match shown {
                     Some(changes) => {
@@ -2465,11 +3769,23 @@ impl FileView {
                     }
                     None => syntax,
                 };
+                // Wherever else the selected text is, as in VS Code.
+                let syntax = match &echo {
+                    Some(echo) => {
+                        let found = echo.find_in(&content);
+                        if found.is_empty() {
+                            syntax
+                        } else {
+                            combine_highlights(syntax, found.into_iter().map(|range| (range, echo_style)))
+                                .collect()
+                        }
+                    }
+                    None => syntax,
+                };
                 let (first_match, found) = match line_index {
                     Some(index) if !self.find_matches.is_empty() => self.matches_on_line(index),
                     _ => (0, &[][..]),
                 };
-                let line = content.clone();
                 let composed = composing
                     .as_ref()
                     .filter(|(line, _)| Some(*line) == line_index)
@@ -2479,7 +3795,7 @@ impl FileView {
                             && content.is_char_boundary(range.start)
                             && content.is_char_boundary(range.end)
                     });
-                let styled = if let Some(range) = composed {
+                let styles: Vec<(Range<usize>, HighlightStyle)> = if let Some(range) = composed {
                     // What an input method is still composing is underlined.
                     let underline = HighlightStyle {
                         underline: Some(UnderlineStyle {
@@ -2489,15 +3805,9 @@ impl FileView {
                         }),
                         ..Default::default()
                     };
-                    let combined: Vec<_> =
-                        combine_highlights(syntax, [(range, underline)]).collect();
-                    StyledText::new(content).with_highlights(combined)
+                    combine_highlights(syntax, [(range, underline)]).collect()
                 } else if found.is_empty() {
-                    if syntax.is_empty() {
-                        StyledText::new(content)
-                    } else {
-                        StyledText::new(content).with_highlights(syntax)
-                    }
+                    syntax
                 } else {
                     let length = content.len();
                     let found = found.iter().enumerate().filter_map(|(offset, (_, range))| {
@@ -2520,8 +3830,61 @@ impl FileView {
                         };
                         Some((range.clone(), style))
                     });
-                    let combined: Vec<_> = combine_highlights(syntax, found).collect();
-                    StyledText::new(content).with_highlights(combined)
+                    combine_highlights(syntax, found).collect()
+                };
+                // What `⌘` is held over is underlined, as a link is.
+                let pointed = self
+                    .pointed
+                    .as_ref()
+                    .filter(|pointed| pointed.row == row_index)
+                    .map(|pointed| pointed.range.clone())
+                    .filter(|range| {
+                        range.end <= content.len()
+                            && content.is_char_boundary(range.start)
+                            && content.is_char_boundary(range.end)
+                    });
+                let styles: Vec<(Range<usize>, HighlightStyle)> = match &pointed {
+                    Some(range) => {
+                        let underline = HighlightStyle {
+                            color: Some(theme::accent().into()),
+                            underline: Some(UnderlineStyle {
+                                thickness: px(1.),
+                                color: Some(theme::accent().into()),
+                                wavy: false,
+                            }),
+                            ..Default::default()
+                        };
+                        combine_highlights(styles, [(range.clone(), underline)]).collect()
+                    }
+                    None => styles,
+                };
+                // The part of the line this row shows, and its colors.
+                let span = match &self.wraps {
+                    Some(wraps) if wraps.parts(row_index) > 1 => {
+                        wraps.range(row_index, part, content.len())
+                    }
+                    _ => 0..content.len(),
+                };
+                let pointed = pointed.and_then(|range| {
+                    let start = range.start.max(span.start);
+                    let end = range.end.min(span.end);
+                    (start < end).then(|| start - span.start..end - span.start)
+                });
+                let (line, styles, indent) = match &self.wraps {
+                    Some(wraps) if wraps.parts(row_index) > 1 => {
+                        let span = wraps.range(row_index, part, content.len());
+                        (
+                            SharedString::from(content[span.clone()].to_string()),
+                            wrap::clip(styles, &span),
+                            wraps.indent(row_index, part),
+                        )
+                    }
+                    _ => (content.clone(), styles, 0),
+                };
+                let styled = if styles.is_empty() {
+                    StyledText::new(line.clone())
+                } else {
+                    StyledText::new(line.clone()).with_highlights(styles)
                 };
 
                 let highlighted = line_index.is_some() && line_index == self.highlighted_line;
@@ -2549,9 +3912,11 @@ impl FileView {
                     RowKind::Removed => stripe(theme::red()),
                     RowKind::Same => div().into_any_element(),
                 };
-                // A line that is gone has no number in the file any more.
+                // A line that is gone has no number in the file any more,
+                // and the rest of a line that wraps shows only the first's.
                 let number: SharedString = match kind {
                     RowKind::Removed => SharedString::default(),
+                    _ if part > 0 => SharedString::default(),
                     _ => number.to_string().into(),
                 };
                 let number_color = if highlighted {
@@ -2588,11 +3953,17 @@ impl FileView {
                     )
                     .child(
                         div()
-                            .pr(px(24.))
+                            .pr(px(WRAP_MARGIN))
+                            // The rest of a wrapped line lines up under its start.
+                            .when(indent > 0, |line| line.pl(self.char_width * indent as f32))
                             .when(kind == RowKind::Removed, |line| {
                                 line.text_color(theme::text_muted())
                             })
-                            .child(self.selection.text(row_index, 0, line, styled)),
+                            .child(
+                                self.selection
+                                    .text(row_index, part, line, styled)
+                                    .links(pointed.map(|range| (range, Arc::from(""))).into_iter().collect()),
+                            ),
                     )
             })
             .collect()
@@ -2745,6 +4116,17 @@ impl EntityInputHandler for FileView {
         };
         let range =
             range_utf16.map(|range| buffer.from_utf16(range.start)..buffer.from_utf16(range.end));
+        // Brackets and quotes typed in code come in pairs.
+        if range.is_none() {
+            match buffer.type_paired(text) {
+                Some(Typed::Edited(edited)) => return self.edited(edited, cx),
+                Some(Typed::Moved) => {
+                    self.reveal_cursor = true;
+                    return cx.notify();
+                }
+                None => {}
+            }
+        }
         let edited = buffer.insert(range, &text.replace('\0', ""));
         self.edited(edited, cx);
     }
@@ -2816,12 +4198,34 @@ impl Render for FileView {
                 self.highlight_theme = theme::active_index();
             }
         }
+        if let Content::Text(text) = &self.content {
+            let last_number = match self.shown_changes() {
+                Some(changes) => text.lines.len().max(changes.base.len()),
+                None => text.lines.len(),
+            };
+            let digits = last_number.max(1).to_string().len().max(3);
+            self.gutter_width = px(digits as f32 * 7.6 * self.zoom + 36.);
+        }
+        // Long lines break to the width the view was last drawn at.
+        self.fit_rows();
+        self.take_row_scroll();
         if std::mem::take(&mut self.reveal_cursor) && self.editing() {
             self.scroll_to_cursor();
         }
+        self.sync_find(cx);
         let previewing = self.previewing();
         if previewing {
-            self.place_page(cx);
+            // A page just switched to is put in place before a match on
+            // it is brought into view.
+            if self.page_place.is_some() {
+                self.place_page(cx);
+                self.page_reveal.retry(cx);
+            } else {
+                let target = self.find_current.and_then(|i| self.page_matches.get(i));
+                self.page_reveal.take(
+                    &self.page, &self.selection, target.map(|hit| (hit.start.row, hit)), cx,
+                );
+            }
         }
         // The text is about to say where it is drawn this time.
         self.selection.begin_frame();
@@ -2836,8 +4240,12 @@ impl Render for FileView {
             // Still being read.
             None => div().into_any_element(),
         });
+        let showing_page = self.showing_page();
+        let web_page = showing_page.then(|| self.render_page(window, cx));
         let body = match &self.content {
             _ if page.is_some() => page.unwrap_or_else(|| div().into_any_element()),
+            _ if web_page.is_some() => web_page.unwrap_or_else(|| div().into_any_element()),
+            Content::Page => div().into_any_element(),
             Content::Loading => div().into_any_element(),
             Content::Message(message) => div()
                 .size_full()
@@ -2860,18 +4268,26 @@ impl Render for FileView {
                         .object_fit(ObjectFit::Contain),
                 )
                 .into_any_element(),
+            // Lines that wrap wait for the width they wrap at.
+            Content::Text(_) if self.wrap && self.wraps.is_none() => div().into_any_element(),
             Content::Text(text) => {
-                let (row_count, widest_row, last_number) = match self.shown_changes() {
-                    Some(changes) => (
-                        changes.diff.rows.len(),
-                        changes.longest_row,
-                        text.lines.len().max(changes.base.len()),
-                    ),
-                    None => (text.lines.len(), text.longest, text.lines.len()),
+                let (row_count, widest_row) = match self.shown_changes() {
+                    Some(changes) => (changes.diff.rows.len(), changes.longest_row),
+                    None => (text.lines.len(), text.longest),
                 };
-                let digits = last_number.max(1).to_string().len().max(3);
-                let gutter_width = px(digits as f32 * 7.6 * self.zoom + 36.);
-                self.gutter_width = gutter_width;
+                let (row_count, sizing, widest_row) = match &self.wraps {
+                    Some(wraps) => (
+                        wraps.screen_rows(),
+                        ListHorizontalSizingBehavior::FitList,
+                        None,
+                    ),
+                    None => (
+                        row_count,
+                        ListHorizontalSizingBehavior::Unconstrained,
+                        Some(widest_row),
+                    ),
+                };
+                let gutter_width = self.gutter_width;
                 uniform_list(
                     "file-lines",
                     row_count,
@@ -2882,15 +4298,15 @@ impl Render for FileView {
                 .track_scroll(self.scroll.clone())
                 // The last lines can be scrolled up clear of the review bar.
                 .when(self.review.is_some(), |lines| lines.pb(px(64.)))
-                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-                .with_width_from_item(Some(widest_row))
+                .with_horizontal_sizing_behavior(sizing)
+                .with_width_from_item(widest_row)
                 .size_full()
                 .into_any_element()
             }
         };
         let review_bar = self.render_review_bar(cx);
         // The change controls step through the source.
-        let change_bar = if previewing {
+        let change_bar = if previewing || showing_page {
             None
         } else {
             self.render_change_bar(cx)
@@ -2921,7 +4337,15 @@ impl Render for FileView {
             chip("toggle-edit", "Edit", !self.preview)
                 .on_click(cx.listener(|this, _, window, cx| this.show_source(window, cx)))
         });
-        let preview_toggle = self.is_markdown.then(|| {
+        let wrap_toggle = (matches!(self.content, Content::Text(_)) && !previewing && !showing_page)
+            .then(|| {
+                chip("toggle-wrap", "Wrap", self.wrap).on_click(cx.listener(|this, _, _, cx| {
+                    this.wrap = !this.wrap;
+                    cx.notify();
+                }))
+            });
+        let drawn = self.page_kind.is_some_and(|kind| kind.has_source());
+        let preview_toggle = (self.is_markdown || drawn).then(|| {
             chip("toggle-preview", "Preview", self.preview)
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_preview(window, cx)))
         });
@@ -2929,6 +4353,12 @@ impl Render for FileView {
             div()
                 .flex_none()
                 .text_color(theme::red())
+                .child(note)
+        });
+        let nav_note = self.nav_note.clone().map(|note| {
+            div()
+                .flex_none()
+                .text_color(theme::text_muted())
                 .child(note)
         });
         // Keys that type reach the text through the window's input, which
@@ -2940,23 +4370,43 @@ impl Render for FileView {
             div()
                 .absolute()
                 .top(px(8.))
+                .left(px(8.))
                 .right(px(18.))
+                .flex()
+                .justify_end()
                 .child(self.find_bar.clone())
         });
 
         // Once a drag has begun it is followed wherever the pointer goes,
         // which an element only hears about while the pointer is over it.
         let view = cx.weak_entity();
+        let body_width = self.body_width;
         let drag = canvas(
             |_, _, _| (),
             move |bounds, _, window, cx| {
+                // Lines that wrap are broken again for a new width.
+                let width = bounds.size.width;
+                if width != body_width {
+                    let resized = view.clone();
+                    window.on_next_frame(move |_, cx| {
+                        let _ = resized.update(cx, |this, cx| {
+                            if this.body_width != width {
+                                this.body_width = width;
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
                 if let Some((focus, entity)) = typing {
                     window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
                 }
                 let dragged = view.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                     if phase == DispatchPhase::Bubble {
-                        let _ = dragged.update(cx, |this, cx| this.on_drag(event, bounds, cx));
+                        let _ = dragged.update(cx, |this, cx| {
+                            this.on_drag(event, bounds, cx);
+                            this.on_pointer_move(event, bounds, cx);
+                        });
                     }
                 });
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
@@ -2985,7 +4435,19 @@ impl Render for FileView {
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::save_now))
+            .on_action(cx.listener(Self::toggle_wrap))
+            .on_action(cx.listener(Self::open_replace))
+            .on_action(cx.listener(Self::move_line_up))
+            .on_action(cx.listener(Self::move_line_down))
+            .on_action(cx.listener(Self::copy_line_up))
+            .on_action(cx.listener(Self::copy_line_down))
+            .on_action(cx.listener(Self::delete_line))
+            .on_action(cx.listener(Self::insert_line_below))
+            .on_action(cx.listener(Self::insert_line_above))
+            .on_action(cx.listener(Self::toggle_comment))
+            .on_action(cx.listener(Self::go_to_definition))
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .child(
                 div()
                     .h(px(26.))
@@ -3015,8 +4477,10 @@ impl Render for FileView {
                             ),
                     )
                     .child(div().flex_1())
+                    .children(nav_note)
                     .children(save_note)
                     .children(change_bar)
+                    .children(wrap_toggle)
                     .children(edit_toggle)
                     .children(preview_toggle),
             )
@@ -3029,6 +4493,7 @@ impl Render for FileView {
                     .text_color(theme::text())
                     .relative()
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
                     .child(body)
                     .child(drag)
                     .children(find_bar)
@@ -3056,7 +4521,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_that_can_be_edited_loads_with_its_own_text() {
+    fn text_that_can_be_edited_loads_with_its_own_text() {
         let dir = temp_dir("editable");
         let raw_of = |name: &str, bytes: &[u8]| {
             let path = dir.join(name);
@@ -3069,8 +4534,10 @@ mod tests {
         let (lines, raw) = raw_of("notes.md", b"# Notes\r\n\tindented\n");
         assert_eq!(raw.as_deref(), Some("# Notes\r\n\tindented\n"));
         assert_eq!(lines, vec![SharedString::from("# Notes"), "    indented".into()]);
-        // Other files, text that is not UTF-8, and lines too long to draw whole.
-        assert_eq!(raw_of("notes.txt", b"# Notes\n").1, None);
+        // Any text can be edited, as in VS Code, but not text that is not
+        // UTF-8, or has lines too long to draw whole.
+        assert_eq!(raw_of("notes.txt", b"# Notes\n").1.as_deref(), Some("# Notes\n"));
+        assert_eq!(raw_of("main.rs", b"fn main() {}\n").1.as_deref(), Some("fn main() {}\n"));
         assert_eq!(raw_of("latin.md", b"caf\xe9\n").1, None);
         let long = "x".repeat(MAX_EDIT_LINE + 1);
         assert_eq!(raw_of("long.md", long.as_bytes()).1, None);
@@ -3102,6 +4569,23 @@ mod tests {
     }
 
     #[test]
+    fn each_language_comments_out_its_own_way() {
+        let marks = |name: &str| comment_marks(Path::new(name));
+        assert_eq!(marks("src/main.rs"), Some(("//", "")));
+        assert_eq!(marks("app/page.tsx"), Some(("//", "")));
+        assert_eq!(marks("scraper.py"), Some(("#", "")));
+        assert_eq!(marks("Dockerfile"), Some(("#", "")));
+        assert_eq!(marks(".env.local"), Some(("#", "")));
+        assert_eq!(marks("schema.sql"), Some(("--", "")));
+        assert_eq!(marks("index.html"), Some(("<!--", "-->")));
+        assert_eq!(marks("site.css"), Some(("/*", "*/")));
+        assert_eq!(marks("notes.unknown"), None);
+        assert!(is_code(Path::new("src/main.rs")));
+        assert!(!is_code(Path::new("README.md")));
+        assert!(!is_code(Path::new("notes.txt")));
+    }
+
+    #[test]
     fn colors_fit_a_line_that_changed_under_them() {
         let red = Hsla::default();
         let spans = [(0..2, red), (2..6, red), (8..12, red)];
@@ -3121,8 +4605,14 @@ mod tests {
         assert_eq!(opening("pdf", b"plain text after all"), Opening::Here);
         assert_eq!(opening("", b""), Opening::Here);
         assert_eq!(opening("png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"), Opening::Here);
+        // A PDF is drawn as a page where there are pages.
+        let pdf_opens = if web_view::SUPPORTED {
+            Opening::Here
+        } else {
+            Opening::System
+        };
+        assert_eq!(opening("pdf", b"%PDF-1.7\n%\xe2\xe3\0\0"), pdf_opens);
         // Anything else with binary content goes to the system's program.
-        assert_eq!(opening("pdf", b"%PDF-1.7\n%\xe2\xe3\0\0"), Opening::System);
         assert_eq!(opening("zip", b"PK\x03\x04\x14\0\0\0"), Opening::System);
         assert_eq!(opening("", b"\0\x01\x02"), Opening::System);
         // A program is pointed at, never run.
@@ -3136,7 +4626,7 @@ mod tests {
         let dir = temp_dir("opening");
         let pdf = dir.join("report.PDF");
         fs::write(&pdf, b"%PDF-1.7\n\0\0").unwrap();
-        assert_eq!(opening_for(&pdf), Opening::System);
+        assert_eq!(opening_for(&pdf), pdf_opens);
         let notes = dir.join("notes.txt");
         fs::write(&notes, "hello").unwrap();
         assert_eq!(opening_for(&notes), Opening::Here);
@@ -3158,8 +4648,7 @@ mod tests {
             } => {
                 assert_eq!(lines, vec![SharedString::from("one"), "two longer".into()]);
                 assert_eq!(longest, 1);
-                // Only Markdown is edited here.
-                assert_eq!(raw, None);
+                assert_eq!(raw.as_deref(), Some("one\r\ntwo longer\n"));
             }
             _ => panic!("expected text"),
         }

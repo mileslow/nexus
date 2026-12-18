@@ -14,6 +14,7 @@ use gpui::{
 };
 
 use crate::agent::attachments::Quote;
+use crate::agent::view::TextTip;
 use crate::agent::{AgentOptions, AgentView};
 use crate::app_state::{Place, SavedAxis, SavedChat, SavedLayout, SavedNode, SavedTab, Store};
 use crate::assets::icon;
@@ -21,13 +22,15 @@ use crate::chrome::{self, AppMenu};
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::file_view::{self, FileView, FileViewEvent, Opening, ReviewStart};
 use crate::find::{Find, FindNext, FindPrevious};
+use crate::git_panel::{GitPanel, GitPanelEvent};
 use crate::home::display_path;
-use crate::layout::{boundary_share, Direction, Node};
-use crate::links::{self, LinkTarget};
+use crate::layout::{boundary_share, drag_stack_line, stack_line_moves, Direction, Node};
+use crate::links::{self, LinkTarget, MenuLink};
 use crate::pane::{
     icon_button, is_normal_zoom, status_color, terminal_glyph, Pane, PaneEvent, PaneItem,
     TabPlacement, ZoomChange,
 };
+use crate::quick_open::{QuickOpen, QuickOpenEvent};
 use crate::scale::{self, px};
 use crate::session_list::{SessionList, SessionListEvent};
 use crate::sessions::{self, Agent, Session};
@@ -39,6 +42,7 @@ use crate::theme;
 use crate::theme_picker::ThemePicker;
 use crate::undo_close::{self, UndoClose};
 use crate::update::UpdateBadge;
+use crate::web_view;
 use crate::windows;
 
 actions!(
@@ -56,6 +60,9 @@ actions!(
         ToggleSidebar,
         SearchChats,
         SearchFiles,
+        ShowGit,
+        GoToFile,
+        GoToLine,
         ShowTabSummaries,
         OpenFolder,
         NewWindow,
@@ -102,13 +109,23 @@ const VIEWER_MIN: f32 = 220.;
 const SECTION_TERMINALS: usize = 0;
 const SECTION_FILES: usize = 1;
 const SECTION_CHATS: usize = 2;
+/// Last, though it shows between Files and Chats: layouts saved before it
+/// have only the first three.
+const SECTION_GIT: usize = 3;
+/// The sections that divide the height the terminals leave, top to bottom.
+const STACK: [usize; 3] = [SECTION_FILES, SECTION_GIT, SECTION_CHATS];
+/// How many ticks apart the Git section reads the repository again while
+/// it is open (about every two seconds), and while only its header shows.
+const GIT_EVERY: usize = 3;
+const GIT_FOLDED_EVERY: usize = 15;
 
 #[derive(Clone, Copy)]
 enum MenuChoice {
     Copy,
     /// Show the menu's file or folder in the system's file manager.
     Reveal,
-    CopyPath,
+    CopyDestination,
+    OpenInChrome,
     Split(Direction),
     Close,
     /// Bookmark the tab's chat, or take the bookmark off.
@@ -133,9 +150,8 @@ enum MenuOrigin {
     SidebarRow,
     /// A tab in a pane's header: bookmark or pin its chat, close.
     TabHeader,
-    /// A file or folder, in the sidebar or above an open file: show it in
-    /// the file manager, copy its path.
-    Path,
+    /// A link in text, a sidebar file, or the path above an open file.
+    Link,
     /// A pane's `+`, Shift-clicked: what to run in a new tab.
     NewTab,
 }
@@ -149,8 +165,11 @@ struct SplitDrag {
 /// Drag payload for the sidebar's right edge.
 struct SidebarDrag;
 
-/// Drag payload for the boundary between the file tree and the chat list.
-struct SectionDrag;
+/// Drag payload for the line over a header between the file tree, the
+/// Git section and the chat list: the header's place among them.
+struct SectionDrag {
+    line: usize,
+}
 
 /// Drag payload for the file viewer's right edge.
 struct ViewerDrag;
@@ -164,6 +183,8 @@ pub struct Workspace {
     focus_handle: FocusHandle,
     file_tree: Entity<FileTree>,
     sessions: Entity<SessionList>,
+    /// The sidebar's Git section: the changes and the commit box.
+    git_panel: Entity<GitPanel>,
     center: Node<Entity<Pane>>,
     /// The pane shortcuts act on: one of the tiled panes, or the file viewer.
     active_pane: Entity<Pane>,
@@ -179,9 +200,11 @@ pub struct Workspace {
     /// At the normal size; drawn at the app's scale.
     sidebar_width: f32,
     sidebar_visible: bool,
-    collapsed: [bool; 3],
+    collapsed: [bool; 4],
     /// The share of the height Files and Chats divide that goes to Files.
     files_share: f32,
+    /// The share of the height Files, Git and Chats divide that goes to Git.
+    git_share: f32,
     next_split_id: usize,
     window_active: bool,
     /// The right-click menu for a terminal (or the menu of a pane's
@@ -196,6 +219,8 @@ pub struct Workspace {
     pinned_chats: BTreeSet<String>,
     /// What each tab is about, while that panel is open.
     summary_panel: Option<Entity<SummaryPanel>>,
+    /// `⌘P`'s list for going to a file by name.
+    quick_open: Entity<QuickOpen>,
     /// Tabs closed by hand, the last closed last, for `⌘Z` to bring back.
     closed: Vec<ClosedTab>,
 }
@@ -247,9 +272,7 @@ struct ItemMenu {
     is_page: bool,
     /// The id of the chat that agent has open, once it can be told.
     chat: Option<String>,
-    /// The file or folder the menu is about: the path that was
-    /// right-clicked, or the file a tab shows.
-    path: Option<PathBuf>,
+    link: Option<MenuLink>,
     /// The button the menu dropped down from. Pressing it again closes the
     /// menu rather than closing and reopening it.
     anchor: Option<Bounds<Pixels>>,
@@ -283,6 +306,23 @@ impl Workspace {
         )
         .detach();
 
+        let quick_open = cx.new(|cx| QuickOpen::new(root.clone(), window, cx));
+        cx.subscribe_in(
+            &quick_open,
+            window,
+            |this, quick_open, event: &QuickOpenEvent, window, cx| {
+                if let QuickOpenEvent::Open(path, line) = event {
+                    this.open_file(path.clone(), *line, window, cx);
+                }
+                // Esc, and a file the system opens rather than the viewer,
+                // leave focus in the list's box, which is gone.
+                if quick_open.focus_handle(cx).is_focused(window) {
+                    this.focus_active_pane(window, cx);
+                }
+            },
+        )
+        .detach();
+
         let sessions = cx.new(|cx| SessionList::new(root.clone(), cx));
         cx.subscribe_in(
             &sessions,
@@ -294,6 +334,24 @@ impl Workspace {
         )
         .detach();
 
+        let git_panel = cx.new(|cx| GitPanel::new(root.clone(), cx));
+        cx.subscribe_in(
+            &git_panel,
+            window,
+            |this, _, event: &GitPanelEvent, window, cx| match event {
+                GitPanelEvent::OpenFile(path) => this.open_file(path.clone(), None, window, cx),
+                GitPanelEvent::Menu { position, path } => {
+                    this.open_path_menu(*position, path.clone(), cx)
+                }
+                GitPanelEvent::Dismissed => this.focus_active_pane(window, cx),
+            },
+        )
+        .detach();
+        // A window on another machine has no Git section.
+        if matches!(place, Place::Folder(_)) {
+            git_panel.update(cx, |panel, cx| panel.refresh(cx));
+        }
+
         cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
             if this.window_active {
@@ -302,6 +360,7 @@ impl Workspace {
                 if this.remote().is_none() {
                     this.file_tree.update(cx, |tree, cx| tree.refresh(cx));
                     this.sessions.update(cx, |sessions, cx| sessions.rescan(cx));
+                    this.git_panel.update(cx, |panel, cx| panel.refresh(cx));
                 }
                 this.focus_chat(window, cx);
             }
@@ -334,6 +393,7 @@ impl Workspace {
             focus_handle: cx.focus_handle(),
             file_tree,
             sessions,
+            git_panel,
             center: Node::Leaf(pane.clone()),
             active_pane: pane.clone(),
             last_terminal_pane: pane.clone(),
@@ -341,8 +401,10 @@ impl Workspace {
             viewer_share: VIEWER_SHARE,
             sidebar_width: 280.,
             sidebar_visible: true,
-            collapsed: [false; 3],
+            collapsed: [false; 4],
             files_share: 0.5,
+            // Files, Git and Chats start with a third each.
+            git_share: 1. / 3.,
             next_split_id: 0,
             window_active: true,
             item_menu: None,
@@ -353,6 +415,7 @@ impl Workspace {
             _tick: tick,
             pinned_chats: BTreeSet::new(),
             summary_panel: None,
+            quick_open,
             closed: Vec::new(),
         };
 
@@ -402,8 +465,14 @@ impl Workspace {
         SavedLayout {
             sidebar_width: self.sidebar_width,
             sidebar_visible: self.sidebar_visible,
-            collapsed: self.collapsed,
+            collapsed: [
+                self.collapsed[SECTION_TERMINALS],
+                self.collapsed[SECTION_FILES],
+                self.collapsed[SECTION_CHATS],
+            ],
             files_share: self.files_share,
+            git_collapsed: self.collapsed[SECTION_GIT],
+            git_share: self.git_share,
             tree,
             active_pane: self
                 .panes()
@@ -563,9 +632,13 @@ impl Workspace {
     fn restore(&mut self, layout: SavedLayout, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_width = layout.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
         self.sidebar_visible = layout.sidebar_visible;
-        self.collapsed = layout.collapsed;
+        let [terminals, files, chats] = layout.collapsed;
+        self.collapsed = [terminals, files, chats, layout.git_collapsed];
         if layout.files_share.is_finite() {
             self.files_share = layout.files_share.clamp(0.05, 0.95);
+        }
+        if layout.git_share.is_finite() {
+            self.git_share = layout.git_share.clamp(0.05, 0.9);
         }
         if layout.viewer_share.is_finite() {
             self.viewer_share = layout.viewer_share.clamp(0.1, 0.9);
@@ -640,6 +713,8 @@ impl Workspace {
         viewer.update(cx, |pane, cx| {
             pane.insert_item(usize::MAX, PaneItem::File(view), window, cx)
         });
+        self.quick_open
+            .update(cx, |list, _| list.note_opened(path.clone()));
         restore_look(&viewer, opened, tab, cx);
         Some(id)
     }
@@ -820,6 +895,18 @@ impl Workspace {
         }
         if self.ticks % FRESHEN_EVERY == 0 {
             self.keep_summaries_fresh(cx);
+        }
+        // The Git section keeps up with agents' edits and commits while it
+        // is in sight; folded, only its header's branch and counts show.
+        if self.window_active && self.sidebar_visible && self.remote().is_none() {
+            let every = if self.collapsed[SECTION_GIT] {
+                GIT_FOLDED_EVERY
+            } else {
+                GIT_EVERY
+            };
+            if self.ticks % every == 0 {
+                self.git_panel.update(cx, |panel, cx| panel.refresh(cx));
+            }
         }
         let mut any_changed = false;
         for pane in self.panes() {
@@ -1398,7 +1485,13 @@ impl Workspace {
                     let path = view.read(cx).path().to_path_buf();
                     this.open_path_menu(*position, path, cx)
                 }
+                FileViewEvent::LinkMenu(position, link) => {
+                    this.open_link_menu(*position, link.clone(), cx)
+                }
                 FileViewEvent::OpenPath(path) => this.open_file(path.clone(), None, window, cx),
+                FileViewEvent::OpenAt(path, line) => {
+                    this.open_file(path.clone(), Some(*line), window, cx)
+                }
                 FileViewEvent::ReviewStep { path, last } => {
                     this.review_step(view.clone(), path.clone(), *last, window, cx)
                 }
@@ -1444,6 +1537,8 @@ impl Workspace {
                 return None;
             }
         }
+        self.quick_open
+            .update(cx, |list, _| list.note_opened(path.clone()));
         if let Some(file) = self.go_to_open_file(&path, window, cx) {
             file.update(cx, |file, cx| file.go_to_line(line, cx));
             return Some((file, true));
@@ -1550,6 +1645,41 @@ impl Workspace {
         }
     }
 
+    /// Shows a file an agent asked to open, as a click on it in its chat
+    /// would: with the chat's changes marked when `review` names the chat.
+    /// The keyboard stays where it was, since the person may be typing
+    /// their next message, unless it was in the viewer, whose new tab then
+    /// has it.
+    fn show_for_agent(
+        &mut self,
+        path: PathBuf,
+        line: Option<u32>,
+        review: Option<WeakEntity<AgentView>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let viewer = self.viewer.read(cx).focus_handle(cx);
+        let kept = window
+            .focused(cx)
+            .filter(|focused| !viewer.contains(focused, window));
+        match review {
+            Some(chat) => self.review_file(path, line, chat, window, cx),
+            None => {
+                let is_dir = path.is_dir();
+                let target = LinkTarget::File {
+                    path,
+                    line,
+                    column: None,
+                    is_dir,
+                };
+                self.open_link(&target, window, cx);
+            }
+        }
+        if let Some(focused) = kept {
+            window.focus(&focused);
+        }
+    }
+
     // ---- panes --------------------------------------------------------------
 
     fn on_pane_event(
@@ -1582,15 +1712,16 @@ impl Workspace {
             PaneEvent::ContextMenu {
                 position,
                 item,
-                path,
+                link,
             } => self.open_item_menu(
                 *position,
                 pane.clone(),
                 *item,
                 MenuOrigin::TerminalText,
-                path.clone(),
+                link.clone(),
                 cx,
             ),
+            PaneEvent::LinkMenu(position, link) => self.open_link_menu(*position, link.clone(), cx),
             PaneEvent::TabMenu { position, item } => {
                 // A file's tab is about that file.
                 let path = pane.read(cx).items().iter().find_map(|tab| match tab {
@@ -1604,7 +1735,7 @@ impl Workspace {
                     pane.clone(),
                     *item,
                     MenuOrigin::TabHeader,
-                    path,
+                    path.map(MenuLink::file),
                     cx,
                 )
             }
@@ -1632,6 +1763,9 @@ impl Workspace {
             PaneEvent::SignIn { chat } => self.sign_in(pane, chat.clone(), window, cx),
             PaneEvent::Review { path, line, chat } => {
                 self.review_file(path.clone(), *line, chat.clone(), window, cx)
+            }
+            PaneEvent::Show { path, line, review } => {
+                self.show_for_agent(path.clone(), *line, review.clone(), window, cx)
             }
             PaneEvent::NewTabMenu { button } => {
                 // A second click on the `+` closes its menu.
@@ -1783,7 +1917,7 @@ impl Workspace {
         pane: Entity<Pane>,
         item: EntityId,
         origin: MenuOrigin,
-        path: Option<PathBuf>,
+        link: Option<MenuLink>,
         cx: &mut Context<Self>,
     ) {
         let terminal = {
@@ -1821,7 +1955,7 @@ impl Workspace {
             runs_agent,
             is_page,
             chat,
-            path,
+            link,
             anchor: None,
         });
         cx.notify();
@@ -1829,10 +1963,13 @@ impl Workspace {
 
     /// Opens the menu for a file or folder that is not a tab.
     fn open_path_menu(&mut self, position: Point<Pixels>, path: PathBuf, cx: &mut Context<Self>) {
-        // The menu belongs to no tab; its rows only use the path.
+        self.open_link_menu(position, MenuLink::file(path), cx);
+    }
+
+    fn open_link_menu(&mut self, position: Point<Pixels>, link: MenuLink, cx: &mut Context<Self>) {
         let pane = self.active_pane.clone();
         let item = pane.entity_id();
-        self.open_item_menu(position, pane, item, MenuOrigin::Path, Some(path), cx);
+        self.open_item_menu(position, pane, item, MenuOrigin::Link, Some(link), cx);
     }
 
     fn dismiss_item_menu(&mut self, cx: &mut Context<Self>) {
@@ -1861,7 +1998,7 @@ impl Workspace {
                 return;
             }
             (MenuChoice::Reveal, _) => {
-                if let Some(path) = &menu.path {
+                if let Some(path) = menu.link.as_ref().and_then(|link| link.path.as_ref()) {
                     // Something that has since gone is shown by the nearest
                     // folder that is still there.
                     let shown = path.ancestors().find(|path| path.exists());
@@ -1869,11 +2006,31 @@ impl Workspace {
                 }
                 return;
             }
-            (MenuChoice::CopyPath, _) => {
-                if let Some(path) = &menu.path {
-                    cx.write_to_clipboard(ClipboardItem::new_string(
-                        path.to_string_lossy().into_owned(),
-                    ));
+            (MenuChoice::CopyDestination, _) => {
+                if let Some(text) = menu.link.and_then(|link| {
+                    link.path.map(|path| path.to_string_lossy().into_owned())
+                        .or_else(|| link.url.map(String::from))
+                }) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                return;
+            }
+            (MenuChoice::OpenInChrome, _) => {
+                if let Some(url) = menu.link.and_then(|link| link.url) {
+                    let open = cx.background_spawn(async move { crate::platform::open_in_chrome(&url) });
+                    cx.spawn_in(window, async move |_, cx| {
+                        if let Err(error) = open.await {
+                            let _ = cx.update(|window, cx| {
+                                window.prompt(
+                                    gpui::PromptLevel::Warning,
+                                    "Couldn’t open the link in Google Chrome",
+                                    Some(&error.to_string()),
+                                    &["OK"],
+                                    cx,
+                                )
+                            });
+                        }
+                    }).detach();
                 }
                 return;
             }
@@ -1996,28 +2153,27 @@ impl Workspace {
             })
         };
         let close = || row("menu-close", "close", "Close", Some(MenuChoice::Close));
-        // What can be done with the menu's file or folder.
-        let path_rows = || {
-            [
-                row(
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if let Some(link) = &menu.link {
+            if link.url.is_some() {
+                rows.push(row("menu-chrome", "external", "Open in Chrome", Some(MenuChoice::OpenInChrome)));
+            }
+            if link.path.is_some() {
+                rows.push(row(
                     "menu-reveal",
                     "folder-open",
                     crate::platform::reveal_label(),
                     Some(MenuChoice::Reveal),
-                ),
-                row("menu-copy-path", "copy", "Copy Path", Some(MenuChoice::CopyPath)),
-            ]
-        };
-
-        let mut rows: Vec<AnyElement> = Vec::new();
-        if menu.path.is_some() {
-            rows.extend(path_rows());
-            if menu.origin != MenuOrigin::Path {
+                ));
+            }
+            let label = if link.path.is_some() { "Copy Path" } else { "Copy Link" };
+            rows.push(row("menu-copy-link", "copy", label, Some(MenuChoice::CopyDestination)));
+            if menu.origin != MenuOrigin::Link {
                 rows.push(separator());
             }
         }
         match menu.origin {
-            MenuOrigin::Path => {}
+            MenuOrigin::Link => {}
             MenuOrigin::NewTab => rows.extend([
                 row("menu-new-chat", "sparkle", "Chat", Some(MenuChoice::NewChat)),
                 row(
@@ -2124,6 +2280,7 @@ impl Workspace {
                             .rounded(px(8.))
                             .shadow_lg()
                             .text_color(theme::text())
+                            .child(web_view::cover())
                             .on_mouse_down_out(cx.listener(
                                 |this, event: &MouseDownEvent, _, cx| {
                                     // The button the menu came from closes
@@ -2250,7 +2407,45 @@ impl Workspace {
 
     fn toggle_section(&mut self, section: usize, cx: &mut Context<Self>) {
         self.collapsed[section] = !self.collapsed[section];
+        if section == SECTION_GIT && !self.collapsed[section] {
+            self.git_panel.update(cx, |panel, cx| panel.refresh(cx));
+        }
         cx.notify();
+    }
+
+    /// How Files, Git and Chats divide the height between them, by weight.
+    fn stack_weights(&self) -> [f32; 3] {
+        let rest = 1. - self.git_share;
+        [
+            rest * self.files_share,
+            self.git_share,
+            rest * (1. - self.files_share),
+        ]
+    }
+
+    fn set_stack_weights(&mut self, [files, git, chats]: [f32; 3]) {
+        let total = files + git + chats;
+        if !(total > 0.) || !(files + chats > 0.) {
+            return;
+        }
+        self.git_share = git / total;
+        self.files_share = files / (files + chats);
+    }
+
+    /// The Git section header's button: sync with the upstream branch,
+    /// when there is one. The section reads the repository again by itself.
+    fn git_actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if !self.git_panel.read(cx).can_sync() {
+            return Vec::new();
+        }
+        vec![icon_button("sidebar-git-sync", "sync")
+            .size(px(20.))
+            .tooltip(|_, cx| cx.new(|_| TextTip("Pull, then Push".into())).into())
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.git_panel.update(cx, |panel, cx| panel.sync(cx));
+            }))
+            .into_any_element()]
     }
 
     fn render_section_header(
@@ -2465,8 +2660,55 @@ impl Workspace {
             }))
             .into_any_element()];
 
-        let files_open = !self.collapsed[SECTION_FILES];
-        let chats_open = !self.collapsed[SECTION_CHATS];
+        let git_detail = self.git_panel.read(cx).summary();
+        let git_actions = self.git_actions(cx);
+        let open = STACK.map(|section| !self.collapsed[section]);
+        let weights = self.stack_weights();
+        let mut sections = Vec::new();
+        for (place, (section, title, detail, actions)) in [
+            (SECTION_FILES, "FILES", root_name, file_actions),
+            (SECTION_GIT, "GIT", git_detail, git_actions),
+            (SECTION_CHATS, "CHATS", chat_detail, chat_actions),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sections.push(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(self.render_section_header(section, title, detail, actions, cx))
+                    // With a list open above and below, the line over a
+                    // header drags.
+                    .when(stack_line_moves(&open, place), |header| {
+                        header.child(
+                            div()
+                                .id(("section-resize", place))
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top(px(-4.))
+                                .h(px(7.))
+                                // Keeps the header under it from taking
+                                // the press as a click to collapse.
+                                .occlude()
+                                .cursor_row_resize()
+                                .on_drag(SectionDrag { line: place }, |_, _, _, cx| {
+                                    cx.new(|_| EmptyView)
+                                }),
+                        )
+                    })
+                    .into_any_element(),
+            );
+            if open[place] {
+                let body = match section {
+                    SECTION_FILES => self.file_tree.clone().into_any_element(),
+                    SECTION_GIT => self.git_panel.clone().into_any_element(),
+                    _ => self.sessions.clone().into_any_element(),
+                };
+                sections.push(section_body(weights[place]).child(body).into_any_element());
+            }
+        }
 
         div()
             .relative()
@@ -2509,74 +2751,37 @@ impl Workspace {
             // chats to show.
             .when(!remote, |sidebar| {
                 sidebar.child(
-                    // Files and Chats divide whatever height the terminals leave.
+                    // Files, Git and Chats divide whatever height the
+                    // terminals leave.
                     div()
                         .id("sidebar-sections")
                         .flex_1()
                         .min_h_0()
                         .flex()
                         .flex_col()
-                        .child(self.render_section_header(
-                            SECTION_FILES,
-                            "FILES",
-                            root_name,
-                            file_actions,
-                            cx,
-                        ))
-                        .when(files_open, |sections| {
-                            sections.child(
-                                section_body(if chats_open { self.files_share } else { 1. })
-                                    .child(self.file_tree.clone()),
-                            )
-                        })
-                        .child(
-                            div()
-                                .relative()
-                                .flex_none()
-                                .child(self.render_section_header(
-                                    SECTION_CHATS,
-                                    "CHATS",
-                                    chat_detail,
-                                    chat_actions,
-                                    cx,
-                                ))
-                                // With both lists showing, the line between them drags.
-                                .when(files_open && chats_open, |header| {
-                                    header.child(
-                                        div()
-                                            .id("section-resize")
-                                            .absolute()
-                                            .left_0()
-                                            .right_0()
-                                            .top(px(-4.))
-                                            .h(px(7.))
-                                            // Keeps the header under it from taking
-                                            // the press as a click to collapse.
-                                            .occlude()
-                                            .cursor_row_resize()
-                                            .on_drag(SectionDrag, |_, _, _, cx| cx.new(|_| EmptyView)),
-                                    )
-                                }),
-                        )
-                        .when(chats_open, |sections| {
-                            sections.child(
-                                section_body(if files_open { 1. - self.files_share } else { 1. })
-                                    .child(self.sessions.clone()),
-                            )
-                        })
+                        .children(sections)
                         .on_drag_move::<SectionDrag>(cx.listener(
                             |this, event: &DragMoveEvent<SectionDrag>, _, cx| {
-                                // The two headers keep their height; the lists share the rest.
-                                let header = px(SECTION_HEADER);
-                                let top = event.bounds.top() + header;
-                                let extent = f32::from(event.bounds.size.height - header * 2.);
-                                let offset = f32::from(event.event.position.y - top);
+                                let line = event.drag(cx).line;
+                                let open = STACK.map(|section| !this.collapsed[section]);
+                                // The headers keep their height; the open
+                                // lists share the rest.
+                                let header = f32::from(px(SECTION_HEADER));
+                                let extent = f32::from(event.bounds.size.height)
+                                    - header * STACK.len() as f32;
+                                let offset = f32::from(event.event.position.y - event.bounds.top());
                                 let min = SECTION_MIN * scale::get();
-                                let Some(share) = boundary_share(offset, extent, min) else {
-                                    return;
-                                };
-                                if share != this.files_share {
-                                    this.files_share = share;
+                                let mut weights = this.stack_weights();
+                                if drag_stack_line(
+                                    &mut weights,
+                                    &open,
+                                    line,
+                                    offset,
+                                    header,
+                                    extent,
+                                    min,
+                                ) {
+                                    this.set_stack_weights(weights);
                                     cx.notify();
                                 }
                             },
@@ -2966,7 +3171,7 @@ impl Workspace {
                 terminal.update(cx, |terminal, cx| terminal.open_find(window, cx))
             }
             Some(PaneItem::File(file)) => file.update(cx, |file, cx| file.open_find(window, cx)),
-            Some(PaneItem::Agent(_)) => {}
+            Some(PaneItem::Agent(chat)) => chat.update(cx, |chat, cx| chat.open_find(window, cx)),
             // Nothing open to search in: search the folder's files instead.
             None => self.search_files(&SearchFiles, window, cx),
         }
@@ -2975,12 +3180,13 @@ impl Workspace {
     /// `⌘G` and `⌘⇧G` repeat the search without going back to the bar.
     fn find_again(&mut self, onward: bool, cx: &mut Context<Self>) {
         match self.active_pane.read(cx).active_item().cloned() {
-            // In a terminal, onward is up: toward older output.
+            // In terminals and chats, onward is up toward older messages.
             Some(PaneItem::Terminal(terminal)) => {
                 terminal.update(cx, |terminal, cx| terminal.find_step(!onward, cx))
             }
             Some(PaneItem::File(file)) => file.update(cx, |file, cx| file.find_step(onward, cx)),
-            Some(PaneItem::Agent(_)) | None => {}
+            Some(PaneItem::Agent(chat)) => chat.update(cx, |chat, cx| chat.find_step(!onward, cx)),
+            None => {}
         }
     }
 
@@ -3214,7 +3420,69 @@ impl Workspace {
         }
         self.sidebar_visible = true;
         self.collapsed[SECTION_FILES] = false;
-        window.focus(&self.file_tree.focus_handle(cx));
+        // What is selected in the file being read is what to look for, as
+        // in VS Code.
+        let viewer_focused = self
+            .viewer
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx);
+        let seed = match self.viewer.read(cx).active_item() {
+            Some(PaneItem::File(file)) if viewer_focused => file.read(cx).find_seed(),
+            _ => None,
+        };
+        self.file_tree
+            .update(cx, |tree, cx| tree.focus_search(seed, window, cx));
+        cx.notify();
+    }
+
+    /// `⌘P` drops down a list for going to a file by name, as in VS Code;
+    /// pressed again while it is open, it moves down the list.
+    fn go_to_file(&mut self, _: &GoToFile, window: &mut Window, cx: &mut Context<Self>) {
+        // The other machine's files are not listed here.
+        if self.remote().is_some() {
+            return;
+        }
+        if self.quick_open.read(cx).is_open() {
+            self.quick_open.update(cx, |list, cx| list.move_down(cx));
+            return;
+        }
+        self.dismiss_item_menu(cx);
+        let current = match self.viewer.read(cx).active_item() {
+            Some(PaneItem::File(file)) => Some(file.read(cx).path().to_path_buf()),
+            _ => None,
+        };
+        self.quick_open
+            .update(cx, |list, cx| list.show(current, window, cx));
+    }
+
+    /// `⌃G` in the file viewer, as in VS Code: the `⌘P` list with `:`
+    /// typed, to go to a line of the file showing.
+    fn go_to_line(&mut self, _: &GoToLine, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote().is_some() {
+            return;
+        }
+        let Some(PaneItem::File(file)) = self.viewer.read(cx).active_item() else {
+            return;
+        };
+        let current = Some(file.read(cx).path().to_path_buf());
+        self.dismiss_item_menu(cx);
+        self.quick_open
+            .update(cx, |list, cx| list.show_typed(current, ":", window, cx));
+    }
+
+    /// `⌃⇧G`, as in VS Code: the Git section, with the keyboard in its
+    /// message box.
+    fn show_git(&mut self, _: &ShowGit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote().is_some() {
+            return;
+        }
+        self.sidebar_visible = true;
+        self.collapsed[SECTION_GIT] = false;
+        self.git_panel.update(cx, |panel, cx| {
+            panel.refresh(cx);
+            panel.focus_message(window, cx);
+        });
         cx.notify();
     }
 
@@ -3273,6 +3541,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::search_chats))
             .on_action(cx.listener(Self::search_files))
+            .on_action(cx.listener(Self::show_git))
+            .on_action(cx.listener(Self::go_to_file))
+            .on_action(cx.listener(Self::go_to_line))
             .on_action(cx.listener(Self::toggle_tab_summaries))
             .on_action(cx.listener(Self::open_folder))
             .on_action(cx.listener(|this, _: &SelectTerminal1, window, cx| {
@@ -3324,9 +3595,12 @@ impl Render for Workspace {
                     })
                     .child(self.render_panes(center, cx))
                     // Over the sidebar and panes, below the title bar.
-                    .children(self.summary_panel.clone()),
+                    .children(self.summary_panel.clone())
+                    .child(self.quick_open.clone()),
             )
             .children(self.render_item_menu(cx))
+            // Files drawn as pages show once everything else is drawn.
+            .child(web_view::frame_end())
     }
 }
 

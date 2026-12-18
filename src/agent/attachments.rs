@@ -1,41 +1,10 @@
-//! Files and pictures dropped on a chat page. They show as tiles, the way
-//! chat apps show attachments: a thumbnail for a picture and a card with its
-//! name for anything else, in the message box and in the message once sent.
-//! What the agent is sent is still the plain `@path` mention of each, ahead
-//! of the text, which is also what a chat log holds; a message read back
-//! from one is shown with its tiles again.
+//! Files mentioned in a chat's messages, as `@path`: what dropping a file
+//! on the page or picking one after `@` puts in the message box where the
+//! cursor is, where an `@` being typed is, and what ⌘L takes from a file or
+//! a terminal. The mentions stay in the text, as the agent is sent them.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-
-use gpui::{
-    div, img, prelude::*, AnyElement, App, ClickEvent, ElementId, MouseButton, ObjectFit,
-    SharedString, Window,
-};
-
-use super::style;
-use crate::assets::icon;
-use crate::scale::px;
-use crate::theme;
-
-const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"];
-
-/// Where tiles are drawn, which sets how big a picture is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Place {
-    /// The box a message is typed in: small squares.
-    Composer,
-    /// A message in the conversation: pictures large enough to make out.
-    Message,
-}
-
-/// Height of a card for a file, and of a picture in the message box.
-const TILE: f32 = 48.;
-/// Height of a picture in a sent message.
-const PICTURE: f32 = 112.;
-
-/// What a click on a tile, or on its ×, does.
-pub type Handler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// What the agent is sent for `path`: an `@` mention relative to the chat's
 /// folder, quoted when it holds a space.
@@ -132,17 +101,6 @@ impl Quote {
     }
 }
 
-/// The message the agent is sent: a mention of each attachment, then the
-/// text.
-pub fn compose(attached: &[PathBuf], text: &str, cwd: &Path) -> String {
-    attached
-        .iter()
-        .map(|path| mention(path, cwd))
-        .chain(Some(text.to_string()).filter(|text| !text.is_empty()))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// Splits the mentions at the front of a message off from the rest: the
 /// files they name, and the text after them. Only mentions of files that
 /// exist count, so `@someone` stays part of the text.
@@ -204,187 +162,6 @@ fn name(path: &Path) -> String {
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
-}
-
-pub fn is_image(path: &Path) -> bool {
-    path.extension()
-        .map(|extension| extension.to_string_lossy().to_lowercase())
-        .is_some_and(|extension| IMAGE_EXTENSIONS.contains(&extension.as_str()))
-}
-
-/// What sort of file a card says it is: its extension, or "Folder".
-fn kind(path: &Path) -> String {
-    if path.is_dir() {
-        return "Folder".to_string();
-    }
-    path.extension()
-        .map(|extension| extension.to_string_lossy().to_uppercase())
-        .filter(|extension| !extension.is_empty())
-        .unwrap_or_else(|| "File".to_string())
-}
-
-/// A row of tiles, one per path. `open(index)` makes what clicking a tile
-/// does; `remove(index)`, when given, what its × does.
-pub fn tiles(
-    id: impl Into<ElementId>,
-    paths: &[PathBuf],
-    place: Place,
-    open: impl Fn(usize) -> Handler,
-    remove: Option<&dyn Fn(usize) -> Handler>,
-) -> AnyElement {
-    div()
-        .id(id)
-        .flex()
-        .flex_wrap()
-        .gap(px(8.))
-        .children(paths.iter().enumerate().map(|(index, path)| {
-            tile(path, place, index, open(index), remove.map(|remove| remove(index)))
-        }))
-        .into_any_element()
-}
-
-fn tile(
-    path: &Path,
-    place: Place,
-    index: usize,
-    open: Handler,
-    remove: Option<Handler>,
-) -> AnyElement {
-    let picture = is_image(path);
-    let removable = remove.is_some();
-    let body = if picture {
-        let height = match place {
-            Place::Composer => TILE,
-            Place::Message => PICTURE,
-        };
-        // The picture keeps its shape: as tall as the frame and as wide as
-        // that makes it, or, if that is too wide, as wide as allowed and
-        // shorter. It is not cropped to fill the frame, as GPUI draws a
-        // cropped picture past its box.
-        let picture = img(path.to_path_buf())
-            .h(px(height))
-            .max_w(px(height * 2.4))
-            .object_fit(ObjectFit::Contain)
-            .rounded(px(style::RADIUS))
-            .with_fallback(|| {
-                div()
-                    .w(px(TILE))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("image", px(18.), theme::text_faint()))
-                    .into_any_element()
-            });
-        // The frame stays the same height whatever the picture's shape, and
-        // while it loads.
-        div()
-            .p(px(1.))
-            .rounded(px(style::RADIUS + 1.))
-            .border_1()
-            .border_color(style::edge())
-            .bg(style::inset())
-            .child(
-                div()
-                    .h(px(height))
-                    .min_w(px(TILE))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(picture),
-            )
-    } else {
-        let folder = path.is_dir();
-        div()
-            .h(px(TILE))
-            .max_w(px(240.))
-            .pl(px(6.))
-            .pr(px(if removable { 26. } else { 12. }))
-            .flex()
-            .items_center()
-            .gap(px(9.))
-            .rounded(px(style::RADIUS + 1.))
-            .border_1()
-            .border_color(style::edge())
-            .bg(style::inset())
-            .child(
-                div()
-                    .size(px(TILE - 14.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(style::RADIUS))
-                    .bg(style::alpha(theme::accent(), 0.16))
-                    .child(icon(
-                        if folder { "folder" } else { "file" },
-                        px(16.),
-                        theme::accent(),
-                    )),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    // Two short lines sit close together.
-                    .line_height(gpui::relative(1.3))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(style::SMALL_TEXT + 0.5))
-                            .text_color(theme::text())
-                            .child(SharedString::from(name(path))),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(style::SMALL_TEXT - 1.))
-                            .text_color(theme::text_faint())
-                            .child(SharedString::from(kind(path))),
-                    ),
-            )
-    };
-    div()
-        .id(ElementId::from(("attachment", index)))
-        .group("attachment")
-        .relative()
-        .flex_none()
-        .cursor_pointer()
-        .hover(|style| style.opacity(0.88))
-        .child(body)
-        .on_click(move |event, window, cx| {
-            cx.stop_propagation();
-            open(event, window, cx);
-        })
-        .when_some(remove, |tile, remove| {
-            tile.child(
-                div()
-                    .id(("attachment-remove", index))
-                    .absolute()
-                    .top(px(4.))
-                    .right(px(4.))
-                    .size(px(18.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(style::surface())
-                    .border_1()
-                    .border_color(style::edge())
-                    .invisible()
-                    .group_hover("attachment", |style| style.visible())
-                    .hover(|style| style.border_color(theme::border_strong()))
-                    .child(icon("close", px(10.), theme::text_muted()))
-                    // Not a click on the tile, which would open it.
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |event, window, cx| {
-                        cx.stop_propagation();
-                        remove(event, window, cx);
-                    }),
-            )
-        })
-        .into_any_element()
 }
 
 #[cfg(test)]
@@ -468,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn what_is_sent_reads_back_as_the_same_attachments() {
+    fn mentions_at_the_start_are_told_from_the_text() {
         let dir = Scratch::new("sent");
         let cwd = dir.0.as_path();
         let attached = vec![
@@ -477,25 +254,19 @@ mod tests {
             cwd.join("src"),
             cwd.join("src/main.rs"),
         ];
-        let message = compose(&attached, "what's wrong here?\nsecond line", cwd);
-        assert_eq!(
-            message,
-            "@shot.png @\"my notes.md\" @src @src/main.rs what's wrong here?\nsecond line"
-        );
-        let (read, text) = split(&message, cwd);
+        let message = "@shot.png @\"my notes.md\" @src @src/main.rs what's wrong here?\nsecond line";
+        let (read, text) = split(message, cwd);
         assert_eq!(read, attached);
         assert_eq!(text, "what's wrong here?\nsecond line");
     }
 
     #[test]
-    fn a_message_of_only_attachments_has_no_text() {
+    fn a_message_of_only_mentions_is_titled_by_their_names() {
         let dir = Scratch::new("only");
         let cwd = dir.0.as_path();
-        let attached = vec![cwd.join("shot.png")];
-        let message = compose(&attached, "", cwd);
-        assert_eq!(message, "@shot.png");
-        assert_eq!(split(&message, cwd), (attached, ""));
-        assert_eq!(title_line(&message, cwd).as_deref(), Some("shot.png"));
+        let message = "@shot.png";
+        assert_eq!(split(message, cwd), (vec![cwd.join("shot.png")], ""));
+        assert_eq!(title_line(message, cwd).as_deref(), Some("shot.png"));
     }
 
     #[test]
@@ -528,13 +299,5 @@ mod tests {
         );
         assert_eq!(title_line("hello", cwd).as_deref(), Some("hello"));
         assert_eq!(title_line("  ", cwd), None);
-    }
-
-    #[test]
-    fn pictures_are_told_apart_by_extension() {
-        assert!(is_image(Path::new("a/Shot.PNG")));
-        assert!(is_image(Path::new("b.jpeg")));
-        assert!(!is_image(Path::new("main.rs")));
-        assert!(!is_image(Path::new("png")));
     }
 }

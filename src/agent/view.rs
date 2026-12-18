@@ -3,6 +3,7 @@
 //! folded away, each tool call on a row of its own, changes to files as
 //! cards of added and removed lines, and a box at the bottom to type in.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -25,10 +26,12 @@ use gpui::{
 use super::attachments::{self, Quote};
 use super::claude::{self, Claude};
 use super::codex::{self, Codex};
+use super::commands::{self, Command};
 use super::models::{self, Catalog, Offer, AGENTS};
 use super::process::{self, Output, Process};
 use super::remote;
 use super::style::{self, CONTENT_WIDTH};
+use super::thread_find::{ThreadFind, ROWS_PER_ENTRY};
 use super::transcript::{
     self, Answer, Ask, Entry, FileEdits, FilesSince, LineKind, Model, Thinking, TodoState, Tool,
     ToolKind, ToolStatus, Transcript, TurnEnd, Update,
@@ -36,6 +39,7 @@ use super::transcript::{
 use crate::assets::icon;
 use crate::file_search::{self, Indexed};
 use crate::file_tree::DraggedPath;
+use crate::find::{FindBar, FindEvent, Found};
 use crate::links::{self, LinkTarget};
 use crate::markdown::{self, Document};
 use crate::platform::keys;
@@ -66,9 +70,6 @@ pub fn bind_keys(cx: &mut App) {
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
-/// Rows of the selection given to each entry: an entry's Markdown blocks
-/// are rows `entry * ROWS_PER_ENTRY + block`.
-const ROWS_PER_ENTRY: usize = 10_000;
 /// Lines of a change shown before the rest is folded away.
 const DIFF_PREVIEW_LINES: usize = 10;
 /// Lines of a command's output shown while it runs.
@@ -80,6 +81,12 @@ const MENTION_HITS: usize = 8;
 /// How long the chat folder's files, listed for `@`, are trusted before
 /// they are listed again: agents add and remove files all the time.
 const FILES_LIFETIME: Duration = Duration::from_secs(30);
+/// How long to wait for a turn stopped to go back to end before asking to
+/// go back anyway, in case it ended unheard.
+const REWIND_RETRY_AFTER: Duration = Duration::from_secs(2);
+/// How many times going back is refused for a running turn, each stopped,
+/// before the person is told it couldn't be done.
+const REWIND_TRIES: usize = 5;
 
 /// One of the person's earlier messages being changed.
 struct Editing {
@@ -87,9 +94,6 @@ struct Editing {
     /// The agent's id for the message.
     message: String,
     input: Entity<TextInput>,
-    /// Files and pictures the message carries, shown as tiles above its
-    /// text.
-    attached: Vec<PathBuf>,
     /// What going back would undo in the files.
     files: Preview,
     /// Asking whether to put the files back before sending.
@@ -121,6 +125,17 @@ struct Mentioning {
     highlight: usize,
 }
 
+/// The list of commands offered while one is typed at the start of the
+/// message box.
+struct Commanding {
+    /// The `/` and the word after it, in the message box's text.
+    range: Range<usize>,
+    /// The commands that word finds, best first.
+    hits: Vec<Command>,
+    /// The command chosen with the arrow keys.
+    highlight: usize,
+}
+
 struct PendingEdit {
     entry: usize,
     message: String,
@@ -130,17 +145,8 @@ struct PendingEdit {
     /// Whether the agent has been asked yet; it is not while a turn it was
     /// told to stop is still ending.
     asked: bool,
-}
-
-/// Which message a row of attachment tiles belongs to.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TilesOf {
-    /// One already sent: its tiles open what it attached.
-    Sent,
-    /// The next, in the message box.
-    Next,
-    /// An earlier one being changed.
-    Changed,
+    /// Times it was refused because a turn was running.
+    busy: usize,
 }
 
 /// A new id for a message, in the form Claude Code expects: a random
@@ -190,8 +196,17 @@ pub struct AgentOptions {
 pub enum AgentEvent {
     TitleChanged,
     Open(LinkTarget),
+    LinkMenu(gpui::Point<gpui::Pixels>, links::MenuLink),
     /// Show a file this chat changed, with the chat's changes marked in it.
     Review { path: PathBuf, line: Option<u32> },
+    /// The agent asked for a file to be shown: shown as a click on it in
+    /// the chat would show it, but leaving the keyboard where it is, as the
+    /// person may be typing. `review` when the chat changed it.
+    Show {
+        path: PathBuf,
+        line: Option<u32>,
+        review: bool,
+    },
     /// Start a new chat beside this one on `model` of `agent`: one of the
     /// other agent's models, picked once this chat had begun, which cannot
     /// carry the conversation over.
@@ -205,16 +220,14 @@ pub enum AgentEvent {
     SignIn,
 }
 
-/// The files `message` attached, and its text after them. In a chat on
-/// another machine nothing is: what its messages name is on that machine,
-/// and a file by the same name on this one is another file, which the
-/// chat is not to show or open.
-fn attached_in<'a>(message: &'a str, cwd: &Path, here: bool) -> (Vec<PathBuf>, &'a str) {
-    if here {
-        attachments::split(message, cwd)
-    } else {
-        (Vec::new(), message)
-    }
+/// Types `words` into `input` at its cursor as words of their own: after a
+/// space, unless the cursor starts the text or a space is already there,
+/// and with a space after them.
+fn insert_words(input: &mut TextInput, words: &str, cx: &mut Context<TextInput>) {
+    let cursor = input.cursor();
+    let before = &input.text()[..cursor];
+    let gap = if before.is_empty() || before.ends_with(char::is_whitespace) { "" } else { " " };
+    input.replace_range(cursor..cursor, &format!("{gap}{words} "), cx);
 }
 
 /// Whether `address` is a page on the web or someone to write to, rather
@@ -261,9 +274,10 @@ fn says_signed_out(text: &str) -> bool {
     .any(|sign| text.contains(sign))
 }
 
-/// Whether the message box holds the command `/new`, and nothing else.
+/// Whether the message box holds the command `/new`, or the agents' own
+/// names for it, and nothing else.
 fn is_new_command(text: &str) -> bool {
-    text.trim() == "/new"
+    matches!(text.trim(), "/new" | "/clear" | "/reset")
 }
 
 /// Which of the person's messages, the rows `prompts` in order, to bring to
@@ -306,10 +320,34 @@ enum Protocol {
 }
 
 impl Protocol {
-    fn new(agent: Agent, cwd: &Path, resume: Option<String>) -> Self {
+    /// `here` says the agent runs on this machine, where the files it
+    /// names can be opened: only then is it offered Nexus's own tools.
+    fn new(agent: Agent, cwd: &Path, resume: Option<String>, here: bool) -> Self {
         match agent {
-            Agent::Claude => Protocol::Claude(Claude::new(cwd.to_path_buf())),
-            Agent::Codex => Protocol::Codex(Codex::new(cwd.to_path_buf(), resume)),
+            Agent::Claude => {
+                let mut claude = Claude::new(cwd.to_path_buf());
+                if here {
+                    claude.offer_tools();
+                }
+                Protocol::Claude(claude)
+            }
+            Agent::Codex => {
+                let mut codex = Codex::new(cwd.to_path_buf(), resume);
+                if here {
+                    codex.offer_tools();
+                }
+                Protocol::Codex(codex)
+            }
+        }
+    }
+
+    /// The commands `agent` is known to list for `/` before it says: none
+    /// for Claude Code, which says as it starts, and those of Codex's own
+    /// that it carries out.
+    fn commands(agent: Agent) -> Vec<Command> {
+        match agent {
+            Agent::Claude => Vec::new(),
+            Agent::Codex => commands::codex(),
         }
     }
 
@@ -446,6 +484,10 @@ struct Start {
 /// What a finished start produced.
 type Started = Result<Start, String>;
 
+/// Parsed replies keyed by entry, with source length, streaming state and
+/// the generation of file links used when drawing the reply.
+pub(super) type Documents = HashMap<usize, (usize, bool, usize, Rc<Document>)>;
+
 pub struct AgentView {
     pub id: usize,
     pub agent: Agent,
@@ -486,20 +528,26 @@ pub struct AgentView {
     model_button_hovered: bool,
     /// The `@` mention being typed, and the files offered for it.
     mentioning: Option<Mentioning>,
+    /// The commands the agent lists for `/`, the `/` command being typed
+    /// and those offered for it, whether Esc closed that list, and how it
+    /// is scrolled.
+    commands: Vec<Command>,
+    commanding: Option<Commanding>,
+    command_dismissed: bool,
+    command_scroll: ScrollHandle,
     /// Where the `@` of a mention whose list Esc closed is, so that typing
     /// on does not open it again.
     mention_dismissed: Option<usize>,
-    /// The files in the chat's folder that `@` offers, listed when first
-    /// wanted, and when they were.
+    /// The files in the chat's folder that `@` offers, and that a reply
+    /// may name without the folders they are in, listed when first wanted,
+    /// and when they were.
     files: Arc<Vec<Indexed>>,
+    file_names: Arc<file_search::Names>,
     files_listed: Option<Instant>,
     listing_files: bool,
     /// The transcript's own focus, for copying what is selected in it.
     focus_handle: FocusHandle,
     composer: Entity<TextInput>,
-    /// Files and pictures dropped on the page for the next message, shown
-    /// as tiles in the message box.
-    attached: Vec<PathBuf>,
     list: ListState,
     /// The app's scale the list's rows were measured at.
     scale: f32,
@@ -522,22 +570,27 @@ pub struct AgentView {
     refocus: bool,
     /// Whether the running agent has said anything yet.
     heard: bool,
-    /// Whether to ask Claude Code for its thinking, which an older version
-    /// cannot be asked for.
-    thinking_summaries: bool,
+    /// What to ask Claude Code for, less what its version turned out not
+    /// to know.
+    extras: claude::Extras,
     status: Status,
     /// Folded parts the person opened (thinking, commands, output, long
     /// changes), by entry.
     opened: HashSet<usize>,
     files_open: bool,
-    /// Replies read as Markdown, by entry, with the text they were read from.
-    documents: HashMap<usize, (usize, bool, Rc<Document>)>,
+    documents: Documents,
+    /// Counts the times the chat folder's files were listed and found
+    /// changed, which may change what a reply links to.
+    links_read: usize,
     selection: Selection,
+    find_bar: Entity<FindBar>,
+    find: Option<ThreadFind>,
     /// Options picked so far for each question still to be answered.
     picks: HashMap<String, Vec<(String, String)>>,
     _reader: Option<Task<()>>,
     _start: Option<Task<()>>,
     _retry: Option<Task<()>>,
+    _rewind_retry: Option<Task<()>>,
 }
 
 impl EventEmitter<AgentEvent> for AgentView {}
@@ -551,17 +604,25 @@ impl Focusable for AgentView {
 impl AgentView {
     pub fn new(options: AgentOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let composer = cx.new(|cx| TextInput::multiline(placeholder(options.agent), cx));
+        let return_focus = composer.focus_handle(cx);
+        let find_bar = cx.new(|cx| FindBar::new(return_focus, true, cx));
+        cx.subscribe(&find_bar, Self::on_find_event).detach();
         cx.subscribe_in(&composer, window, |this, _, event: &TextInputEvent, window, cx| {
             match event {
                 TextInputEvent::Submit => this.submit(window, cx),
                 // Esc closes the list of models first, if it is open.
                 TextInputEvent::Cancel if this.model_menu => this.close_model_menu(cx),
+                TextInputEvent::Cancel if this.find.is_some() => this.close_find(cx),
                 TextInputEvent::Cancel => this.stop(cx),
                 // The arrows step through the list of models while it is open.
                 TextInputEvent::MoveUp if this.model_menu => this.move_model_highlight(false, cx),
                 TextInputEvent::MoveDown if this.model_menu => this.move_model_highlight(true, cx),
-                // Typing `@` offers the folder's files.
-                TextInputEvent::Changed => this.update_mention(cx),
+                // Typing `@` offers the folder's files, and `/` the
+                // commands.
+                TextInputEvent::Changed => {
+                    this.update_mention(cx);
+                    this.update_command(cx);
+                }
                 _ => {}
             }
         })
@@ -572,7 +633,12 @@ impl AgentView {
             async {}
         })
         .detach();
-        let protocol = Protocol::new(options.agent, &options.cwd, options.resume.clone());
+        let protocol = Protocol::new(
+            options.agent,
+            &options.cwd,
+            options.resume.clone(),
+            options.remote.is_none(),
+        );
         // The other agent's models are asked for at once; this one's come
         // with it as it starts.
         models::ask(options.remote.as_ref(), &options.cwd, Some(options.agent), cx);
@@ -602,12 +668,16 @@ impl AgentView {
             model_button_hovered: false,
             mentioning: None,
             mention_dismissed: None,
+            commands: Protocol::commands(options.agent),
+            commanding: None,
+            command_dismissed: false,
+            command_scroll: ScrollHandle::new(),
             files: Arc::new(Vec::new()),
+            file_names: Arc::default(),
             files_listed: None,
             listing_files: false,
             focus_handle: cx.focus_handle(),
             composer,
-            attached: Vec::new(),
             list,
             scale: scale::get(),
             scrollbar,
@@ -621,16 +691,20 @@ impl AgentView {
             pending_edit: None,
             refocus: false,
             heard: false,
-            thinking_summaries: true,
+            extras: claude::Extras::ALL,
             status: Status::Idle,
             opened: HashSet::new(),
             files_open: false,
             documents: HashMap::new(),
+            links_read: 0,
             selection: Selection::default(),
+            find_bar,
+            find: None,
             picks: HashMap::new(),
             _reader: None,
             _start: None,
             _retry: None,
+            _rewind_retry: None,
         };
         this.start(options.resume, cx);
         this
@@ -642,7 +716,8 @@ impl AgentView {
         if let Some(title) = self.title.as_deref().filter(|title| !title.trim().is_empty()) {
             return title.to_string();
         }
-        // What was attached is left out, unless it is all there is.
+        // Files mentioned at the start are left out, unless they are all
+        // there is.
         let first = self.transcript.entries.iter().find_map(|entry| match entry {
             // What a chat on another machine mentions is on that machine.
             Entry::User(text) if self.remote.is_some() => {
@@ -757,10 +832,10 @@ impl AgentView {
         let cwd = self.cwd.clone();
         // History is shown only on the first start; a restart carries on.
         let wants_history = self.transcript.entries.is_empty();
-        let summaries = self.thinking_summaries;
+        let extras = self.extras;
         let started = cx.background_executor().spawn(async move {
             let remote = remote.as_ref().map(|(machine, key)| (machine, key.as_str()));
-            prepare(agent, remote, &cwd, resume.as_deref(), wants_history, summaries)
+            prepare(agent, remote, &cwd, resume.as_deref(), wants_history, extras)
         });
         self._start = Some(cx.spawn(async move |this, cx| {
             let started = started.await;
@@ -799,7 +874,7 @@ impl AgentView {
             self.signed_out = false;
             if !self.transcript.entries.is_empty() {
                 self.list.reset(self.transcript.entries.len() + 1);
-                self.transcript.take_dirty();
+                self.take_dirty();
             }
         }
         if let Some(arrival) = arrival {
@@ -892,13 +967,11 @@ impl AgentView {
                     self.process = None;
                     models::ask(self.remote.as_ref(), &self.cwd, None, cx);
                     if self.agent == Agent::Claude
-                        && self.thinking_summaries
                         && !self.heard
-                        && errors.contains(claude::THINKING_FLAG)
+                        && self.extras.drop_refused(&errors)
                     {
                         // An older Claude Code: start it again without
-                        // asking for its thinking.
-                        self.thinking_summaries = false;
+                        // asking for what it doesn't know.
                         self.unsent.splice(0..0, std::mem::take(&mut self.unheard));
                         self.restart(cx);
                         continue;
@@ -932,7 +1005,7 @@ impl AgentView {
                 }
             }
         }
-        let dirty = self.transcript.take_dirty();
+        let dirty = self.take_dirty();
         self.sync_list(dirty);
         cx.notify();
     }
@@ -958,6 +1031,10 @@ impl AgentView {
                 self.rewound(result.clone(), cx);
                 return;
             }
+            Update::RewindBusy => {
+                self.rewind_busy(cx);
+                return;
+            }
             Update::Session { id, model } => {
                 self.session_id = Some(id.clone());
                 if model.is_some() {
@@ -968,6 +1045,12 @@ impl AgentView {
             Update::Models(offered) => {
                 models::offered(self.remote.as_ref(), self.agent, offered.clone(), cx);
                 cx.notify();
+            }
+            Update::Commands(listed) => {
+                self.commands = listed.clone();
+                if self.commanding.is_some() {
+                    self.update_command(cx);
+                }
             }
             // A turn that ends well shows the agent is signed in; one that
             // ends saying it is not is offered the way to sign in.
@@ -985,6 +1068,12 @@ impl AgentView {
                 self.effort = Some(effort.clone());
                 cx.notify();
             }
+            // Only an agent on this machine is offered the tool.
+            Update::OpenFile(opening) if self.remote.is_none() => cx.emit(AgentEvent::Show {
+                path: opening.path.clone(),
+                line: opening.line,
+                review: self.transcript.changed(&opening.path),
+            }),
             Update::Title(title) => {
                 self.title = Some(title.clone());
                 cx.emit(AgentEvent::TitleChanged);
@@ -1015,6 +1104,16 @@ impl AgentView {
         if turn_ended && self.pending_edit.is_some() {
             self.go_back(cx);
         }
+    }
+
+    /// Keep the search and the list in sync, including on history load
+    /// and when an earlier message is rewritten.
+    fn take_dirty(&mut self) -> Option<usize> {
+        let dirty = self.transcript.take_dirty();
+        if let (Some(find), Some(from)) = (&mut self.find, dirty) {
+            find.changed(from);
+        }
+        dirty
     }
 
     /// Tells the list which rows changed: those from `from` on, and always
@@ -1104,12 +1203,11 @@ impl AgentView {
             }
             self.close_model_menu(cx);
         }
-        if text.is_empty() && self.attached.is_empty() {
+        if text.is_empty() {
             return;
         }
-        let message = attachments::compose(&std::mem::take(&mut self.attached), &text, &self.cwd);
         self.composer.update(cx, |composer, cx| composer.clear(cx));
-        self.send_message(message, cx);
+        self.send_message(text, cx);
         window.focus(&self.composer.focus_handle(cx));
     }
 
@@ -1140,7 +1238,7 @@ impl AgentView {
             (None, _) => self.unsent.push((text, id)),
         }
         // What was just said is shown, wherever the list was scrolled to.
-        self.transcript.take_dirty();
+        self.take_dirty();
         self.list.reset(self.transcript.entries.len() + 1);
         self.selection.clear();
         if first {
@@ -1163,9 +1261,7 @@ impl AgentView {
         ) else {
             return;
         };
-        // What it attached stays as tiles above the text.
-        let (attached, text) = attached_in(text, &self.cwd, self.remote.is_none());
-        let text = text.to_string();
+        let text = text.clone();
         let input = cx.new(|cx| {
             let mut input = TextInput::multiline("", cx);
             // ⌘Z stops at the message as it was sent.
@@ -1194,7 +1290,6 @@ impl AgentView {
             entry,
             message,
             input,
-            attached,
             files,
             asking: false,
             submitted: false,
@@ -1228,7 +1323,7 @@ impl AgentView {
         let Some(editing) = self.editing.as_mut() else {
             return;
         };
-        let empty = editing.input.read(cx).text().trim().is_empty() && editing.attached.is_empty();
+        let empty = editing.input.read(cx).text().trim().is_empty();
         if empty || editing.asking {
             return;
         }
@@ -1259,11 +1354,10 @@ impl AgentView {
             return;
         };
         let text = editing.input.read(cx).text().trim().to_string();
-        if text.is_empty() && editing.attached.is_empty() {
+        if text.is_empty() {
             self.editing = Some(editing);
             return;
         }
-        let text = attachments::compose(&editing.attached, &text, &self.cwd);
         self.refresh_entry(editing.entry);
         self.pending_edit = Some(PendingEdit {
             entry: editing.entry,
@@ -1271,6 +1365,7 @@ impl AgentView {
             text,
             revert,
             asked: false,
+            busy: 0,
         });
         self.refocus = true;
         if self.transcript.working {
@@ -1298,12 +1393,35 @@ impl AgentView {
         }
     }
 
+    /// The agent would not go back while a turn runs, as one it started by
+    /// itself: the turn is stopped, and the agent asked again once it ends,
+    /// or in a moment if its end goes unheard.
+    fn rewind_busy(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_edit.as_mut() else {
+            return;
+        };
+        pending.busy += 1;
+        if pending.busy > REWIND_TRIES {
+            let pending = self.pending_edit.take().expect("checked above");
+            self.edit_failed(pending, format!("{} kept working after being stopped", self.agent.label()), cx);
+            return;
+        }
+        pending.asked = false;
+        let interrupt = self.protocol.interrupt();
+        self.send_lines(interrupt);
+        self._rewind_retry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REWIND_RETRY_AFTER).await;
+            let _ = this.update(cx, |this, cx| this.go_back(cx));
+        }));
+    }
+
     /// The agent answered about going back: the chat is cut there and the
     /// changed message sent, or the person is told why not.
     fn rewound(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
         let Some(pending) = self.pending_edit.take() else {
             return;
         };
+        self._rewind_retry = None;
         match result {
             Ok(()) => {
                 self.cut(pending.entry);
@@ -1316,17 +1434,16 @@ impl AgentView {
     /// Says why a changed message was not sent, and keeps its text in the
     /// message box so it is not lost.
     fn edit_failed(&mut self, pending: PendingEdit, why: String, cx: &mut Context<Self>) {
+        self._rewind_retry = None;
         self.transcript.apply(Update::Notice {
             error: true,
             text: format!("Couldn't go back to that message: {why}. Your changed message is in the box below."),
         });
-        if self.composer.read(cx).text().trim().is_empty() && self.attached.is_empty() {
-            let (attached, text) = attached_in(&pending.text, &self.cwd, self.remote.is_none());
-            self.attached = attached;
-            self.composer.update(cx, |composer, cx| composer.insert(text, cx));
+        if self.composer.read(cx).text().trim().is_empty() {
+            self.composer.update(cx, |composer, cx| composer.insert(&pending.text, cx));
         }
         self.refresh_entry(pending.entry);
-        let dirty = self.transcript.take_dirty();
+        let dirty = self.take_dirty();
         self.sync_list(dirty);
         cx.notify();
     }
@@ -1334,7 +1451,7 @@ impl AgentView {
     /// Drops the entry at `entry` and everything after it.
     fn cut(&mut self, entry: usize) {
         self.transcript.cut(entry);
-        self.transcript.take_dirty();
+        self.take_dirty();
         self.opened.retain(|at| *at < entry);
         self.documents.retain(|at, _| *at < entry);
         self.picks.clear();
@@ -1361,7 +1478,7 @@ impl AgentView {
     /// Starts the agent again, carrying on with the same chat.
     fn restart(&mut self, cx: &mut Context<Self>) {
         let resume = self.session_id.clone();
-        self.protocol = Protocol::new(self.agent, &self.cwd, resume.clone());
+        self.protocol = Protocol::new(self.agent, &self.cwd, resume.clone(), self.remote.is_none());
         // What has been said is shown already.
         if !self.transcript.entries.is_empty() {
             self.protocol.skip_history();
@@ -1372,7 +1489,7 @@ impl AgentView {
     /// Adds a line of Nexus's own to the conversation.
     fn note(&mut self, error: bool, text: String, cx: &mut Context<Self>) {
         self.transcript.apply(Update::Notice { error, text });
-        let dirty = self.transcript.take_dirty();
+        let dirty = self.take_dirty();
         self.sync_list(dirty);
         cx.notify();
     }
@@ -1401,12 +1518,13 @@ impl AgentView {
         self._reader = None;
         self._start = None;
         self._retry = None;
+        self._rewind_retry = None;
         self.session_id = None;
         self.usage = None;
         self.heard = false;
         self.unheard.clear();
         self.cwd = remote::folder_named(folder, &self.cwd);
-        self.protocol = Protocol::new(self.agent, &self.cwd, None);
+        self.protocol = Protocol::new(self.agent, &self.cwd, None, self.remote.is_none());
         self.start(None, cx);
         cx.emit(AgentEvent::TitleChanged);
     }
@@ -1516,7 +1634,7 @@ impl AgentView {
                 error: false,
                 text: format!("Switched to {}", model.name),
             });
-            let dirty = self.transcript.take_dirty();
+            let dirty = self.take_dirty();
             self.sync_list(dirty);
         }
         cx.notify();
@@ -1531,6 +1649,7 @@ impl AgentView {
         self._reader = None;
         self._start = None;
         self._retry = None;
+        self._rewind_retry = None;
         self.agent = agent;
         self.session_id = None;
         self.usage = None;
@@ -1540,15 +1659,20 @@ impl AgentView {
         self.model = Some(model.resolved);
         self.heard = false;
         self.unheard.clear();
-        self.thinking_summaries = true;
+        self.extras = claude::Extras::ALL;
         // Nothing has been said; anything shown was about the other agent.
         self.transcript = Transcript::default();
+        if let Some(find) = &mut self.find {
+            find.changed(0);
+        }
         self.documents.clear();
         self.opened.clear();
         self.selection.clear();
         self.list.reset(1);
         self.scrollbar.rows_changed();
-        self.protocol = Protocol::new(agent, &self.cwd, None);
+        self.protocol = Protocol::new(agent, &self.cwd, None, self.remote.is_none());
+        self.commands = Protocol::commands(agent);
+        self.commanding = None;
         self.composer
             .update(cx, |composer, cx| composer.set_placeholder(placeholder(agent), cx));
         self.start(None, cx);
@@ -1573,7 +1697,7 @@ impl AgentView {
                     error: true,
                     text: format!("No model is called \u{201c}{name}\u{201d}. Pick one from the list."),
                 });
-                let dirty = self.transcript.take_dirty();
+                let dirty = self.take_dirty();
                 self.sync_list(dirty);
                 self.open_model_menu(cx);
             }
@@ -1712,7 +1836,7 @@ impl AgentView {
             }
         }
         self.transcript.apply(Update::Answered { request, label });
-        let dirty = self.transcript.take_dirty();
+        let dirty = self.take_dirty();
         self.sync_list(dirty);
         cx.notify();
     }
@@ -1808,9 +1932,82 @@ impl AgentView {
         }
     }
 
+    // ---- find -------------------------------------------------------------
+
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model_menu = false;
+        self.refocus = false;
+        let seed = self.selected_text().filter(|s| !s.trim().is_empty() && !s.contains('\n'));
+        self.find_bar.update(cx, |bar, cx| {
+            if let Some(seed) = seed {
+                bar.set_query(&seed, cx);
+            }
+            bar.focus(window, cx);
+        });
+        self.find.get_or_insert_with(ThreadFind::default);
+        self.set_find_query(cx);
+    }
+
+    fn on_find_event(&mut self, _: Entity<FindBar>, event: &FindEvent, cx: &mut Context<Self>) {
+        match event {
+            FindEvent::Changed => self.set_find_query(cx),
+            FindEvent::Next => self.find_step(true, cx),
+            FindEvent::Previous => self.find_step(false, cx),
+            FindEvent::Dismissed => self.close_find(cx),
+            FindEvent::Replace | FindEvent::ReplaceAll => {}
+        }
+    }
+
+    fn close_find(&mut self, cx: &mut Context<Self>) {
+        self.find = None;
+        cx.notify();
+    }
+
+    fn set_find_query(&mut self, cx: &mut Context<Self>) {
+        if let Some(find) = &mut self.find {
+            find.set_query(self.find_bar.read(cx).matcher(cx));
+            cx.notify();
+        }
+    }
+
+    pub fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.sync_find(Some(forward), cx);
+    }
+
+    fn sync_find(&mut self, step: Option<bool>, cx: &mut Context<Self>) {
+        let Some(find) = &mut self.find else { return };
+        let folder = self.remote.is_none().then_some(self.cwd.as_path());
+        let editing = self.editing.as_ref().map(|edit| edit.entry);
+        let changed = find.sync(&self.transcript.entries, &self.documents, folder, editing);
+        if let Some(forward) = step {
+            find.step(forward);
+            cx.notify();
+        }
+        if changed || step.is_some() {
+            let found = find.found();
+            self.find_bar.update(cx, |bar, cx| {
+                bar.set_results(found.current, found.matches.len(), cx);
+            });
+        }
+    }
+
+    fn found(&self) -> Found<'_> {
+        self.find.as_ref().map(ThreadFind::found).unwrap_or_default()
+    }
+
     // ---- selecting and copying ---------------------------------------------
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::platform::context_click(event) {
+            if let Some(link) = self.selection.link_at(event.position).and_then(|address| {
+                links::MenuLink::markdown(&address, &self.cwd, self.remote.is_some())
+            }) {
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.emit(AgentEvent::LinkMenu(event.position, link));
+            }
+            return;
+        }
         self.selection
             .press(event.position, event.click_count, event.modifiers.shift);
         if self.selection.range().is_some() {
@@ -1873,15 +2070,14 @@ impl AgentView {
             };
             let local = within(selected.start, Place::default())..within(selected.end, Place::END);
             let text = match &self.transcript.entries[index] {
-                // The text shown, after the tiles for what it attached.
-                Entry::User(text) => {
-                    let (_, text) = attached_in(text, &self.cwd, self.remote.is_none());
+                Entry::User(text) | Entry::Notice { text, .. }
+                | Entry::TurnEnd(TurnEnd { error: Some(text), .. }) => {
                     selection::part(&selected, base, 0, text).map(|part| text[part.range].to_string())
                 }
-                Entry::Text(_) => self
+                Entry::Text(_) | Entry::Tool(Tool { kind: ToolKind::Plan, .. }) => self
                     .documents
                     .get(&index)
-                    .map(|(_, _, document)| document.text_between(&local)),
+                    .map(|(.., document)| document.text_between(&local)),
                 _ => None,
             };
             if let Some(text) = text.filter(|text| !text.is_empty()) {
@@ -1908,27 +2104,29 @@ impl AgentView {
 
     // ---- dropping files ------------------------------------------------------
 
-    /// Attaches a dropped file or picture to the message being written: an
-    /// earlier one being changed, if one is open, or else the next.
-    fn attach(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        // The agent reads what is attached from its own machine's disk.
+    /// Puts the `@` mention of each file or picture dropped on the page in
+    /// the message being written, where its cursor is, as if typed: in an
+    /// earlier message being changed, if one is open, or else the next.
+    fn drop_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        // The agent reads what is mentioned from its own machine's disk.
         if let Some(machine) = self.machine() {
-            let text = format!("A file on this machine can't be attached to a chat on {machine}.");
+            let text = format!("A file on this machine can't be mentioned in a chat on {machine}.");
             return self.note(true, text, cx);
         }
-        if let Some(editing) = self.editing.as_mut() {
-            if !editing.attached.iter().any(|attached| attached == path) {
-                editing.attached.push(path.to_path_buf());
-            }
-            let (entry, input) = (editing.entry, editing.input.clone());
-            self.refresh_entry(entry);
-            window.focus(&input.focus_handle(cx));
-        } else {
-            if !self.attached.iter().any(|attached| attached == path) {
-                self.attached.push(path.to_path_buf());
-            }
-            window.focus(&self.composer.focus_handle(cx));
-        }
+        let mentions = paths
+            .iter()
+            .map(|path| attachments::mention(path, &self.cwd))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let input = match &self.editing {
+            Some(editing) => editing.input.clone(),
+            None => self.composer.clone(),
+        };
+        input.update(cx, |input, cx| insert_words(input, &mentions, cx));
+        window.focus(&input.focus_handle(cx));
         cx.notify();
     }
 
@@ -1938,7 +2136,7 @@ impl AgentView {
     pub fn add_quote(&mut self, quote: &Quote, window: &mut Window, cx: &mut Context<Self>) {
         if quote.text.is_none() {
             if let Some(machine) = self.machine() {
-                let text = format!("A file on this machine can't be attached to a chat on {machine}.");
+                let text = format!("A file on this machine can't be mentioned in a chat on {machine}.");
                 return self.note(true, text, cx);
             }
         }
@@ -1947,16 +2145,13 @@ impl AgentView {
             return;
         }
         self.composer.update(cx, |composer, cx| {
+            if quote.text.is_none() {
+                return insert_words(composer, &written, cx);
+            }
             let cursor = composer.cursor();
             let before = &composer.text()[..cursor];
-            let text = if quote.text.is_some() {
-                let gap = if before.is_empty() || before.ends_with('\n') { "" } else { "\n" };
-                format!("{gap}{written}\n")
-            } else {
-                let gap = if before.is_empty() || before.ends_with(char::is_whitespace) { "" } else { " " };
-                format!("{gap}{written} ")
-            };
-            composer.replace_range(cursor..cursor, &text, cx);
+            let gap = if before.is_empty() || before.ends_with('\n') { "" } else { "\n" };
+            composer.replace_range(cursor..cursor, &format!("{gap}{written}\n"), cx);
         });
         window.focus(&self.composer.focus_handle(cx));
         cx.notify();
@@ -2012,13 +2207,24 @@ impl AgentView {
         self.listing_files = true;
         let root = self.cwd.clone();
         cx.spawn(async move |this, cx| {
-            let files = cx
-                .background_spawn(async move { file_search::list_files(&root) })
+            let (files, names) = cx
+                .background_spawn(async move {
+                    let files = file_search::list_files(&root);
+                    let names = file_search::Names::new(&files);
+                    (files, names)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.listing_files = false;
                 this.files_listed = Some(Instant::now());
+                // Replies are linked again, as a file they name may now be
+                // found, or be gone.
+                if *this.files != files {
+                    this.links_read += 1;
+                    cx.notify();
+                }
                 this.files = Arc::new(files);
+                this.file_names = Arc::new(names);
                 if this.mentioning.is_some() {
                     this.update_mention(cx);
                 }
@@ -2076,67 +2282,141 @@ impl AgentView {
         }
     }
 
-    /// Takes the attachment at `index` off the next message, or off the
-    /// earlier one being changed.
-    fn detach(&mut self, of: TilesOf, index: usize, cx: &mut Context<Self>) {
-        match of {
-            TilesOf::Sent => return,
-            TilesOf::Next => {
-                if index < self.attached.len() {
-                    self.attached.remove(index);
-                }
+    // ---- `/` commands -------------------------------------------------------
+
+    /// Opens, narrows or closes the list of commands as one is typed at the
+    /// start of the message box.
+    fn update_command(&mut self, cx: &mut Context<Self>) {
+        let typed = {
+            let composer = self.composer.read(cx);
+            commands::typed(composer.text(), composer.cursor())
+                .map(|range| (range.clone(), composer.text()[range.start + 1..range.end].to_string()))
+        };
+        let Some((range, query)) = typed else {
+            self.command_dismissed = false;
+            if self.commanding.take().is_some() {
+                cx.notify();
             }
-            TilesOf::Changed => {
-                if let Some(editing) = self.editing.as_mut().filter(|e| index < e.attached.len()) {
-                    editing.attached.remove(index);
-                    let entry = editing.entry;
-                    self.refresh_entry(entry);
-                }
-            }
+            return;
+        };
+        if self.command_dismissed {
+            return;
+        }
+        self.close_model_menu(cx);
+        let offered = commands::offered(&self.commands, self.agent, self.machine());
+        let hits: Vec<Command> = commands::matching(&offered, &query)
+            .into_iter()
+            .map(|index| offered[index].clone())
+            .collect();
+        // The one chosen stays chosen while it is still found.
+        let highlight = self
+            .commanding
+            .as_ref()
+            .and_then(|commanding| commanding.hits.get(commanding.highlight))
+            .and_then(|chosen| hits.iter().position(|command| command.name == chosen.name))
+            .unwrap_or(0);
+        self.command_scroll.scroll_to_item(highlight);
+        self.commanding = Some(Commanding {
+            range,
+            hits,
+            highlight,
+        });
+        cx.notify();
+    }
+
+    /// The list of commands, while the command is still where the cursor
+    /// is.
+    fn command_menu(&self, cx: &App) -> Option<&Commanding> {
+        let commanding = self.commanding.as_ref()?;
+        let composer = self.composer.read(cx);
+        let here = commands::typed(composer.text(), composer.cursor());
+        (here.as_ref() == Some(&commanding.range)).then_some(commanding)
+    }
+
+    fn move_command_highlight(&mut self, down: bool, cx: &mut Context<Self>) {
+        let Some(commanding) = self.commanding.as_mut() else {
+            return;
+        };
+        let count = commanding.hits.len();
+        if count == 0 {
+            return;
+        }
+        commanding.highlight = if down {
+            (commanding.highlight + 1) % count
+        } else {
+            (commanding.highlight + count - 1) % count
+        };
+        self.command_scroll.scroll_to_item(commanding.highlight);
+        cx.notify();
+    }
+
+    /// Puts the command at `index` in the list in place of what was typed
+    /// for it, and with `run`, runs it, with anything already typed after
+    /// it, unless it needs something typed after it first. Otherwise it
+    /// waits, followed by a space, for what is typed after it.
+    fn pick_command(&mut self, index: usize, run: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(commanding) = self.commanding.take() else {
+            return;
+        };
+        let Some(command) = commanding.hits.get(index) else {
+            return;
+        };
+        let run = run && !command.needs_argument();
+        let name = format!("/{}", command.name);
+        self.composer.update(cx, |composer, cx| {
+            let spaced = composer.text()[commanding.range.end..].starts_with(char::is_whitespace);
+            let written = if run || spaced { name } else { format!("{name} ") };
+            composer.replace_range(commanding.range, &written, cx);
+        });
+        window.focus(&self.composer.focus_handle(cx));
+        if run {
+            self.submit(window, cx);
         }
         cx.notify();
     }
 
-    /// Tiles for `paths`: a click opens one in the file viewer, and in a
-    /// message being written its × takes it off.
-    fn render_attachments(
-        &self,
-        id: impl Into<gpui::ElementId>,
-        paths: &[PathBuf],
-        of: TilesOf,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let chat = cx.entity().downgrade();
-        let open = |index: usize| -> attachments::Handler {
-            let chat = chat.clone();
-            let path = paths[index].clone();
-            Box::new(move |_, _, cx| {
-                let path = path.clone();
-                chat.update(cx, |this, cx| this.open_path(path, None, cx)).ok();
-            })
+    /// Return or Tab with the list of commands open picks the one chosen,
+    /// and goes no further: Return runs it, and Tab writes it out to type
+    /// more after. With nothing found, they do what they always do.
+    fn pick_highlighted_command(&mut self, run: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(highlight) = self
+            .command_menu(cx)
+            .filter(|commanding| !commanding.hits.is_empty())
+            .map(|commanding| commanding.highlight)
+        else {
+            return false;
         };
-        let remove = |index: usize| -> attachments::Handler {
-            let chat = chat.clone();
-            Box::new(move |_, _, cx| {
-                chat.update(cx, |this, cx| this.detach(of, index, cx)).ok();
-            })
-        };
-        // Sent pictures are big enough to make out, and stay that size while
-        // the message is changed.
-        let place = match of {
-            TilesOf::Next => attachments::Place::Composer,
-            TilesOf::Sent | TilesOf::Changed => attachments::Place::Message,
-        };
-        let remove: Option<&dyn Fn(usize) -> attachments::Handler> = (of != TilesOf::Sent).then_some(&remove);
-        attachments::tiles(id, paths, place, open, remove)
+        self.pick_command(highlight, run, window, cx);
+        cx.stop_propagation();
+        true
     }
+
+    /// Esc closes the list; it stays closed until the message no longer
+    /// starts with a command.
+    fn dismiss_command(&mut self, cx: &mut Context<Self>) {
+        if self.commanding.take().is_some() {
+            self.command_dismissed = true;
+            cx.notify();
+        }
+    }
+
 
     // ---- drawing ---------------------------------------------------------------
 
-    /// The Markdown of entry `index`, read again only when its text changed.
-    fn document(&mut self, index: usize, text: &str, streaming: bool) -> Rc<Document> {
-        if let Some((length, was_streaming, document)) = self.documents.get(&index) {
-            if *length == text.len() && *was_streaming == streaming {
+    /// The Markdown of entry `index`, read again only when its text, or
+    /// what it may link to, changed.
+    fn document(
+        &mut self,
+        index: usize,
+        text: &str,
+        streaming: bool,
+        cx: &mut Context<Self>,
+    ) -> Rc<Document> {
+        if let Some((length, was_streaming, links_read, document)) = self.documents.get(&index) {
+            if *length == text.len()
+                && *was_streaming == streaming
+                && (streaming || *links_read == self.links_read)
+            {
                 return document.clone();
             }
         }
@@ -2146,34 +2426,71 @@ impl AgentView {
             markdown::parse(text, &|_, _| Vec::new())
         } else {
             let mut document = markdown::parse(text, &crate::file_view::highlight_code);
-            self.add_links(&mut document);
+            self.add_links(&mut document, cx);
             document
         };
         let document = Rc::new(document);
-        self.documents
-            .insert(index, (text.len(), streaming, document.clone()));
+        self.documents.insert(
+            index,
+            (text.len(), streaming, self.links_read, document.clone()),
+        );
         document
     }
 
     /// Makes the files and web addresses a reply names, as plain text or
     /// code, into links.
-    fn add_links(&self, document: &mut Document) {
+    fn add_links(&mut self, document: &mut Document, cx: &mut Context<Self>) {
         let bases = [self.cwd.clone()];
         // A file a chat on another machine names is not on this disk.
         let remote = self.remote.is_some();
         let probe = |path: &Path| if remote { None } else { links::fs_probe(path) };
+        // A file named without all the folders it is in, as `main.rs`, is
+        // looked for among the chat folder's files; of several that end
+        // alike, the one beside a file named before it.
+        let named_in: RefCell<Vec<PathBuf>> = RefCell::default();
+        let missed = Cell::new(false);
+        let elsewhere = |tail: &str| {
+            if remote {
+                return None;
+            }
+            let found = self.file_names.find(&self.files, tail, &named_in.borrow());
+            missed.set(missed.get() || found.is_none());
+            found.map(|index| self.files[index].path.clone())
+        };
         markdown::add_links(document, &|text, code| {
-            links::find_links(text, code, &bases, &probe)
+            let found = links::find_links(text, code, &bases, &probe, &elsewhere);
+            named_in.borrow_mut().extend(found.iter().filter_map(|(_, target)| match target {
+                LinkTarget::File {
+                    path,
+                    is_dir: false,
+                    ..
+                } => path.parent().map(Path::to_path_buf),
+                _ => None,
+            }));
+            found
                 .into_iter()
                 .map(|(range, target)| {
                     let address = match target {
                         LinkTarget::Url(url) => url,
+                        // Keep a viewer's query and fragment separate from its filename.
+                        LinkTarget::File { .. } if text[range.clone()].starts_with("file://") => {
+                            text[range.clone()].to_owned()
+                        }
                         LinkTarget::File { path, line, .. } => markdown::address(&path, line),
                     };
                     (range, address.into())
                 })
                 .collect()
         });
+        // The files are listed the first time, and again if a name was not
+        // found in a list that may be out of date; the replies are linked
+        // again once they are.
+        let stale = self
+            .files_listed
+            .is_none_or(|at| at.elapsed() > FILES_LIFETIME);
+        if !remote && (self.files_listed.is_none() || missed.get() && stale) {
+            self.list_files(cx);
+        }
     }
 
     fn render_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -2183,7 +2500,7 @@ impl AgentView {
         let body = match entry {
             Entry::User(text) => self.render_user(index, &text, cx),
             Entry::Text(text) => {
-                let document = self.document(index, &text.text, text.streaming);
+                let document = self.document(index, &text.text, text.streaming, cx);
                 div()
                     .w_full()
                     .pt(px(10.))
@@ -2197,6 +2514,7 @@ impl AgentView {
                         // that machine's disk, not this one's.
                         self.remote.is_none(),
                         &self.selection,
+                        self.found(),
                         index * ROWS_PER_ENTRY,
                     ))
                     .into_any_element()
@@ -2204,10 +2522,24 @@ impl AgentView {
             Entry::Thinking(thinking) => self.render_thinking(index, &thinking, cx),
             Entry::Tool(tool) => self.render_tool(index, &tool, cx),
             Entry::Ask(ask) => self.render_ask(index, &ask, cx),
-            Entry::Notice { error, text } => render_notice(error, &text),
+            Entry::Notice { error, text } => render_notice(error, self.message_text(index, &text)),
+            Entry::TurnEnd(TurnEnd { error: Some(error), .. }) => {
+                render_notice(true, self.message_text(index, &error))
+            }
             Entry::TurnEnd(end) => render_turn_end(&end),
         };
         centered(body)
+    }
+
+    fn message_text(&self, index: usize, text: &str) -> selection::Selectable {
+        let row = index * ROWS_PER_ENTRY;
+        let text: SharedString = text.to_string().into();
+        let marks = self.found().highlights(row, 0, &text);
+        let mut styled = StyledText::new(text.clone());
+        if !marks.is_empty() {
+            styled = styled.with_highlights(marks);
+        }
+        self.selection.text(row, 0, text, styled)
     }
 
     fn render_user(&self, index: usize, text: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -2216,16 +2548,6 @@ impl AgentView {
         }
         let editable = self.can_edit(index);
         let going_back = self.pending_edit.as_ref().is_some_and(|pending| pending.entry == index);
-        // What it attached shows as tiles, above the rest of the text.
-        let (attached, text) = attached_in(text, &self.cwd, self.remote.is_none());
-        let tiles = (!attached.is_empty()).then(|| {
-            div()
-                .when(!text.is_empty(), |row| row.pb(px(8.)))
-                .child(self.render_attachments(("sent-attachments", index), &attached, TilesOf::Sent, cx))
-        });
-        let text: SharedString = text.to_string().into();
-        let styled = StyledText::new(text.clone());
-        let shows_text = !text.is_empty() || tiles.is_none();
         div()
             .w_full()
             .pt(px(if index == 0 { 18. } else { 22. }))
@@ -2246,10 +2568,7 @@ impl AgentView {
                     .text_color(theme::text())
                     .when(going_back, |bubble| bubble.opacity(0.55))
                     .child(style::brushed_all(style::RADIUS - 1.))
-                    .children(tiles)
-                    .when(shows_text, |bubble| {
-                        bubble.child(self.selection.text(index * ROWS_PER_ENTRY, 0, text, styled))
-                    })
+                    .child(self.message_text(index, text))
                     .when(editable, |bubble| {
                         bubble
                             .hover(|style| style.border_color(theme::border_strong()))
@@ -2355,14 +2674,6 @@ impl AgentView {
                     .border_color(style::mix(style::edge(), theme::accent(), 0.5))
                     .text_color(theme::text())
                     .child(style::brushed_all(style::RADIUS - 1.))
-                    .when(!editing.attached.is_empty(), |field| {
-                        field.child(div().pb(px(8.)).child(self.render_attachments(
-                            ("changed-attachments", index),
-                            &editing.attached,
-                            TilesOf::Changed,
-                            cx,
-                        )))
-                    })
                     .child(editing.input.clone()),
             )
             .child(below)
@@ -2442,7 +2753,7 @@ impl AgentView {
             ToolKind::Command if self.is_open(index) => self.render_command(index, tool, cx),
             ToolKind::Command => self.render_command_line(index, tool, cx),
             ToolKind::Todo => render_todos(tool),
-            ToolKind::Plan if !tool.output.trim().is_empty() => self.render_plan(index, tool),
+            ToolKind::Plan if !tool.output.trim().is_empty() => self.render_plan(index, tool, cx),
             _ => self.render_tool_row(index, tool, cx),
         }
     }
@@ -2553,7 +2864,13 @@ impl AgentView {
             DIFF_PREVIEW_LINES
         };
         let (name, folder) = split_path(&tool.subject);
-        let path = tool.path.clone();
+        // A click on the card opens the file it changed, at the line
+        // clicked; a file by that name here is not the one on the other
+        // machine, and one deleted cannot be opened.
+        let openable = tool
+            .path
+            .clone()
+            .filter(|path| self.remote.is_none() && path.is_file());
         let number_width = diff
             .lines
             .iter()
@@ -2567,7 +2884,8 @@ impl AgentView {
             + 10.;
         let lines: Vec<AnyElement> = diff.lines[..shown]
             .iter()
-            .map(|line| {
+            .enumerate()
+            .map(|(row, line)| {
                 let (background, mark, color) = match line.kind {
                     LineKind::Added => (Some(style::added_bg()), "+", theme::green()),
                     LineKind::Removed => (Some(style::removed_bg()), "−", theme::red()),
@@ -2576,6 +2894,7 @@ impl AgentView {
                 };
                 if line.kind == LineKind::Gap {
                     return div()
+                        .id(("change-line", row))
                         .h(px(16.))
                         .w_full()
                         .flex()
@@ -2583,6 +2902,11 @@ impl AgentView {
                         .pl(px(number_width + 22.))
                         .text_color(theme::text_faint())
                         .child("⋯")
+                        .when_some(openable.clone(), |gap, path| {
+                            gap.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_path(path.clone(), None, cx)
+                            }))
+                        })
                         .into_any_element();
                 }
                 let number: SharedString = line
@@ -2590,11 +2914,18 @@ impl AgentView {
                     .map(|number| number.to_string())
                     .unwrap_or_default()
                     .into();
+                let at = line_in_new_file(&diff.lines, row);
                 div()
+                    .id(("change-line", row))
                     .w_full()
                     .min_h(px(18.))
                     .flex()
                     .when_some(background, |row, background| row.bg(background))
+                    .when_some(openable.clone(), |row, path| {
+                        row.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_path(path.clone(), at, cx)
+                        }))
+                    })
                     .child(
                         div()
                             .flex_none()
@@ -2634,6 +2965,7 @@ impl AgentView {
         };
         let header = div()
             .id(("change-header", index))
+            .group("change-header")
             .relative()
             .h(px(30.))
             .px(px(10.))
@@ -2652,6 +2984,9 @@ impl AgentView {
                     .flex_none()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text())
+                    .when(openable.is_some(), |name| {
+                        name.group_hover("change-header", |style| style.text_color(theme::accent()))
+                    })
                     .child(SharedString::from(name)),
             )
             .child(
@@ -2674,23 +3009,27 @@ impl AgentView {
             .when(tool.status == ToolStatus::Failed, |header| {
                 header.child(icon("circle-alert", px(12.), theme::red()))
             })
-            .when_some(path.filter(|path| self.remote.is_none() && path.is_file()), |header, path| {
-                header.child(
-                    div()
-                        .id(("change-open", index))
-                        .size(px(22.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(5.))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme::bg_hover()))
-                        .child(icon("external", px(12.), theme::text_muted()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.open_path(path.clone(), None, cx)
-                        })),
-                )
+            .when_some(openable.clone(), |header, path| {
+                let open = path.clone();
+                header
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_path(open.clone(), None, cx)))
+                    .child(
+                        div()
+                            .id(("change-open", index))
+                            .size(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::bg_hover()))
+                            .child(icon("external", px(12.), theme::text_muted()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_path(path.clone(), None, cx)
+                            })),
+                    )
             });
         let more = diff.lines.len().saturating_sub(shown);
         card(("change", index))
@@ -2900,8 +3239,8 @@ impl AgentView {
             .into_any_element()
     }
 
-    fn render_plan(&mut self, index: usize, tool: &Tool) -> AnyElement {
-        let document = self.document(index, &tool.output, false);
+    fn render_plan(&mut self, index: usize, tool: &Tool, cx: &mut Context<Self>) -> AnyElement {
+        let document = self.document(index, &tool.output, false, cx);
         card(("plan", index))
             .child(
                 div()
@@ -2934,6 +3273,7 @@ impl AgentView {
                         // that machine's disk, not this one's.
                         self.remote.is_none(),
                         &self.selection,
+                        self.found(),
                         index * ROWS_PER_ENTRY,
                     )),
             )
@@ -3403,7 +3743,10 @@ impl AgentView {
         let working = self.transcript.working;
         let picker = self.render_model_picker(window, cx);
         let menu = self.model_menu.then(|| self.render_model_menu(window, cx));
-        let mention_menu = (focused && !self.model_menu)
+        let command_menu = (focused && !self.model_menu)
+            .then(|| self.render_command_menu(window, cx))
+            .flatten();
+        let mention_menu = (focused && !self.model_menu && command_menu.is_none())
             .then(|| self.render_mention_menu(cx))
             .flatten();
         let controls = usize::from(working) + usize::from(self.usage.is_some());
@@ -3426,49 +3769,46 @@ impl AgentView {
                         style::edge()
                     })
                     .child(style::brushed_all(style::COMPOSER_RADIUS - 1.))
-                    // Backspace in an empty box takes off the last thing
-                    // attached, as in a chat app.
-                    .capture_action(cx.listener(|this, _: &text_input::Backspace, _, cx| {
-                        if !this.attached.is_empty() && this.composer.read(cx).text().is_empty() {
-                            let last = this.attached.len() - 1;
-                            this.detach(TilesOf::Next, last, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-                    // While the list of files for an `@` is open, the arrows
-                    // go through it, Return or Tab picks, and Esc closes it.
+                    // While the list of commands for a `/`, or of files for
+                    // an `@`, is open, the arrows go through it, Return or Tab
+                    // picks, and Esc closes it.
                     .capture_action(cx.listener(|this, _: &text_input::MoveUp, _, cx| {
-                        if this.mention_menu(cx).is_some() {
+                        if this.command_menu(cx).is_some() {
+                            this.move_command_highlight(false, cx);
+                            cx.stop_propagation();
+                        } else if this.mention_menu(cx).is_some() {
                             this.move_mention_highlight(false, cx);
                             cx.stop_propagation();
                         }
                     }))
                     .capture_action(cx.listener(|this, _: &text_input::MoveDown, _, cx| {
-                        if this.mention_menu(cx).is_some() {
+                        if this.command_menu(cx).is_some() {
+                            this.move_command_highlight(true, cx);
+                            cx.stop_propagation();
+                        } else if this.mention_menu(cx).is_some() {
                             this.move_mention_highlight(true, cx);
                             cx.stop_propagation();
                         }
                     }))
                     .capture_action(cx.listener(|this, _: &text_input::Submit, window, cx| {
-                        this.pick_highlighted_mention(window, cx);
+                        if !this.pick_highlighted_command(true, window, cx) {
+                            this.pick_highlighted_mention(window, cx);
+                        }
                     }))
                     .capture_action(cx.listener(|this, _: &text_input::Indent, window, cx| {
-                        this.pick_highlighted_mention(window, cx);
+                        if !this.pick_highlighted_command(false, window, cx) {
+                            this.pick_highlighted_mention(window, cx);
+                        }
                     }))
                     .capture_action(cx.listener(|this, _: &text_input::Cancel, _, cx| {
-                        if this.mention_menu(cx).is_some() {
+                        if this.command_menu(cx).is_some() {
+                            this.dismiss_command(cx);
+                            cx.stop_propagation();
+                        } else if this.mention_menu(cx).is_some() {
                             this.dismiss_mention(cx);
                             cx.stop_propagation();
                         }
                     }))
-                    .when(!self.attached.is_empty(), |field| {
-                        field.child(div().px(px(10.)).pt(px(10.)).child(self.render_attachments(
-                            "next-attachments",
-                            &self.attached,
-                            TilesOf::Next,
-                            cx,
-                        )))
-                    })
                     .child(
                         div()
                             .px(px(12.))
@@ -3496,6 +3836,7 @@ impl AgentView {
                         )
                     })
                     .children(menu)
+                    .children(command_menu)
                     .children(mention_menu),
             )
             .into_any_element()
@@ -3513,6 +3854,138 @@ impl AgentView {
         };
         self.pick_mention(highlight, window, cx);
         cx.stop_propagation();
+    }
+
+    /// The commands offered for the `/` command being typed, opening
+    /// upwards from above the message box at its left edge: each one's
+    /// name, its other names, and what it does.
+    fn render_command_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let commanding = self.command_menu(cx)?;
+        let hint = |text: String| {
+            div()
+                .px(px(8.))
+                .py(px(5.))
+                .text_color(theme::text_faint())
+                .child(text)
+                .into_any_element()
+        };
+        let mut rows: Vec<AnyElement> = commanding
+            .hits
+            .iter()
+            .enumerate()
+            .map(|(index, command)| {
+                let name = SharedString::from(format!("/{}", command.name));
+                let aliases = (!command.aliases.is_empty())
+                    .then(|| SharedString::from(format!("({})", command.aliases.join(", "))));
+                // One line each: the rest of a long one is cut off.
+                let description = command.description.lines().next().unwrap_or_default().to_string();
+                div()
+                    .id(("command", index))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(index == commanding.highlight, |row| row.bg(theme::bg_active()))
+                    .hover(|style| style.bg(theme::bg_active()))
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(div().flex_none().child(name))
+                            .children(aliases.map(|aliases| {
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_color(theme::text_faint())
+                                    .child(aliases)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(theme::text_muted())
+                            .child(SharedString::from(description)),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.pick_command(index, true, window, cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        if commanding.hits.is_empty() {
+            rows.push(hint("No command matches".into()));
+        }
+        // Claude Code lists its commands once it has started.
+        if self.agent == Agent::Claude && self.commands.is_empty() && !matches!(self.state, State::Exited(_)) {
+            rows.push(hint("Claude Code's commands are on their way\u{2026}".into()));
+        }
+        let max_height = (window.viewport_size().height - px(160.)).clamp(px(120.), px(340.));
+        Some(
+            div()
+                .absolute()
+                .bottom(relative(1.))
+                .left_0()
+                .child(
+                    deferred(
+                        anchored()
+                            .anchor(Corner::BottomLeft)
+                            .offset(point(px(0.), px(-6.)))
+                            .snap_to_window_with_margin(px(8.))
+                            .child(
+                                div()
+                                    .occlude()
+                                    .w(px(560.))
+                                    .max_h(max_height)
+                                    .flex()
+                                    .flex_col()
+                                    .bg(theme::bg_sidebar())
+                                    .border_1()
+                                    .border_color(theme::border_strong())
+                                    .rounded(px(8.))
+                                    .shadow_lg()
+                                    .font_family(theme::UI_FONT)
+                                    .text_size(theme::ui_text_size())
+                                    .line_height(relative(1.3))
+                                    .text_color(theme::text())
+                                    // A press in the list keeps the cursor in
+                                    // the message box.
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_command(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .id("command-menu")
+                                            .flex_shrink()
+                                            .min_h_0()
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.command_scroll)
+                                            .p(px(4.))
+                                            .flex()
+                                            .flex_col()
+                                            .children(rows),
+                                    ),
+                            ),
+                    )
+                    .with_priority(1),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The files offered for the `@` mention being typed, opening upwards
@@ -3966,6 +4439,10 @@ impl Render for AgentView {
         if self.scale != scale::get() {
             self.rescale();
         }
+        self.sync_find(None, cx);
+        if let Some(find) = &mut self.find {
+            find.reveal_current(&self.list, &self.selection, cx);
+        }
         // The text is about to say where it is drawn this time.
         self.selection.begin_frame();
         let changed_files = self.render_changed_files(cx);
@@ -3998,16 +4475,27 @@ impl Render for AgentView {
             )
             .on_drop(cx.listener(|this, dragged: &DraggedPath, window, cx| {
                 let path = dragged.path.clone();
-                this.attach(&path, window, cx)
+                this.drop_paths(&[path], window, cx)
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                for path in paths.paths().to_vec() {
-                    this.attach(&path, window, cx);
-                }
+                let paths = paths.paths().to_vec();
+                this.drop_paths(&paths, window, cx);
             }))
             // What is held over the page, to be dropped on it, lights it up.
             .drag_over::<DraggedPath>(|style, _, _, _| style.bg(theme::bg_hover()))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(theme::bg_hover()))
+            // Leave room for the bar so it never covers the first result.
+            .when(self.find.is_some(), |root| {
+                root.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .child(self.find_bar.clone()),
+                )
+            })
             .child(
                 div()
                     .id("agent-transcript")
@@ -4017,6 +4505,7 @@ impl Render for AgentView {
                     .flex_1()
                     .min_h_0()
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
                     .on_mouse_move(cx.listener(Self::on_mouse_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                     .relative()
@@ -4062,12 +4551,12 @@ fn prepare(
     cwd: &Path,
     resume: Option<&str>,
     wants_history: bool,
-    summaries: bool,
+    extras: claude::Extras,
 ) -> Started {
     let program = agent.command();
     let label = product(agent);
     if let Some((machine, key)) = remote {
-        return prepare_remote(agent, machine, key, cwd, resume, wants_history, summaries);
+        return prepare_remote(agent, machine, key, cwd, resume, wants_history, extras);
     }
     let mut launch = process::locate(program).ok_or_else(|| {
         format!("{label} isn't installed, or isn't on your PATH. Install the `{program}` command and restart.")
@@ -4087,7 +4576,7 @@ fn prepare(
             .push(("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(), "true".into()));
     }
     let args = match agent {
-        Agent::Claude => claude::arguments(resume, summaries),
+        Agent::Claude => claude::arguments(resume, extras),
         Agent::Codex => codex::arguments(),
     };
     let cwd = if cwd.is_dir() {
@@ -4116,11 +4605,12 @@ fn prepare_remote(
     cwd: &Path,
     resume: Option<&str>,
     wants_history: bool,
-    summaries: bool,
+    extras: claude::Extras,
 ) -> Started {
     let program = agent.command();
     let args = match agent {
-        Agent::Claude => claude::arguments(resume, summaries),
+        // Chrome is on this machine, out of reach of an agent on that one.
+        Agent::Claude => claude::arguments(resume, claude::Extras { chrome: false, ..extras }),
         Agent::Codex => codex::arguments(),
     };
     // As on this machine: Claude Code keeps the files as they were before
@@ -4578,7 +5068,7 @@ fn render_todos(tool: &Tool) -> AnyElement {
         .into_any_element()
 }
 
-fn render_notice(error: bool, text: &str) -> AnyElement {
+fn render_notice(error: bool, text: selection::Selectable) -> AnyElement {
     if error {
         return div()
             .w_full()
@@ -4598,7 +5088,7 @@ fn render_notice(error: bool, text: &str) -> AnyElement {
                     .text_size(px(style::SMALL_TEXT + 0.5))
                     .text_color(theme::text())
                     .child(div().pt(px(3.)).child(icon("circle-alert", px(13.), theme::red())))
-                    .child(div().flex_1().min_w_0().child(SharedString::from(text.to_string()))),
+                    .child(div().flex_1().min_w_0().child(text)),
             )
             .into_any_element();
     }
@@ -4612,15 +5102,12 @@ fn render_notice(error: bool, text: &str) -> AnyElement {
         .text_size(px(style::SMALL_TEXT))
         .text_color(theme::text_faint())
         .child(div().flex_1().h(px(1.)).bg(theme::border()))
-        .child(SharedString::from(text.to_string()))
+        .child(text)
         .child(div().flex_1().h(px(1.)).bg(theme::border()))
         .into_any_element()
 }
 
 fn render_turn_end(end: &TurnEnd) -> AnyElement {
-    if let Some(error) = &end.error {
-        return render_notice(true, error);
-    }
     let mut parts = Vec::new();
     if end.stopped {
         parts.push("Stopped".to_string());
@@ -4657,6 +5144,7 @@ fn tool_icon(kind: ToolKind) -> &'static str {
         ToolKind::Task => "sparkle",
         ToolKind::Todo | ToolKind::Plan => "checklist",
         ToolKind::Question => "chat",
+        ToolKind::Open => "file",
         ToolKind::Mcp => "plug",
         ToolKind::Other => "tool",
     }
@@ -4682,6 +5170,35 @@ fn command_description(tool: &Tool) -> Option<&str> {
 /// known of it rather than what it was for.
 fn command_exit(tool: &Tool) -> Option<&str> {
     Some(tool.detail.as_str()).filter(|detail| detail.starts_with("exit"))
+}
+
+/// The line of the file, as it is after the change, that row `row` of a
+/// change shows: a removed line's place is where what replaced it starts,
+/// or else just past the line before it. `None` where the change does not
+/// say, as for a change not yet made, whose lines are not numbered.
+fn line_in_new_file(lines: &[transcript::DiffLine], row: usize) -> Option<u32> {
+    let kept = |line: &transcript::DiffLine| matches!(line.kind, LineKind::Added | LineKind::Context);
+    match lines.get(row)?.kind {
+        LineKind::Added | LineKind::Context => lines[row].number,
+        LineKind::Gap => None,
+        LineKind::Removed => {
+            let hunk = |line: &&transcript::DiffLine| line.kind != LineKind::Gap;
+            let after = lines[row..].iter().take_while(hunk).find(|line| kept(line));
+            let before = || {
+                lines[..row]
+                    .iter()
+                    .rev()
+                    .take_while(hunk)
+                    .find(|line| kept(line))
+                    .and_then(|line| line.number)
+                    .map(|number| number + 1)
+            };
+            match after {
+                Some(line) => line.number,
+                None => before(),
+            }
+        }
+    }
 }
 
 /// A path's file name, and the folder it is in.
@@ -4768,6 +5285,39 @@ mod tests {
     }
 
     #[test]
+    fn a_click_on_a_changed_line_opens_the_file_where_it_now_is() {
+        // Lines 4–6 as the file was, 4–5 as it is: `b` and `c` became `x`.
+        let diff = transcript::FileDiff::hunks([(4, 4, vec![" a", "-b", "-c", "+x", " d"])]);
+        let rows: Vec<_> = (0..diff.lines.len())
+            .map(|row| line_in_new_file(&diff.lines, row))
+            .collect();
+        assert_eq!(rows, [Some(4), Some(5), Some(5), Some(5), Some(6)]);
+        // Lines taken out with nothing put in their place: just past the
+        // line before them; and gaps between pieces of a change go nowhere.
+        let diff = transcript::FileDiff::hunks([(1, 1, vec![" a", "-b"]), (9, 8, vec!["-z"])]);
+        let rows: Vec<_> = (0..diff.lines.len())
+            .map(|row| line_in_new_file(&diff.lines, row))
+            .collect();
+        assert_eq!(rows, [Some(1), Some(2), None, None]);
+        // A change not yet made has no line numbers to go to.
+        let diff = transcript::FileDiff::between("a\nb\n", "a\nc\n");
+        assert!((0..diff.lines.len()).all(|row| line_in_new_file(&diff.lines, row).is_none()));
+    }
+
+    #[test]
+    fn only_slash_new_starts_over() {
+        assert!(is_new_command("/new"));
+        assert!(is_new_command("  /new \n"));
+        // The agents' own names for it.
+        assert!(is_new_command("/clear"));
+        assert!(is_new_command("/reset"));
+        assert!(!is_new_command("/clear the cache"));
+        assert!(!is_new_command("/news"));
+        assert!(!is_new_command("/new tests for the parser"));
+        assert!(!is_new_command("start a /new chat"));
+    }
+
+    #[test]
     fn a_commands_detail_is_what_it_is_for_or_how_it_ended() {
         let command = |detail: &str| Tool::new("c", ToolKind::Command, "Bash").with_detail(detail);
         let described = command("Run the tests");
@@ -4779,15 +5329,6 @@ mod tests {
         let bare = command("");
         assert_eq!(command_description(&bare), None);
         assert_eq!(command_exit(&bare), None);
-    }
-
-    #[test]
-    fn only_slash_new_starts_over() {
-        assert!(is_new_command("/new"));
-        assert!(is_new_command("  /new \n"));
-        assert!(!is_new_command("/news"));
-        assert!(!is_new_command("/new tests for the parser"));
-        assert!(!is_new_command("start a /new chat"));
     }
 
     #[test]
@@ -4852,8 +5393,6 @@ mod tests {
         for address in ["smb://files.example.com/share", "ssh://box", "vscode://open?x", "x-apple.systempreferences:", "file:///etc/hosts", "notes"] {
             assert!(!is_web_address(address), "{address}");
         }
-        // Mentions in such a chat's messages name files on that machine.
-        assert_eq!(attached_in("@/etc/hosts look", Path::new("/"), false), (Vec::new(), "@/etc/hosts look"));
     }
 
     #[test]

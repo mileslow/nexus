@@ -686,6 +686,8 @@ mod tests {
                 sidebar_visible: true,
                 collapsed: [false; 3],
                 files_share: 0.5,
+                git_collapsed: false,
+                git_share: 1. / 3.,
                 tree: SavedNode::Pane { tabs, active: 0 },
                 active_pane: 0,
                 files: Vec::new(),

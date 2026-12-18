@@ -10,12 +10,16 @@ mod chat_cards;
 mod chat_search;
 mod chrome;
 mod codex_exec;
+mod definition;
+mod diagrams;
 mod diff;
 mod editor;
 mod file_search;
 mod file_tree;
 mod file_view;
 mod find;
+mod git;
+mod git_panel;
 mod home;
 #[cfg(any(windows, test))]
 mod instance;
@@ -24,6 +28,10 @@ mod links;
 mod markdown;
 mod pane;
 mod platform;
+mod quick_open;
+// Only a Mac shows files as they look so far; elsewhere this goes unused.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod rendered;
 mod scale;
 mod selection;
 mod session_list;
@@ -39,8 +47,10 @@ mod theme;
 mod theme_picker;
 mod undo_close;
 mod update;
+mod web_view;
 mod windows;
 mod workspace;
+mod wrap;
 
 use std::path::PathBuf;
 
@@ -52,10 +62,10 @@ use platform::keys;
 use app_state::Store;
 use update::Updater;
 use workspace::{
-    AddToChat, CloseTab, NewChat, NewTerminal, NewWindow, NextPane, NextTab, OpenFolder, PrevPane,
+    AddToChat, CloseTab, GoToFile, GoToLine, NewChat, NewTerminal, NewWindow, NextPane, NextTab, OpenFolder, PrevPane,
     PrevTab, Quit, SearchChats, SearchFiles, ShowTabSummaries, SelectTerminal1, SelectTerminal2, SelectTerminal3, SelectTerminal4,
     SelectTerminal5, SelectTerminal6, SelectTerminal7, SelectTerminal8, SelectTerminal9, SplitDown,
-    SplitRight, ToggleSidebar, ZoomTabIn, ZoomTabOut, ResetTabZoom,
+    SplitRight, ShowGit, ToggleSidebar, ZoomTabIn, ZoomTabOut, ResetTabZoom,
 };
 use scale::{ResetZoom, ZoomIn, ZoomOut};
 
@@ -98,6 +108,8 @@ fn inherited_agent_variables(
 fn bind_keys(cx: &mut App) {
     text_input::bind_keys(cx);
     find::bind_keys(cx);
+    file_tree::bind_keys(cx);
+    git_panel::bind_keys(cx);
     terminal::bind_keys(cx);
     file_view::bind_keys(cx);
     agent::view::bind_keys(cx);
@@ -120,8 +132,12 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(keys("cmd-]", "alt-right"), NextPane, None),
         KeyBinding::new(keys("cmd-[", "alt-left"), PrevPane, None),
         KeyBinding::new(keys("cmd-b", "ctrl-shift-b"), ToggleSidebar, None),
-        KeyBinding::new(keys("cmd-p", "ctrl-shift-p"), SearchChats, None),
+        KeyBinding::new(keys("cmd-p", "ctrl-shift-p"), GoToFile, None),
+        KeyBinding::new("ctrl-g", GoToLine, Some("FileView")),
+        KeyBinding::new(keys("cmd-shift-p", "alt-shift-p"), SearchChats, None),
         KeyBinding::new(keys("cmd-shift-f", "alt-shift-f"), SearchFiles, None),
+        // As in VS Code, on both systems.
+        KeyBinding::new("ctrl-shift-g", ShowGit, None),
         KeyBinding::new(keys("cmd-i", "ctrl-shift-i"), ShowTabSummaries, None),
         KeyBinding::new(keys("cmd-o", "ctrl-shift-o"), OpenFolder, None),
         KeyBinding::new(keys("cmd-q", "ctrl-shift-q"), Quit, None),
@@ -202,7 +218,9 @@ fn menus() -> Vec<Menu> {
             name: "View".into(),
             items: vec![
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                MenuItem::action("Go to File…", GoToFile),
                 MenuItem::action("Search Files", SearchFiles),
+                MenuItem::action("Source Control", ShowGit),
                 MenuItem::action("Search Chats", SearchChats),
                 MenuItem::action("What Each Tab Is About", ShowTabSummaries),
                 MenuItem::separator(),
@@ -220,6 +238,7 @@ fn menus() -> Vec<Menu> {
                         MenuItem::action("Actual Size", ResetTabZoom),
                     ],
                 }),
+                MenuItem::action("Word Wrap", file_view::ToggleWrap),
                 MenuItem::separator(),
                 MenuItem::action("Next Tab", NextTab),
                 MenuItem::action("Previous Tab", PrevTab),

@@ -43,7 +43,7 @@ const RETRY: Duration = Duration::from_secs(60 * 60);
 pub const SHORT_TEXT: usize = 1_500;
 /// How much of a chat Luna reads to write its card, in bytes.
 const READ_BYTES: usize = 40_000;
-const CARD_CHARS: usize = 900;
+const CARD_CHARS: usize = 1_100;
 /// Named for the way cards are written: a change to that starts afresh.
 const FOLDER: &str = "chat-cards-v1";
 
@@ -110,22 +110,10 @@ pub fn card(session: &Session) -> Option<Card> {
     Some(card)
 }
 
-/// Of `chats`, how many have a card, and how many could: automations are
-/// left out of both. Only what is already known is counted.
-pub fn progress<'a>(chats: impl Iterator<Item = &'a Session>) -> (usize, usize) {
+/// How many chats are waiting for their card or having it written.
+pub fn pending() -> usize {
     let state = state();
-    let mut described = 0;
-    let mut total = 0;
-    for session in chats {
-        if state.automation.get(&session.id) == Some(&true) {
-            continue;
-        }
-        total += 1;
-        if state.cards.contains_key(&session.id) {
-            described += 1;
-        }
-    }
-    (described, total)
+    state.waiting.len() + state.running.len()
 }
 
 /// Has a card written for each of `sessions` that lacks a current one and
@@ -657,46 +645,5 @@ mod tests {
         assert!((19..=22).contains(&kept), "{kept}");
         assert_eq!(spread(&[10, 10], 100), vec![true, true]);
         assert_eq!(spread(&[], 100), Vec::<bool>::new());
-    }
-}
-
-#[cfg(test)]
-mod real_eval {
-    use super::*;
-
-    /// Temporary: writes cards for real chats. CARDS_LIMIT caps how many.
-    #[test]
-    #[ignore]
-    fn real_backfill() {
-        let limit: usize = std::env::var("CARDS_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
-        let chats: Vec<Session> = crate::sessions::scan().into_iter().filter(|s| !is_automation(s)).take(limit).collect();
-        let started = Instant::now();
-        refresh(&chats);
-        let queued = state().waiting.len() + state().workers;
-        println!("eligible {} queued {queued}", chats.len());
-        loop {
-            std::thread::sleep(Duration::from_secs(5));
-            let state = state();
-            if state.workers == 0 && state.waiting.is_empty() {
-                break;
-            }
-        }
-        let state = state();
-        println!("done in {:.0}s; cards known {}; failed {}; paused {:?}", started.elapsed().as_secs_f64(), state.cards.len(), state.failed.len(), state.paused_until.is_some());
-    }
-
-    /// Temporary: runs a search by cards over all non-automation chats.
-    #[test]
-    #[ignore]
-    fn real_find() {
-        let query = std::env::var("QUERY").unwrap();
-        let chats: Vec<Session> = crate::sessions::scan().into_iter().filter(|s| !is_automation(s)).take(chat_search::MAX_CHATS).collect();
-        let started = Instant::now();
-        let found = chat_search::find(&query, "/Users/miles/Desktop/workspace/nexus", &chats, &Handle::default()).unwrap();
-        println!("{} chats, {:?} with cards, {:.1}s", chats.len(), found.carded, started.elapsed().as_secs_f64());
-        for m in found.matches.iter().take(8) {
-            let title = chats.iter().find(|s| s.id == m.id).map(|s| s.title.chars().take(60).collect::<String>()).unwrap_or_default();
-            println!("  {:<60} | {}", title, m.reason);
-        }
     }
 }

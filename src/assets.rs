@@ -253,6 +253,27 @@ const ICONS: &[(&str, &str)] = &[
             r#"<path d="M9.400 2.400h4.200v4.200M13.600 2.400 7.800 8.200M12 9.400v3c0 .7-.5 1.200-1.200 1.200H3.600c-.7 0-1.200-.5-1.200-1.200V5.200c0-.7.5-1.200 1.200-1.200h3"/>"#
         ),
     ),
+    ("minus", icon_svg!(r#"<path d="M3 8h10"/>"#)),
+    // An arrow going back, for putting a file back as it was.
+    (
+        "discard",
+        icon_svg!(
+            r#"<path d="M5.400 3.400 2.800 6l2.600 2.600M2.800 6h6.800a3.600 3.600 0 0 1 0 7.200H6.400"/>"#
+        ),
+    ),
+    // Two arrows chasing each other round: pull, then push.
+    (
+        "sync",
+        icon_svg!(
+            r#"<path d="M13 8a5 5 0 0 1-8.600 3.500M3 8a5 5 0 0 1 8.600-3.500M11.600 2v2.500H9.100M4.400 14v-2.500h2.500"/>"#
+        ),
+    ),
+    (
+        "upload",
+        icon_svg!(
+            r#"<path d="M8 10.500V2.800M4.800 6 8 2.800 11.200 6M2.800 10.500v1.700c0 .6.5 1 1 1h8.400c.5 0 1-.4 1-1v-1.700"/>"#
+        ),
+    ),
 ];
 
 pub struct Assets;

@@ -636,17 +636,14 @@ impl SessionList {
         }
         let (text, color, action) = match &self.agent_search {
             AgentSearch::Idle => {
-                let listed = self.listed("");
-                let (described, total) =
-                    chat_cards::progress(listed.iter().map(|&index| &self.sessions[index]));
                 let mut text = format!(
                     "Say what the chat was about. {} weighs it against a summary of each chat listed here.",
                     chat_search::AGENT_NAME
                 );
-                if described < total {
-                    text.push_str(&format!(
-                        " Summaries are still being written: {described} of {total} so far."
-                    ));
+                match chat_cards::pending() {
+                    0 => {}
+                    1 => text.push_str(" 1 chat is still being summarized."),
+                    count => text.push_str(&format!(" {count} chats are still being summarized.")),
                 }
                 (text, theme::text_faint(), None)
             }

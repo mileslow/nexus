@@ -82,7 +82,9 @@ impl Render for ThemePicker {
                                 .text_size(theme::ui_text_size())
                                 .text_color(theme::text())
                                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)))
-                                .children(rows),
+                                .children(rows)
+                                // A file drawn as a page would show through.
+                                .child(crate::web_view::cover()),
                         ),
                 )
                 .with_priority(1),

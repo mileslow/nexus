@@ -12,10 +12,23 @@ anyhow = "1"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Reads Markdown for the formatted view of `.md` files.
-pulldown-cmark = { version = "0.13", default-features = false }
+# Reads Markdown for the formatted view of `.md` files, and writes a
+# notebook's text cells as HTML.
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
 two-face = { version = "0.5", default-features = false, features = ["syntect-default-fancy"] }
+# Unpacks the diagram scripts kept compressed in the binary. Already part
+# of GPUI.
+flate2 = "1"
+# Reads the pictures of diagrams the drawing page sends back. Already
+# part of GPUI.
+base64 = "0.22"
+# Find and search by regular expression, and file globs for what a
+# search covers. Both already part of GPUI.
+regex = "1"
+globset = "0.4"
+# Build file URLs for Chrome, including paths with reserved characters.
+url = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -23,6 +36,9 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 # Already part of GPUI; used for the About panel.
 objc = "0.2"
+# A web view inside the file viewer, to show HTML, SVG, PDFs and diagrams
+# as they look rather than as text.
+wry = { version = "0.58", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # Already part of the terminal backend; used to inspect running processes.

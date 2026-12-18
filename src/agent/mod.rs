@@ -5,11 +5,14 @@
 pub mod attachments;
 pub mod claude;
 pub mod codex;
+pub mod commands;
 pub mod models;
 pub mod process;
 pub mod remote;
 pub mod review;
 pub mod style;
+mod thread_find;
+pub mod tools;
 pub mod transcript;
 pub mod view;
 

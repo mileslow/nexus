@@ -16,6 +16,66 @@ pub fn boundary_share(offset: f32, extent: f32, min: f32) -> Option<f32> {
     Some(offset.clamp(min, extent - min) / extent)
 }
 
+/// Whether the line at the top of stacked section `line`'s header can be
+/// dragged: there is an open section above it and another at or below it.
+pub fn stack_line_moves(open: &[bool], line: usize) -> bool {
+    line < open.len() && open[..line].contains(&true) && open[line..].contains(&true)
+}
+
+/// Drags the line at the top of section `line`'s header to `offset` from
+/// the top of a column of sections, each a header `header` tall and, while
+/// open, a body sharing `extent` with the other open ones by `weights`.
+/// The open sections nearest above and below the line trade height, each
+/// keeping at least `min`; the headers of closed ones between them keep
+/// theirs. Returns whether the weights changed.
+pub fn drag_stack_line(
+    weights: &mut [f32],
+    open: &[bool],
+    line: usize,
+    offset: f32,
+    header: f32,
+    extent: f32,
+    min: f32,
+) -> bool {
+    if !stack_line_moves(open, line) || weights.len() != open.len() || !(extent > 0.) {
+        return false;
+    }
+    let (Some(above), Some(below)) = (
+        (0..line).rev().find(|&index| open[index]),
+        (line..open.len()).find(|&index| open[index]),
+    ) else {
+        return false;
+    };
+    let total: f32 = (0..open.len())
+        .filter(|&index| open[index])
+        .map(|index| weights[index])
+        .sum();
+    if !(total > 0.) {
+        return false;
+    }
+    let height = |index: usize| extent * weights[index] / total;
+    // The body above the line starts under every header down to its own
+    // and under the bodies of the open sections before it.
+    let top = header * (above + 1) as f32
+        + (0..above)
+            .filter(|&index| open[index])
+            .map(height)
+            .sum::<f32>();
+    let between = header * (line - above - 1) as f32;
+    let pair = height(above) + height(below);
+    let Some(share) = boundary_share(offset - top - between, pair, min) else {
+        return false;
+    };
+    let pair_weight = weights[above] + weights[below];
+    let (upper, lower) = (pair_weight * share, pair_weight * (1. - share));
+    if (upper - weights[above]).abs() < 1e-6 {
+        return false;
+    }
+    weights[above] = upper;
+    weights[below] = lower;
+    true
+}
+
 /// Where a new pane goes relative to the one being split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -339,5 +399,140 @@ mod tests {
         // Too short to fit both: leave the split as it was.
         assert_eq!(boundary_share(50., 100., 60.), None);
         assert_eq!(boundary_share(f32::NAN, 600., 60.), None);
+    }
+
+    fn close(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4)
+    }
+
+    #[test]
+    fn dragging_a_line_trades_height_between_the_open_sections_beside_it() {
+        // Three open sections of 200, 100 and 200 under 28-high headers.
+        let open = [true, true, true];
+        let mut weights = [0.4, 0.2, 0.4];
+        // The line over the second header is at 28 + 200; down by 50.
+        assert!(drag_stack_line(
+            &mut weights,
+            &open,
+            1,
+            278.,
+            28.,
+            500.,
+            40.
+        ));
+        assert!(close(&weights, &[0.5, 0.1, 0.4]), "{weights:?}");
+        // The line over the third header, at 56 + 250 + 50, up by 10.
+        let mut weights = [0.5, 0.1, 0.4];
+        assert!(drag_stack_line(
+            &mut weights,
+            &open,
+            2,
+            346.,
+            28.,
+            500.,
+            40.
+        ));
+        assert!(close(&weights, &[0.5, 0.08, 0.42]), "{weights:?}");
+        // Neither side goes below its least.
+        let mut weights = [0.4, 0.2, 0.4];
+        assert!(drag_stack_line(
+            &mut weights,
+            &open,
+            1,
+            -500.,
+            28.,
+            500.,
+            40.
+        ));
+        assert!(close(&weights, &[0.08, 0.52, 0.4]), "{weights:?}");
+        // Where it already is, nothing changes.
+        let mut weights = [0.4, 0.2, 0.4];
+        assert!(!drag_stack_line(
+            &mut weights,
+            &open,
+            1,
+            228.,
+            28.,
+            500.,
+            40.
+        ));
+    }
+
+    #[test]
+    fn a_closed_section_between_keeps_its_header_and_its_share() {
+        // The middle one is closed: the first and last share 500 evenly.
+        let open = [true, false, true];
+        let mut weights = [0.4, 0.2, 0.4];
+        assert!(stack_line_moves(&open, 1) && stack_line_moves(&open, 2));
+        // Its header's top line, at 28 + 250, down by 22.
+        assert!(drag_stack_line(
+            &mut weights,
+            &open,
+            1,
+            300.,
+            28.,
+            500.,
+            40.
+        ));
+        assert!(close(&weights, &[0.4352, 0.2, 0.3648]), "{weights:?}");
+        // The next header's top line sits a header lower, and moves the
+        // same two.
+        let mut weights = [0.4, 0.2, 0.4];
+        assert!(!drag_stack_line(
+            &mut weights,
+            &open,
+            2,
+            306.,
+            28.,
+            500.,
+            40.
+        ));
+        assert!(drag_stack_line(
+            &mut weights,
+            &open,
+            2,
+            328.,
+            28.,
+            500.,
+            40.
+        ));
+        assert!(close(&weights, &[0.4352, 0.2, 0.3648]), "{weights:?}");
+    }
+
+    #[test]
+    fn a_line_with_nothing_open_on_one_side_stays() {
+        let mut weights = [0.4, 0.2, 0.4];
+        assert!(!stack_line_moves(&[false, true, true], 1));
+        assert!(!drag_stack_line(
+            &mut weights,
+            &[false, true, true],
+            1,
+            100.,
+            28.,
+            500.,
+            40.
+        ));
+        assert!(!stack_line_moves(&[true, false, false], 1));
+        assert!(!drag_stack_line(
+            &mut weights,
+            &[true, false, false],
+            2,
+            100.,
+            28.,
+            500.,
+            40.
+        ));
+        assert!(!stack_line_moves(&[true, true, true], 0));
+        // Too little room for both at their least.
+        assert!(!drag_stack_line(
+            &mut weights,
+            &[true, true, true],
+            1,
+            50.,
+            28.,
+            100.,
+            40.
+        ));
+        assert_eq!(weights, [0.4, 0.2, 0.4]);
     }
 }

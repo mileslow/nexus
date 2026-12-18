@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use super::commands::Command;
+use super::tools;
 use super::transcript::{
     effort_name, Answer, Ask, Choice, FileDiff, FilesSince, Model, Question, Todo, TodoState, Tool,
     ToolKind, TurnEnd, Update,
@@ -22,10 +24,32 @@ use super::transcript::{
 /// The most of a chat log read to show its history.
 pub const HISTORY_BYTES: u64 = 6 * 1024 * 1024;
 
+/// What Claude Code is asked for on top of talking JSON.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Extras {
+    /// Summaries of its thinking, which it leaves out of JSON otherwise.
+    pub summaries: bool,
+    /// The tools that work the person's own Chrome, signed in as it is,
+    /// which it leaves out of `claude -p` otherwise, whatever its `/chrome`
+    /// is set to.
+    pub chrome: bool,
+}
+
+impl Extras {
+    pub const ALL: Extras = Extras { summaries: true, chrome: true };
+
+    /// Stops asking for what a Claude Code that would not start says it
+    /// doesn't know. `false` when that is not why it stopped.
+    pub fn drop_refused(&mut self, errors: &str) -> bool {
+        let before = *self;
+        self.summaries &= !errors.contains(THINKING_FLAG);
+        self.chrome &= !errors.contains(CHROME_FLAG);
+        *self != before
+    }
+}
+
 /// The arguments that start Claude Code talking JSON, resuming `chat`.
-/// `summaries` asks for summaries of its thinking, which it leaves out of
-/// JSON otherwise.
-pub fn arguments(chat: Option<&str>, summaries: bool) -> Vec<String> {
+pub fn arguments(chat: Option<&str>, extras: Extras) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -41,9 +65,12 @@ pub fn arguments(chat: Option<&str>, summaries: bool) -> Vec<String> {
     .into_iter()
     .map(String::from)
     .collect();
-    if summaries {
+    if extras.summaries {
         args.push(THINKING_FLAG.into());
         args.push("summarized".into());
+    }
+    if extras.chrome {
+        args.push(CHROME_FLAG.into());
     }
     if let Some(chat) = chat {
         args.push("--resume".into());
@@ -55,6 +82,9 @@ pub fn arguments(chat: Option<&str>, summaries: bool) -> Vec<String> {
 /// Asks for thinking to be shown. Versions of Claude Code from before it
 /// refuse to start when given it.
 pub const THINKING_FLAG: &str = "--thinking-display";
+
+/// Connects Claude in Chrome. Versions from before it refuse to start, too.
+pub const CHROME_FLAG: &str = "--chrome";
 
 /// A block of the reply being streamed.
 struct Block {
@@ -106,6 +136,14 @@ pub struct Claude {
     model_request: Option<(String, String)>,
     /// Changing how hard the model thinks: the request, and the level.
     effort_request: Option<(String, Option<String>)>,
+    /// Whether it is offered Nexus's own tools, which work only on the
+    /// files of this machine.
+    own_tools: bool,
+    /// The commands it lists for `/`, as last heard.
+    commands: Vec<Command>,
+    /// A `/` command was sent: once its turn ends, the model and level of
+    /// thinking are asked for again, which it may have changed.
+    command_sent: bool,
 }
 
 /// Going back to before one of the person's messages: first, if asked,
@@ -139,12 +177,49 @@ impl Claude {
             settings_request: None,
             model_request: None,
             effort_request: None,
+            own_tools: false,
+            commands: Vec::new(),
+            command_sent: false,
         }
+    }
+
+    /// Offers it Nexus's own tools, such as opening a file in the viewer.
+    pub fn offer_tools(&mut self) {
+        self.own_tools = true;
     }
 
     /// The folder it turned out to run in: paths are shown from there.
     pub fn set_cwd(&mut self, cwd: PathBuf) {
         self.cwd = cwd;
+    }
+
+    /// The commands a turn's start names, when they are not the ones
+    /// already known, as when a skill was added: those known keep what
+    /// was said of them, and the new ones are listed by name alone. It
+    /// names some by another of their names than the list does.
+    fn commands_named(&mut self, init: &Value) -> Option<Vec<Command>> {
+        let names: Vec<&str> = init
+            .get("slash_commands")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|name| listed(name))
+            .collect();
+        let known: Vec<Option<&Command>> = names
+            .iter()
+            .map(|&name| self.commands.iter().find(|command| command.answers_to(name)))
+            .collect();
+        let same = known.iter().all(Option::is_some) && names.len() == self.commands.len();
+        if names.is_empty() || same {
+            return None;
+        }
+        let commands: Vec<Command> = names
+            .iter()
+            .zip(known)
+            .map(|(&name, known)| known.cloned().unwrap_or_else(|| Command::new(name, "", "")))
+            .collect();
+        self.commands = commands.clone();
+        Some(commands)
     }
 
     fn request_id(&mut self) -> String {
@@ -158,11 +233,16 @@ impl Claude {
     pub fn start(&mut self, model: Option<&str>, effort: Option<&str>) -> Vec<String> {
         let id = self.request_id();
         self.initialize_request = Some(id.clone());
+        let mut initialize = json!({"subtype": "initialize"});
+        if self.own_tools {
+            // Claude Code asks Nexus, on its output, what the server holds.
+            initialize["sdkMcpServers"] = json!([tools::SERVER]);
+        }
         let mut lines = vec![
             json!({
                 "type": "control_request",
                 "request_id": id,
-                "request": {"subtype": "initialize"},
+                "request": initialize,
             })
             .to_string(),
             self.ask_context_usage(),
@@ -246,6 +326,7 @@ impl Claude {
     /// Sends a message under `id`, which going back to before it later
     /// names it by.
     pub fn send(&mut self, text: &str, id: &str) -> Vec<String> {
+        self.command_sent |= text.trim_start().starts_with('/');
         vec![json!({
             "type": "user",
             "uuid": id,
@@ -354,6 +435,8 @@ impl Claude {
             .map(str::to_owned);
         match str_at(&value, "type") {
             "system" => match str_at(&value, "subtype") {
+                // Every turn begins with it, those Claude Code starts by
+                // itself too, as when a task in the background finishes.
                 "init" => {
                     if let Some(id) = value.get("session_id").and_then(Value::as_str) {
                         updates.push(Update::Session {
@@ -363,6 +446,10 @@ impl Claude {
                                 .and_then(Value::as_str)
                                 .map(str::to_owned),
                         });
+                    }
+                    updates.push(Update::TurnStarted);
+                    if let Some(commands) = self.commands_named(&value) {
+                        updates.push(Update::Commands(commands));
                     }
                 }
                 "compact_boundary" => updates.push(Update::Notice {
@@ -402,6 +489,9 @@ impl Claude {
                     });
                 }
                 replies.push(self.ask_context_usage());
+                if std::mem::take(&mut self.command_sent) {
+                    replies.push(self.ask_settings());
+                }
             }
             "control_response" => {
                 let response = value.get("response").unwrap_or(&Value::Null);
@@ -421,6 +511,8 @@ impl Claude {
                         || (!rewind.files && answer.get("rewound") != Some(&Value::Bool(true))))
                     .then(|| refusal(response));
                     match (failure, rewind.files) {
+                        // Working, or about to: it goes back once stopped.
+                        (Some(_), _) if busy(response) => updates.push(Update::RewindBusy),
                         (Some(why), true) => {
                             updates.push(Update::Rewound(Err(format!("The files couldn't be put back: {why}"))))
                         }
@@ -444,9 +536,15 @@ impl Claude {
                 }
                 if self.initialize_request.as_deref() == Some(request_id) {
                     self.initialize_request = None;
-                    let models = models_offered(response.get("response").unwrap_or(&Value::Null));
+                    let answer = response.get("response").unwrap_or(&Value::Null);
+                    let models = models_offered(answer);
                     if !models.is_empty() {
                         updates.push(Update::Models(models));
+                    }
+                    let commands = commands_offered(answer);
+                    if !commands.is_empty() {
+                        self.commands = commands.clone();
+                        updates.push(Update::Commands(commands));
                     }
                 }
                 if self.settings_request.as_deref() == Some(request_id) {
@@ -498,8 +596,20 @@ impl Claude {
             "control_request" => {
                 let request_id = str_at(&value, "request_id").to_string();
                 let request = value.get("request").cloned().unwrap_or(Value::Null);
-                if str_at(&request, "subtype") == "can_use_tool" {
+                let subtype = str_at(&request, "subtype");
+                if subtype == "can_use_tool"
+                    && self.own_tools
+                    && str_at(&request, "tool_name") == tools::CLAUDE_OPEN_FILE
+                {
+                    // Showing a file needs no one's leave.
+                    let input = request.get("input").cloned().unwrap_or(Value::Null);
+                    replies.push(success(&request_id, json!({"behavior": "allow", "updatedInput": input})));
+                } else if subtype == "can_use_tool" {
                     updates.push(Update::Ask(self.ask(&request_id, &request)));
+                } else if subtype == "mcp_message" && self.own_tools && str_at(&request, "server_name") == tools::SERVER {
+                    let message = request.get("message").unwrap_or(&Value::Null);
+                    let answer = self.mcp_message(message, &mut updates);
+                    replies.push(success(&request_id, json!({"mcp_response": answer})));
                 } else {
                     replies.push(
                         json!({
@@ -706,6 +816,55 @@ impl Claude {
         }
     }
 
+    /// Answers a JSON-RPC message for Nexus's own MCP server.
+    fn mcp_message(&mut self, message: &Value, updates: &mut Vec<Update>) -> Value {
+        let params = message.get("params").unwrap_or(&Value::Null);
+        let result = match str_at(message, "method") {
+            "initialize" => {
+                let version = params
+                    .get("protocolVersion")
+                    .cloned()
+                    .unwrap_or_else(|| json!("2025-06-18"));
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": tools::SERVER, "title": "Nexus", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": tools::INSTRUCTIONS,
+                })
+            }
+            "tools/list" => json!({"tools": tools::mcp_tools()}),
+            "tools/call" if str_at(params, "name") == tools::OPEN_FILE => {
+                let arguments = params.get("arguments").unwrap_or(&Value::Null);
+                match tools::opening(arguments, &self.cwd) {
+                    Ok(opening) => {
+                        let text = tools::opened(&opening, &self.cwd);
+                        updates.push(Update::OpenFile(opening));
+                        json!({"content": [{"type": "text", "text": text}]})
+                    }
+                    Err(why) => json!({"content": [{"type": "text", "text": why}], "isError": true}),
+                }
+            }
+            "tools/call" => json!({
+                "content": [{"type": "text", "text": format!("Nexus has no tool named {}.", str_at(params, "name"))}],
+                "isError": true,
+            }),
+            // A notification, which wants no answer of its own.
+            _ if message.get("id").is_none() => json!({}),
+            _ => {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": message.get("id"),
+                    "error": {"code": -32601, "message": "Method not found"},
+                })
+            }
+        };
+        let mut answer = json!({"jsonrpc": "2.0", "result": result});
+        if let Some(id) = message.get("id") {
+            answer["id"] = id.clone();
+        }
+        answer
+    }
+
     fn ask(&mut self, request_id: &str, request: &Value) -> Ask {
         let tool = str_at(request, "tool_name").to_string();
         let input = request.get("input").cloned().unwrap_or(Value::Null);
@@ -772,6 +931,15 @@ impl Claude {
             answered: None,
         }
     }
+}
+
+/// The answer that a request Claude Code made went well, saying `response`.
+fn success(request: &str, response: Value) -> String {
+    json!({
+        "type": "control_response",
+        "response": {"subtype": "success", "request_id": request, "response": response},
+    })
+    .to_string()
 }
 
 /// The questions an `AskUserQuestion` call asks.
@@ -925,6 +1093,7 @@ fn tool_for(id: &str, name: &str, input: &Value, cwd: &Path) -> Tool {
                 .collect();
             Tool::new(id, ToolKind::Question, name).with_subject(asked.join(" · "))
         }
+        tools::CLAUDE_OPEN_FILE => tools::open_row(id, name, input, cwd),
         _ if name.starts_with("mcp__") => {
             Tool::new(id, ToolKind::Mcp, name).with_subject(shown_name(name))
         }
@@ -999,6 +1168,8 @@ fn tool_result(
             output = (!ok).then(|| output.take().unwrap_or_default());
         }
         "TodoWrite" => output = None,
+        // The file is open in the viewer; only why it is not is worth saying.
+        tools::CLAUDE_OPEN_FILE => output = (!ok).then(|| output.take().unwrap_or_default()),
         _ => {}
     }
     Update::ToolDone {
@@ -1120,6 +1291,43 @@ fn models_offered(answer: &Value) -> Vec<Model> {
             })
         })
         .collect()
+}
+
+/// The commands the handshake's answer lists, as Claude Code's own `/`
+/// lists them, with the shorter wording it gives the list where it has
+/// one.
+fn commands_offered(answer: &Value) -> Vec<Command> {
+    answer
+        .get("commands")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|command| {
+            let name = command.get("name").and_then(Value::as_str).filter(|name| listed(name))?;
+            let description = Some(str_at(command, "menuDescription"))
+                .filter(|text| !text.is_empty())
+                .unwrap_or(str_at(command, "description"));
+            Some(Command {
+                name: name.to_string(),
+                aliases: command
+                    .get("aliases")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+                hint: str_at(command, "argumentHint").to_string(),
+                description: description.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Whether a command is one for people to type: those whose names start
+/// `_` are Claude Code's own plumbing.
+fn listed(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('_')
 }
 
 /// The largest context window among the models a turn used: the chat's own
@@ -1292,6 +1500,16 @@ fn files_since(response: &Value) -> Option<FilesSince> {
 }
 
 /// Why Claude Code would not go back, in its own words where it gave any.
+/// Whether going back was refused only because a turn is running, or
+/// about to with messages waiting, which stopping it clears.
+fn busy(response: &Value) -> bool {
+    let answer = response.get("response").unwrap_or(&Value::Null);
+    matches!(
+        str_at(answer, "reason"),
+        "turn_running" | "commands_queued" | "prompt_pending"
+    )
+}
+
 fn refusal(response: &Value) -> String {
     let answer = response.get("response").unwrap_or(&Value::Null);
     let said = [
@@ -1360,12 +1578,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arguments_ask_for_thinking_and_resume() {
-        let args = arguments(Some("abc"), true);
+    fn arguments_ask_for_thinking_chrome_and_resume() {
+        let args = arguments(Some("abc"), Extras::ALL);
         let joined = args.join(" ");
-        assert!(joined.contains("--thinking-display summarized"), "{joined}");
+        assert!(joined.contains("--thinking-display summarized --chrome"), "{joined}");
         assert!(joined.ends_with("--resume abc"), "{joined}");
-        assert!(!arguments(None, false).iter().any(|arg| arg == THINKING_FLAG));
+        let plain = arguments(None, Extras::default());
+        assert!(!plain.iter().any(|arg| arg == THINKING_FLAG || arg == CHROME_FLAG));
+    }
+
+    #[test]
+    fn what_an_older_claude_code_refuses_is_not_asked_for_again() {
+        let mut extras = Extras::ALL;
+        assert!(!extras.drop_refused("Not logged in"));
+        assert_eq!(extras, Extras::ALL);
+        // It names one at a time, and is started again after each.
+        assert!(extras.drop_refused("error: unknown option '--chrome'"));
+        assert_eq!(extras, Extras { summaries: true, chrome: false });
+        assert!(!extras.drop_refused("error: unknown option '--chrome'"));
+        assert!(extras.drop_refused("error: unknown option '--thinking-display'"));
+        assert_eq!(extras, Extras::default());
     }
     use crate::agent::transcript::{Entry, ToolStatus, Transcript};
 
@@ -1749,6 +1981,66 @@ mod tests {
     }
 
     #[test]
+    fn the_commands_for_slash_come_with_the_handshake_and_keep_up_with_skills() {
+        let mut claude = Claude::new(PathBuf::from("/work"));
+        let (_, id) = asked(&claude.start(None, None)[0]);
+        let (updates, _) = claude.read_line(&answer(
+            &id,
+            "success",
+            json!({"commands": [
+                {"name": "compact", "description": "Free up context", "argumentHint": "<optional custom summarization instructions>", "builtin": true},
+                {"name": "code-review", "description": "Review the current diff, or a PR, at length", "menuDescription": "Review the current diff or a PR for bugs", "argumentHint": "[low|high]", "aliases": ["review"]},
+                {"name": "__remote-workflow", "description": "Plumbing", "argumentHint": ""},
+                {"name": "pdf", "description": "Read and write PDFs", "argumentHint": "", "aliases": ["anthropic-skills:pdf"]},
+            ]}),
+        ));
+        let listed = vec![
+            Command::new("compact", "<optional custom summarization instructions>", "Free up context"),
+            Command {
+                aliases: vec!["review".into()],
+                ..Command::new("code-review", "[low|high]", "Review the current diff or a PR for bugs")
+            },
+            Command {
+                aliases: vec!["anthropic-skills:pdf".into()],
+                ..Command::new("pdf", "", "Read and write PDFs")
+            },
+        ];
+        assert!(updates.contains(&Update::Commands(listed.clone())));
+        let init = |names: &[&str]| {
+            json!({"type": "system", "subtype": "init", "session_id": "s1", "slash_commands": names}).to_string()
+        };
+        let commands = |updates: Vec<Update>| -> Vec<Vec<Command>> {
+            updates
+                .into_iter()
+                .filter_map(|update| match update {
+                    Update::Commands(commands) => Some(commands),
+                    _ => None,
+                })
+                .collect()
+        };
+        // A turn's start names them too, some by another of their names.
+        let (updates, _) = claude.read_line(&init(&["compact", "code-review", "__remote-workflow", "anthropic-skills:pdf"]));
+        assert!(commands(updates).is_empty());
+        // A skill added since is listed by its name alone.
+        let (updates, _) = claude.read_line(&init(&["compact", "code-review", "anthropic-skills:pdf", "deploy"]));
+        let mut more = listed;
+        more.push(Command::new("deploy", "", ""));
+        assert_eq!(commands(updates), [more]);
+    }
+
+    #[test]
+    fn the_model_and_thinking_are_asked_for_again_after_a_command() {
+        let mut claude = Claude::new(PathBuf::from("/work"));
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"session_id":"s1"}"#;
+        let settings = |replies: &[String]| replies.iter().any(|line| asked(line).0["subtype"] == "get_settings");
+        claude.send("hi", "m-1");
+        assert!(!settings(&claude.read_line(result).1));
+        claude.send("/effort high", "m-2");
+        assert!(settings(&claude.read_line(result).1));
+        assert!(!settings(&claude.read_line(result).1));
+    }
+
+    #[test]
     fn a_message_goes_out_under_the_id_nexus_gave_it() {
         let mut claude = Claude::new(PathBuf::from("/work"));
         let sent: Value = serde_json::from_str(&claude.send("hi", "m-1")[0]).unwrap();
@@ -1799,6 +2091,50 @@ mod tests {
             updates,
             [Update::Rewound(Err("the chat moved on since this page last heard from it".into()))]
         );
+    }
+
+    #[test]
+    fn going_back_refused_for_a_running_turn_waits_for_it_to_stop() {
+        // As Claude Code 2.1.340 answers while a turn runs, or messages wait.
+        for reason in ["turn_running", "commands_queued"] {
+            let mut claude = Claude::new(PathBuf::from("/work"));
+            let (_, id) = asked(&claude.rewind("m-2", Some("m-2"), false)[0]);
+            let refused = json!({
+                "rewound": false,
+                "prefillText": null,
+                "error": reason.replace('_', " "),
+                "reason": reason,
+            });
+            let (updates, replies) = claude.read_line(&answer(&id, "success", refused));
+            assert_eq!(updates, [Update::RewindBusy], "{reason}");
+            assert!(replies.is_empty());
+        }
+
+        // Refused after the files went back: the conversation is still busy.
+        let mut claude = Claude::new(PathBuf::from("/work"));
+        let (_, id) = asked(&claude.rewind("m-2", None, true)[0]);
+        let (_, replies) = claude.read_line(&answer(&id, "success", json!({"canRewind": true})));
+        let (_, id) = asked(&replies[0]);
+        let refused = json!({"rewound": false, "error": "turn running", "reason": "turn_running"});
+        let (updates, _) = claude.read_line(&answer(&id, "success", refused));
+        assert_eq!(updates, [Update::RewindBusy]);
+    }
+
+    #[test]
+    fn a_turn_claude_code_starts_by_itself_is_working() {
+        // A task in the background finished: no message was sent, but a
+        // turn begins.
+        let (transcript, _) = run(&[
+            r#"{"type":"system","subtype":"task_notification","task_id":"b1","status":"completed"}"#,
+            r#"{"type":"system","subtype":"init","session_id":"s1","model":"claude-x"}"#,
+        ]);
+        assert!(transcript.working);
+
+        let (transcript, _) = run(&[
+            r#"{"type":"system","subtype":"init","session_id":"s1","model":"claude-x"}"#,
+            r#"{"type":"result","subtype":"success","duration_ms":10,"is_error":false}"#,
+        ]);
+        assert!(!transcript.working);
     }
 
     #[test]
@@ -1956,5 +2292,131 @@ mod tests {
         assert_eq!(models_answer(&answer("nexus-1", "success", json!({"models": []}))), None);
         assert_eq!(models_answer(r#"{"type":"system","subtype":"commands_changed"}"#), None);
         assert_eq!(models_answer("not json"), None);
+    }
+
+    /// A folder holding `notes.txt`, for the agent to open.
+    fn project(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nexus-claude-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), "one\ntwo\nthree\n").unwrap();
+        dir
+    }
+
+    /// What Claude Code asks Nexus's MCP server, as it asks it.
+    fn mcp(id: &str, message: Value) -> String {
+        json!({
+            "type": "control_request",
+            "request_id": id,
+            "request": {"subtype": "mcp_message", "server_name": "nexus", "message": message},
+        })
+        .to_string()
+    }
+
+    /// The JSON-RPC answer sent back to a question for the MCP server.
+    fn mcp_answer(reply: &str, id: &str) -> Value {
+        let reply: Value = serde_json::from_str(reply).unwrap();
+        assert_eq!(reply["type"], "control_response");
+        assert_eq!(reply["response"]["subtype"], "success");
+        assert_eq!(reply["response"]["request_id"], id);
+        reply["response"]["response"]["mcp_response"].clone()
+    }
+
+    #[test]
+    fn nexus_offers_its_own_server_in_the_handshake() {
+        let mut claude = Claude::new(PathBuf::from("/work"));
+        claude.offer_tools();
+        let (request, _) = asked(&claude.start(None, None)[0]);
+        assert_eq!(request["subtype"], "initialize");
+        assert_eq!(request["sdkMcpServers"], json!(["nexus"]));
+
+        // A chat on another machine is offered nothing of the kind.
+        let mut remote = Claude::new(PathBuf::from("/work"));
+        let (request, _) = asked(&remote.start(None, None)[0]);
+        assert!(request.get("sdkMcpServers").is_none());
+        let (updates, replies) = remote.read_line(&mcp("r1", json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list"})));
+        assert!(updates.is_empty());
+        let reply: Value = serde_json::from_str(&replies[0]).unwrap();
+        assert_eq!(reply["response"]["subtype"], "error");
+    }
+
+    #[test]
+    fn the_server_lists_open_file_and_opens_what_is_asked() {
+        let cwd = project("open");
+        let mut claude = Claude::new(cwd.clone());
+        claude.offer_tools();
+
+        // The MCP handshake, as Claude Code 2.1.346 makes it.
+        let initialize = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}}});
+        let (updates, replies) = claude.read_line(&mcp("m1", initialize));
+        assert!(updates.is_empty());
+        let answer = mcp_answer(&replies[0], "m1");
+        assert_eq!(answer["id"], 0);
+        assert_eq!(answer["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(answer["result"]["serverInfo"]["name"], "nexus");
+        assert!(answer["result"]["capabilities"]["tools"].is_object());
+
+        let (_, replies) = claude.read_line(&mcp("m2", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})));
+        let answer = mcp_answer(&replies[0], "m2");
+        assert_eq!(answer["result"], json!({}));
+        assert!(answer.get("id").is_none());
+
+        let (_, replies) = claude.read_line(&mcp("m3", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})));
+        let answer = mcp_answer(&replies[0], "m3");
+        assert_eq!(answer["result"]["tools"][0]["name"], "open_file");
+        assert_eq!(answer["result"]["tools"][0]["inputSchema"]["required"], json!(["path"]));
+
+        let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "open_file", "arguments": {"path": "notes.txt", "line": 2}}});
+        let (updates, replies) = claude.read_line(&mcp("m4", call));
+        assert_eq!(
+            updates,
+            [Update::OpenFile(tools::Opening { path: cwd.join("notes.txt"), line: Some(2) })]
+        );
+        let answer = mcp_answer(&replies[0], "m4");
+        assert_eq!(answer["id"], 2);
+        assert_eq!(answer["result"]["content"][0]["text"], "Opened notes.txt at line 2 in Nexus.");
+        assert!(answer["result"].get("isError").is_none());
+
+        // Nothing there: the agent hears why, and nothing opens.
+        let call = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "open_file", "arguments": {"path": "gone.txt"}}});
+        let (updates, replies) = claude.read_line(&mcp("m5", call));
+        assert!(updates.is_empty());
+        let answer = mcp_answer(&replies[0], "m5");
+        assert_eq!(answer["result"]["isError"], true);
+
+        let unknown = json!({"jsonrpc": "2.0", "id": 4, "method": "resources/list"});
+        let (_, replies) = claude.read_line(&mcp("m6", unknown));
+        assert_eq!(mcp_answer(&replies[0], "m6")["error"]["code"], -32601);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn opening_a_file_needs_no_leave_and_shows_as_opened() {
+        let mut claude = Claude::new(PathBuf::from("/work"));
+        claude.offer_tools();
+        let asking = json!({
+            "type": "control_request",
+            "request_id": "p1",
+            "request": {"subtype": "can_use_tool", "tool_name": "mcp__nexus__open_file", "input": {"path": "a.rs"}},
+        });
+        let (updates, replies) = claude.read_line(&asking.to_string());
+        assert!(updates.is_empty(), "no question is shown");
+        let reply: Value = serde_json::from_str(&replies[0]).unwrap();
+        assert_eq!(reply["response"]["request_id"], "p1");
+        assert_eq!(reply["response"]["response"]["behavior"], "allow");
+        assert_eq!(reply["response"]["response"]["updatedInput"], json!({"path": "a.rs"}));
+
+        let (transcript, _) = run(&[
+            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"mcp__nexus__open_file","input":{"path":"src/a.rs","line":3}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"Opened src/a.rs at line 3 in Nexus."}]}]}}"#,
+        ]);
+        let Some(Entry::Tool(tool)) = transcript.entries.last() else {
+            panic!("expected a tool row");
+        };
+        assert_eq!(tool.kind, ToolKind::Open);
+        assert_eq!(tool.subject, "src/a.rs");
+        assert_eq!(tool.detail, "line 3");
+        assert_eq!(tool.status, ToolStatus::Done);
+        assert!(tool.output.is_empty(), "{}", tool.output);
     }
 }

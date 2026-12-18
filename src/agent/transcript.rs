@@ -75,12 +75,19 @@ pub enum Update {
     },
     /// Whether the agent went back to before a message, or why not.
     Rewound(Result<(), String>),
+    /// The agent would not go back yet: a turn is running, or about to.
+    RewindBusy,
     /// The models the agent can run the chat with.
     Models(Vec<Model>),
+    /// The commands the agent lists for `/`, in its order.
+    Commands(Vec<super::commands::Command>),
     /// The model the chat runs on now, as the agent names it.
     Model(String),
     /// How hard the model thinks now, as the agent names the level.
     Effort(String),
+    /// The agent asked for a file to be shown in the viewer, as a click on
+    /// it in the chat would show it.
+    OpenFile(super::tools::Opening),
 }
 
 /// A model an agent offers to run a chat with.
@@ -193,6 +200,8 @@ pub enum ToolKind {
     Todo,
     Plan,
     Question,
+    /// A file shown in Nexus's viewer.
+    Open,
     Mcp,
     Other,
 }
@@ -214,6 +223,7 @@ impl ToolKind {
             ToolKind::Todo => ("To-dos", "To-dos"),
             ToolKind::Plan => ("Plan", "Planning"),
             ToolKind::Question => ("Asked", "Asking"),
+            ToolKind::Open => ("Opened", "Opening"),
             ToolKind::Mcp => ("Called", "Calling"),
             ToolKind::Other => ("Used", "Using"),
         };
@@ -689,9 +699,12 @@ impl Transcript {
             | Update::RetryLater
             | Update::FilesSince { .. }
             | Update::Rewound(_)
+            | Update::RewindBusy
             | Update::Models(_)
+            | Update::Commands(_)
             | Update::Model(_)
-            | Update::Effort(_) => {}
+            | Update::Effort(_)
+            | Update::OpenFile(_) => {}
             Update::UserId(id) => {
                 // The latest of the person's messages, if it has no id yet.
                 let latest = self
