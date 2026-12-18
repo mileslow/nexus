@@ -2414,7 +2414,7 @@ mod tests {
             panic!("expected a tool row");
         };
         assert_eq!(tool.kind, ToolKind::Open);
-        assert_eq!(tool.subject, "src/a.rs");
+        assert_eq!(Path::new(&tool.subject), Path::new("src/a.rs"));
         assert_eq!(tool.detail, "line 3");
         assert_eq!(tool.status, ToolStatus::Done);
         assert!(tool.output.is_empty(), "{}", tool.output);

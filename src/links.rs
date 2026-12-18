@@ -394,7 +394,11 @@ fn resolve(
                 return Some((normalize(&path), is_dir));
             }
         }
-        unplaced.push(variant);
+        // A Windows path like /src/a.rs is rooted on the base's drive.
+        // After trying those drives, don't match a different file by suffix.
+        if !relative.has_root() {
+            unplaced.push(variant);
+        }
     }
     let elsewhere = elsewhere?;
     let path = unplaced.into_iter().find_map(elsewhere)?;

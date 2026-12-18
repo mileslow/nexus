@@ -380,10 +380,9 @@ mod tests {
     /// A made-up disk: files, and the folders above them.
     fn disk<'a>(files: &'a [&'a str]) -> impl Fn(&Path) -> Option<bool> + 'a {
         move |path: &Path| {
-            let path = path.to_string_lossy();
-            if files.iter().any(|file| *file == path) {
+            if files.iter().any(|file| Path::new(file) == path) {
                 Some(false)
-            } else if files.iter().any(|file| file.starts_with(&format!("{path}/"))) {
+            } else if files.iter().any(|file| Path::new(file).starts_with(path)) {
                 Some(true)
             } else {
                 None

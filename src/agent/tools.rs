@@ -220,7 +220,7 @@ mod tests {
         let cwd = Path::new("/work");
         let row = open_row("t1", CLAUDE_OPEN_FILE, &json!({"path": "src/a.rs", "line": 9}), cwd);
         assert_eq!(row.kind, ToolKind::Open);
-        assert_eq!(row.subject, "src/a.rs");
+        assert_eq!(Path::new(&row.subject), Path::new("src/a.rs"));
         assert_eq!(row.detail, "line 9");
         assert_eq!(row.path.as_deref(), Some(Path::new("/work/src/a.rs")));
     }
