@@ -1914,6 +1914,7 @@ impl AgentView {
         }
         let is_dir = path.is_dir();
         cx.emit(AgentEvent::Open(LinkTarget::File {
+            file_url: None,
             path,
             line,
             column: None,
@@ -2472,10 +2473,7 @@ impl AgentView {
                 .map(|(range, target)| {
                     let address = match target {
                         LinkTarget::Url(url) => url,
-                        // Keep a viewer's query and fragment separate from its filename.
-                        LinkTarget::File { .. } if text[range.clone()].starts_with("file://") => {
-                            text[range.clone()].to_owned()
-                        }
+                        LinkTarget::File { file_url: Some(url), .. } => url,
                         LinkTarget::File { path, line, .. } => markdown::address(&path, line),
                     };
                     (range, address.into())

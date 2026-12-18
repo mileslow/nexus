@@ -1069,10 +1069,7 @@ impl TerminalView {
         let (point, side) = self.grid_point(event.position);
 
         if crate::platform::context_click(event) {
-            let link = self.link_at(point).and_then(|link| match link.target {
-                LinkTarget::File { path, .. } => Some(links::MenuLink::file(path)),
-                LinkTarget::Url(url) => links::MenuLink::web(&url),
-            });
+            let link = self.link_at(point).and_then(|link| link.target.into_menu());
             cx.emit(TerminalEvent::ContextMenu { position: event.position, link });
             return;
         }
@@ -1288,23 +1285,13 @@ impl TerminalView {
                 while end < chars.len() && !chars[end].is_whitespace() {
                     end += 1;
                 }
-                let target = match uri.strip_prefix("file://") {
-                    Some(path) => {
-                        // `file://host/path`: drop an optional host component.
-                        let path = match path.find('/') {
-                            Some(0) | None => path,
-                            Some(slash) => &path[slash..],
-                        };
-                        let path = crate::platform::local_path(path, cfg!(windows));
-                        LinkTarget::File {
-                            is_dir: path.is_dir(),
-                            path,
-                            line: None,
-                            column: None,
-                        }
+                let mut target = LinkTarget::from_uri(uri)?;
+                if let LinkTarget::File { path, is_dir, .. } = &mut target {
+                    if self.remote.is_some() {
+                        return None;
                     }
-                    None => LinkTarget::Url(uri),
-                };
+                    *is_dir = path.is_dir();
+                }
                 Link {
                     range: start..end,
                     target,

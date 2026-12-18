@@ -2408,6 +2408,7 @@ impl FileView {
             target: Goes::Link(target),
         };
         let file = |path: PathBuf| LinkTarget::File {
+            file_url: None,
             is_dir: path.is_dir(),
             path,
             line: None,

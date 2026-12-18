@@ -57,6 +57,8 @@ impl MenuLink {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkTarget {
     File {
+        /// A file URL may also say which part of a page to display.
+        file_url: Option<String>,
         path: PathBuf,
         is_dir: bool,
         line: Option<u32>,
@@ -146,6 +148,7 @@ pub fn find_links(
         if let Some((path, is_dir)) = resolve(trimmed, bases, probe, Some(elsewhere)) {
             let start = text.len() - text.trim_start().len();
             let target = LinkTarget::File {
+                file_url: None,
                 path,
                 is_dir,
                 line: None,
@@ -230,15 +233,7 @@ fn find_url(line: &[char], start: usize, end: usize, index: usize) -> Option<Lin
         return None;
     }
     let url: String = line[url_start..url_end].iter().collect();
-    let target = match url.strip_prefix("file://") {
-        Some(path) => LinkTarget::File {
-            path: crate::platform::local_path(&percent_decode(path), cfg!(windows)),
-            is_dir: false,
-            line: None,
-            column: None,
-        },
-        None => LinkTarget::Url(url),
-    };
+    let target = LinkTarget::from_uri(url)?;
     Some(Link {
         range: url_start..url_end,
         target,
@@ -288,6 +283,7 @@ fn find_path_in_token(
                 return Some(Link {
                     range: s..e + suffix_len,
                     target: LinkTarget::File {
+                        file_url: None,
                         path,
                         is_dir,
                         line: line_no,
@@ -324,6 +320,7 @@ fn find_quoted_path(
             return Some(Link {
                 range: open + 1..close,
                 target: LinkTarget::File {
+                    file_url: None,
                     path,
                     is_dir,
                     line: None,
@@ -485,25 +482,35 @@ pub fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-fn percent_decode(input: &str) -> String {
-    fn hex(byte: u8) -> Option<u8> {
-        (byte as char).to_digit(16).map(|d| d as u8)
-    }
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                out.push(hi * 16 + lo);
-                i += 3;
-                continue;
-            }
+impl LinkTarget {
+    /// Both printed URLs and explicit terminal hyperlinks can point at files.
+    pub fn from_uri(uri: String) -> Option<Self> {
+        if !uri.starts_with("file://") {
+            return Some(Self::Url(uri));
         }
-        out.push(bytes[i]);
-        i += 1;
+        let mut url = Url::parse(&uri).ok()?;
+        // Shells often include the local hostname in a terminal hyperlink.
+        url.set_host(None).ok()?;
+        let path = crate::platform::local_path(&crate::markdown::percent_decoded(url.path()), cfg!(windows));
+        Some(Self::File {
+            file_url: Some(url.into()),
+            path,
+            is_dir: false,
+            line: None,
+            column: None,
+        })
     }
-    String::from_utf8_lossy(&out).into_owned()
+
+    pub fn into_menu(self) -> Option<MenuLink> {
+        match self {
+            Self::File { file_url: Some(address), path, .. } => Some(MenuLink {
+                path: Some(path),
+                url: Url::parse(&address).ok(),
+            }),
+            Self::File { path, .. } => Some(MenuLink::file(path)),
+            Self::Url(address) => MenuLink::web(&address),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -536,6 +543,18 @@ mod tests {
         let link = MenuLink::markdown(&address, Path::new(""), false).unwrap();
         assert_eq!(link.path.unwrap(), path);
         assert!(link.url.unwrap().as_str().ends_with("/100%25%20%2390.html"));
+    }
+
+    #[test]
+    fn terminal_file_links_keep_viewer_state_out_of_the_path() {
+        let file = std::env::temp_dir().join("review #1.html");
+        let uri = format!("{}?model=medium#case-90", Url::from_file_path(&file).unwrap());
+        let printed = link_at(&uri, "review", &|_| None).unwrap().target;
+        let explicit = LinkTarget::from_uri(uri.clone()).unwrap();
+        assert_eq!(printed, explicit);
+        let menu = printed.into_menu().unwrap();
+        assert_eq!(menu.path.unwrap(), file);
+        assert_eq!(menu.url.unwrap().as_str(), uri);
     }
 
     #[test]
@@ -580,6 +599,7 @@ mod tests {
 
     fn file(path: &str, line: Option<u32>, column: Option<u32>) -> LinkTarget {
         LinkTarget::File {
+            file_url: None,
             path: PathBuf::from(path),
             is_dir: false,
             line,
@@ -655,6 +675,7 @@ mod tests {
         assert_eq!(
             link.target,
             LinkTarget::File {
+                file_url: None,
                 path: PathBuf::from("/repo/src"),
                 is_dir: true,
                 line: None,

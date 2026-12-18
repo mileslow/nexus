@@ -1667,6 +1667,7 @@ impl Workspace {
             None => {
                 let is_dir = path.is_dir();
                 let target = LinkTarget::File {
+                    file_url: None,
                     path,
                     line,
                     column: None,
