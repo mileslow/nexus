@@ -113,6 +113,7 @@ fn bind_keys(cx: &mut App) {
     terminal::bind_keys(cx);
     file_view::bind_keys(cx);
     agent::view::bind_keys(cx);
+    cx.bind_keys(pane::tab_bindings());
     cx.bind_keys([
         KeyBinding::new(keys("cmd-shift-n", "ctrl-shift-n"), NewWindow, None),
         KeyBinding::new(keys("cmd-t", "ctrl-shift-t"), NewTerminal, None),
@@ -242,6 +243,12 @@ fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Next Tab", NextTab),
                 MenuItem::action("Previous Tab", PrevTab),
+                MenuItem::submenu(Menu {
+                    name: "Go to Tab".into(),
+                    items: pane::numbered_tabs()
+                        .map(|(n, action)| MenuItem::action(format!("Tab {n}"), action))
+                        .collect(),
+                }),
                 MenuItem::action("Next Pane", NextPane),
                 MenuItem::action("Previous Pane", PrevPane),
             ],

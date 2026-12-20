@@ -11,7 +11,8 @@ searchable list.
 ## Features
 
 - **Tiled terminals.** Split right or down, drag dividers to resize, and keep
-  several tabs per pane. A pane's `+` drops down a choice of what the new
+  several tabs per pane. `⌃1`–`⌃9` select a tab from the left in the focused
+  pane. A pane's `+` drops down a choice of what the new
   tab runs: a chat page or a plain terminal; `⇧`-click it for a terminal
   straight away. Drag a tab's right edge to
   make it wider or narrower; a double-click there lets it fit its title
@@ -493,6 +494,7 @@ each comes from and how to update it.
 | `⌘Z` | `Ctrl+Shift+Z` | Undo a close: the tab closed last comes back where it was, its pane too. Within 10 seconds it is the same tab, still running; after that it starts again (a terminal in its folder, resuming its chat). A window closed with its close button comes back from another window. In a text box or a file, `⌘Z` undoes your typing first, unless you closed something since typing |
 | `⌘]` / `⌘[` | `Alt+→` / `Alt+←` | Next / previous pane, the file viewer first |
 | `⌃Tab` / `⌃⇧Tab` | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| `⌃1`–`⌃9` | `Ctrl+1`–`Ctrl+9` | Select a tab by position from the left in the focused pane, including the file viewer. With only one tab, the terminal keeps these keys. |
 | `⌘1`–`⌘9` | `Alt+1`–`Alt+9` | Jump to the nth terminal in the sidebar |
 | `⌘P` | `Ctrl+Shift+P` | Go to a file by name, as in VS Code (`↑`/`↓` or `⌘P` again to move, `Enter` to open, `Esc` to close); `name:42` opens at line 42, `:42` goes to that line of the file showing |
 | `⌘⇧P` | `Alt+Shift+P` | Search chats (`↑`/`↓` to move, `Enter` to open, `Esc` to leave) |

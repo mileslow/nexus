@@ -25,6 +25,21 @@ use crate::sessions::Agent;
 use crate::terminal::{Status, TerminalEvent, TerminalView};
 use crate::theme;
 
+/// A zero-based position in the focused pane's tab strip.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = nexus, no_json)]
+pub struct SelectTab(usize);
+
+pub fn numbered_tabs() -> impl Iterator<Item = (usize, SelectTab)> {
+    (1..=9).map(|number| (number, SelectTab(number - 1)))
+}
+
+pub fn tab_bindings() -> impl Iterator<Item = gpui::KeyBinding> {
+    numbered_tabs().map(|(number, action)| {
+        gpui::KeyBinding::new(&format!("ctrl-{number}"), action, Some("MultiTabPane"))
+    })
+}
+
 #[derive(Clone)]
 pub enum PaneItem {
     Terminal(Entity<TerminalView>),
@@ -1233,6 +1248,14 @@ impl Render for Pane {
             .flex_col()
             .bg(theme::bg_app())
             .track_focus(&self.focus_handle)
+            // Leave Ctrl+number to the shell in a single-tab terminal.
+            .when(self.items.len() > 1, |pane| {
+                pane.key_context("MultiTabPane").on_action(
+                    cx.listener(|this, tab: &SelectTab, window, cx| {
+                        this.activate(tab.0, window, cx)
+                    }),
+                )
+            })
             .child(self.render_tab_bar(pane_focused, cx))
             .child(
                 div()
@@ -1319,6 +1342,36 @@ fn within_its_group(index: usize, pinned: bool, pinned_tabs: usize) -> usize {
 mod tests {
     use super::*;
     use gpui::{point, size};
+
+    #[test]
+    fn control_numbers_select_tabs_only_in_a_focused_multi_tab_pane() {
+        use gpui::{KeyContext, Keymap, Keystroke};
+
+        let keymap = Keymap::new(tab_bindings().collect());
+        let binding = |key: &str, contexts: &[&str]| {
+            let stack: Vec<_> = contexts
+                .iter()
+                .map(|s| KeyContext::parse(s).unwrap())
+                .collect();
+            let input = [Keystroke::parse(key).unwrap()];
+            keymap.bindings_for_input(&input, &stack).0.into_iter().next()
+        };
+
+        let terminal = &["Workspace", "MultiTabPane", "Terminal"][..];
+        let viewer = &["Workspace", "MultiTabPane", "FileView"][..];
+        let chat = &["Workspace", "MultiTabPane", "AgentView", "TextInput"][..];
+        for focus in [terminal, viewer, chat] {
+            for number in 1..=9 {
+                let key = binding(&format!("ctrl-{number}"), focus).unwrap();
+                assert!(key.action().partial_eq(&SelectTab(number - 1)));
+            }
+        }
+        assert!(binding("ctrl-2", &["Workspace", "Terminal"]).is_none());
+        assert!(binding("ctrl-2", &["Workspace", "TextInput"]).is_none());
+        for key in ["2", "ctrl-0", "cmd-2", "alt-2", "ctrl-shift-2"] {
+            assert!(binding(key, terminal).is_none());
+        }
+    }
 
     #[test]
     fn pinned_tabs_lead_the_strip() {
