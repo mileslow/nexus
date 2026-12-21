@@ -9,10 +9,15 @@
 //!
 //! A chat on another machine runs the agents installed there, signed in as
 //! they are there, so each machine's models are kept apart.
+//!
+//! Claude Code updates itself while Nexus runs, and new models come with an
+//! update. So the program each agent's models were heard from is noted, and
+//! an agent on this machine whose program has changed since is asked again
+//! when the list of models is opened.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures::channel::mpsc::TryRecvError;
 use gpui::{App, BorrowAppContext as _, Global};
@@ -57,6 +62,8 @@ impl Catalog {
         static NOTHING: Offers = Offers {
             claude: Offer::Unknown,
             codex: Offer::Unknown,
+            heard_from: [None, None],
+            checking: [false, false],
         };
         match machine {
             None => &self.here,
@@ -77,6 +84,47 @@ impl Catalog {
 pub struct Offers {
     claude: Offer,
     codex: Offer,
+    /// The program each agent's models were heard from, where known: on
+    /// this machine only.
+    heard_from: [Option<Program>; 2],
+    /// Each agent whose program is being looked at for an update.
+    checking: [bool; 2],
+}
+
+/// Where `agent` is kept in the lists of [`Offers`].
+fn slot(agent: Agent) -> usize {
+    match agent {
+        Agent::Claude => 0,
+        Agent::Codex => 1,
+    }
+}
+
+/// One build of an agent's program: the file its command leads to, past
+/// any links, with when it was written and its size. An update installs a
+/// new file, or writes over the old one, and so reads as another program.
+#[derive(Clone, Debug, PartialEq)]
+struct Program {
+    path: PathBuf,
+    written: Option<SystemTime>,
+    size: u64,
+}
+
+impl Program {
+    /// The program `agent` runs as on this machine, now. Blocking.
+    fn of(agent: Agent) -> Option<Program> {
+        Program::at(&process::locate(agent.command())?.program)
+    }
+
+    /// The program the command at `path` is.
+    fn at(path: &Path) -> Option<Program> {
+        let path = std::fs::canonicalize(path).ok()?;
+        let metadata = std::fs::metadata(&path).ok()?;
+        Some(Program {
+            written: metadata.modified().ok(),
+            size: metadata.len(),
+            path,
+        })
+    }
 }
 
 impl Offers {
@@ -167,6 +215,19 @@ pub fn offered(machine: Option<&SshTarget>, agent: Agent, models: Vec<Model>, cx
     }
     let catalog = cx.default_global::<Catalog>();
     *catalog.on_mut(machine).offer_mut(agent) = Offer::Known(models);
+    if machine.is_none() {
+        // The chat started it just now, from the program there is now.
+        let program = cx.background_executor().spawn(async move { Program::of(agent) });
+        cx.spawn(async move |cx| {
+            let program = program.await;
+            let _ = cx.update(|cx| {
+                cx.update_global::<Catalog, _>(|catalog, _| {
+                    catalog.on_mut(None).heard_from[slot(agent)] = program;
+                })
+            });
+        })
+        .detach();
+    }
 }
 
 /// Asks each agent on `machine` whose models are not known, apart from
@@ -185,20 +246,69 @@ pub fn ask(machine: Option<&SshTarget>, cwd: &Path, except: Option<Agent>, cx: &
         let cwd = cwd.to_path_buf();
         let machine = machine.cloned();
         let asked = machine.clone();
-        let found = cx
-            .background_executor()
-            .spawn(async move { ask_agent(asked.as_ref(), agent, &cwd) });
+        let found = cx.background_executor().spawn(async move {
+            // Noted before it is asked, so that an update in the meantime
+            // is caught the next time.
+            let program = asked.is_none().then(|| Program::of(agent)).flatten();
+            (ask_agent(asked.as_ref(), agent, &cwd), program)
+        });
         cx.spawn(async move |cx| {
-            let found = found.await;
+            let (found, program) = found.await;
             let _ = cx.update(|cx| {
                 cx.update_global::<Catalog, _>(|catalog, _| {
                     // A chat of it may have said in the meantime.
                     let offers = catalog.on_mut(machine.as_ref());
                     if !matches!(offers.offer(agent), Offer::Known(_)) {
                         *offers.offer_mut(agent) = match found {
-                            Some(models) => Offer::Known(models),
+                            Some(models) => {
+                                offers.heard_from[slot(agent)] = program;
+                                Offer::Known(models)
+                            }
                             None => Offer::Unavailable,
                         };
+                    }
+                })
+            });
+        })
+        .detach();
+    }
+}
+
+/// Asks each agent on `machine` whose program has changed since its models
+/// were heard for them again, from `cwd`: new models come with updates.
+/// The models heard before stay listed until the answer. Only this machine
+/// is looked at; a machine reached over SSH is heard from again as chats
+/// start there.
+pub fn refresh(machine: Option<&SshTarget>, cwd: &Path, cx: &mut App) {
+    if machine.is_some() {
+        return;
+    }
+    for agent in AGENTS {
+        let offers = cx.default_global::<Catalog>().on_mut(None);
+        if !matches!(offers.offer(agent), Offer::Known(_)) || offers.checking[slot(agent)] {
+            continue;
+        }
+        offers.checking[slot(agent)] = true;
+        let heard_from = offers.heard_from[slot(agent)].clone();
+        let cwd = cwd.to_path_buf();
+        let found = cx.background_executor().spawn(async move {
+            let program = Program::of(agent)?;
+            if Some(&program) == heard_from.as_ref() {
+                return None;
+            }
+            Some((ask_agent(None, agent, &cwd)?, program))
+        });
+        cx.spawn(async move |cx| {
+            let found = found.await;
+            let _ = cx.update(|cx| {
+                cx.update_global::<Catalog, _>(|catalog, _| {
+                    let offers = catalog.on_mut(None);
+                    offers.checking[slot(agent)] = false;
+                    // An update that cannot say its models keeps the old
+                    // ones, and is asked again the next time.
+                    if let Some((models, program)) = found {
+                        *offers.offer_mut(agent) = Offer::Known(models);
+                        offers.heard_from[slot(agent)] = Some(program);
                     }
                 })
             });
@@ -301,6 +411,8 @@ mod tests {
 
     fn catalog() -> Offers {
         Offers {
+            heard_from: [None, None],
+            checking: [false, false],
             claude: Offer::Known(vec![
                 model("opus", "claude-opus-5-5", "Opus 5.5", false),
                 model("sonnet", "claude-sonnet-5-5", "Sonnet 5.5", false),
@@ -376,5 +488,40 @@ mod tests {
         assert_eq!(found(catalog.on(None), "sonnet"), None);
         let other = SshTarget::host("render-dev").unwrap();
         assert_eq!(*catalog.on(Some(&other)).offer(Agent::Claude), Offer::Unknown);
+    }
+
+    #[test]
+    fn an_updated_program_reads_as_another() {
+        let dir = std::env::temp_dir().join(format!("nexus-models-program-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        std::fs::write(&program, "first build").unwrap();
+        let first = Program::at(&program).unwrap();
+        assert_eq!(Program::at(&program), Some(first.clone()), "the same until it changes");
+        // Written over in place, as a package manager does.
+        std::fs::write(&program, "the second build").unwrap();
+        assert_ne!(Program::at(&program), Some(first));
+        assert_eq!(Program::at(&dir.join("missing")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_moved_to_a_new_version_reads_as_another_program() {
+        let dir = std::env::temp_dir().join(format!("nexus-models-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("versions")).unwrap();
+        // Laid out as Claude Code installs itself: a link to the version in use.
+        std::fs::write(dir.join("versions/2.1.353"), "a build").unwrap();
+        std::fs::write(dir.join("versions/2.1.354"), "a build").unwrap();
+        let command = dir.join("claude");
+        std::os::unix::fs::symlink(dir.join("versions/2.1.353"), &command).unwrap();
+        let before = Program::at(&command).unwrap();
+        assert!(before.path.ends_with("versions/2.1.353"));
+        std::fs::remove_file(&command).unwrap();
+        std::os::unix::fs::symlink(dir.join("versions/2.1.354"), &command).unwrap();
+        assert_ne!(Program::at(&command), Some(before));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

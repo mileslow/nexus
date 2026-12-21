@@ -1737,6 +1737,8 @@ impl AgentView {
 
     fn open_model_menu(&mut self, cx: &mut Context<Self>) {
         self.model_menu = true;
+        // An agent updated since it said its models may have new ones.
+        models::refresh(self.remote.as_ref(), &self.cwd, cx);
         // Older models are shown at once if one of them runs now, and the
         // arrows start from the model that runs.
         let current = self.current_model(cx).cloned();
